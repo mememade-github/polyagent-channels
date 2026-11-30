@@ -12,6 +12,7 @@ base files, preserving the registration when the new configuration accepts it.
 | Path | What to carry forward |
 | --- | --- |
 | `.devcontainer/devcontainer.json` | Review upstream settings against [DevContainer settings](#devcontainer-settings). |
+| `.devcontainer/docker-compose.yml` | Keep the product services, names and defaults. Port upstream changes to the base service that the product service needs under [Compose definition](#compose-definition). |
 | `.devcontainer/.env.example` | Keep the product override form. Review upstream variables against [Base environment inputs](#base-environment-inputs) and derive effective defaults in the reference from product Compose. |
 | `.gitignore` | Replace its upstream prefix with the new upstream blob, then retain the product block. Use the base rules for Codex runtime markers. |
 | `README.md` | Keep product prerequisites, discovery and attribution. Review changed upstream prerequisites and notices. |
@@ -28,7 +29,7 @@ base files, preserving the registration when the new configuration accepts it.
 | Upstream key | Channels disposition and reason |
 | --- | --- |
 | `name` | Shows Polyagent Channels in the editor. |
-| `dockerComposeFile` | Selects `compose.channels.yml` so both entry paths use the product stack. |
+| `dockerComposeFile` | Selects `docker-compose.yml`, which holds the product stack, so both entry paths use it. |
 | `service` | Selects `polyagent-channels`, which runs Uvicorn and depends on healthy Redis. |
 | `workspaceFolder`, `remoteUser` | Retain `/workspaces` and `vscode` to match the Compose bind and service user. |
 | `shutdownAction` | Retains `stopCompose` for editor shutdown. |
@@ -43,20 +44,20 @@ The product adds `initializeCommand` to build the local base image before
 Create/Reopen or `devcontainer up` starts the service. `overrideCommand: false`
 preserves the image's command and its startup path.
 
-## Compose layering
+## Compose definition
 
-The product [Compose file](.devcontainer/compose.channels.yml) extends the base service. It resets the base DNS, interactive terminal and stdin settings and replaces the environment, healthcheck and mounts. This preserves the Channels runtime configuration, including the long-form workspace bind that fails on a missing host path and the Channels healthcheck timing. Base changes to mounts, environment or healthcheck do not reach the product and must be ported. Review any new inherited settings to keep the product runtime stable.
+The product [Compose file](.devcontainer/docker-compose.yml) takes the place of the base's generic file at the same path, so both base entry paths start the product stack. It defines the product service in full rather than extending the base service: it omits the base DNS, interactive terminal and stdin settings and defines its own environment, healthcheck and mounts. This preserves the Channels runtime configuration, including the long-form workspace bind that fails on a missing host path and the Channels healthcheck timing. Upstream changes to the base Compose file do not reach the product; the review shows them, and those the product service needs must be ported.
 
-The DNS reset keeps Docker's default resolver. The base's fixed public
+Omitting the base DNS list keeps Docker's default resolver. The base's fixed public
 resolvers cannot answer on a closed network.
 
 Channels keeps the base entrypoint and supplies the image and build settings,
 user, working directory and init in Compose. The Python daemon needs neither
-the base's interactive stdin nor its TTY. The environment override carries the
+the base's interactive stdin nor its TTY. The environment carries the
 Channels and Redis connection settings, timezone and updater skips. The HTTP
 healthcheck replaces the base's CLI and workspace check, including its start
-period, so health reflects whether the service can answer requests. The mount
-override keeps the host socket and the five project-scoped volumes for agent
+period, so health reflects whether the service can answer requests. The mounts
+keep the host socket and the five project-scoped volumes for agent
 state and shell history. Channels owns port publication, the healthy Redis
 dependency and Redis persistence, logging and restart policy.
 
@@ -72,8 +73,8 @@ effective defaults and overrides.
 | `COMPOSE_PROJECT_NAME`, `CONTAINER_NAME`, `IMAGE_NAME`, `IMAGE_TAG` | Retained with product-specific project, container and image names. These settings identify the instance and its images, and the project name scopes the volumes and the local base image. |
 | `HOST_WORKSPACE_PATH` | Retained to resolve the workspace bind on the Docker daemon host. Use the relative default when the daemon can see the resolved path and a daemon-visible path otherwise. |
 | `TZ` | Carried into the service environment to select the process timezone. The image's system timezone files remain UTC. |
-| `PROJECT_NODE_VERSION` | Passed only to the build-only `devcontainer-base` service, whose Dockerfile uses a nonempty value to install project Node with nvm. Interactive Bash tries `.nvmrc` when present and otherwise selects the project alias. An empty value leaves the base's system Node in place. Channels overrides its own build arguments with `BASE_IMAGE`, the sole argument its Dockerfile reads. |
-| `DNS_PRIMARY` | Omitted with the base DNS list so the service uses [Docker's resolver](#compose-layering). |
+| `PROJECT_NODE_VERSION` | Passed only to the build-only `devcontainer-base` service, whose Dockerfile uses a nonempty value to install project Node with nvm. Interactive Bash tries `.nvmrc` when present and otherwise selects the project alias. An empty value leaves the base's system Node in place. The product service passes only `BASE_IMAGE`, the sole argument its Dockerfile reads. |
+| `DNS_PRIMARY` | Omitted with the base DNS list so the service uses [Docker's resolver](#compose-definition). |
 | `TYPESAFE_API_KEY` | An optional TypeSafe skill input listed only in the upstream example. The base Compose service does not inject it, and Channels omits it from its override form and service environment. |
 | `SKIP_CLAUDE_UPDATE`, `SKIP_CODEX_UPDATE`, `SKIP_AGY_UPDATE` | Forwarded to the inherited startup setup so operators can opt out of update checks, including for [closed-network operation](REFERENCE.md#operating-without-internet-access). |
 
@@ -89,10 +90,10 @@ pin=$(git -C "${upstream:?set upstream to the base clone}" rev-parse --verify "$
   python scripts/update_devcontainer_base.py --review "$upstream" "$pin"
 ```
 
-After review succeeds, inspect the patch for the shared paths and the full
-base Compose file. Use the [Shared paths](#shared-paths) guidance, including
-the environment, healthcheck and mounts the product replaces. Then import the
-reviewed pin.
+After review succeeds, inspect the patch for the shared paths. Use the
+[Shared paths](#shared-paths) guidance, including the base service's
+environment, healthcheck and mounts that the product defines itself. Then
+import the reviewed pin.
 
 ```bash
 (

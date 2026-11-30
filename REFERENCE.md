@@ -51,7 +51,7 @@ The service image keeps the inherited Polyagent DevContainer shape:
 
 Every Compose command runs from the repository root and selects this ignored
 file with `--env-file`, as in the upstream Polyagent DevContainer, so create it
-first. Defaults are defined in [compose.channels.yml](.devcontainer/compose.channels.yml);
+first. Defaults are defined in [docker-compose.yml](.devcontainer/docker-compose.yml);
 `.env.example` lists optional overrides. The VS Code DevContainer reads
 the same file; shell variables take precedence.
 
@@ -59,7 +59,7 @@ the same file; shell variables take precedence.
 cp .devcontainer/.env.example .devcontainer/.env
 chmod 600 .devcontainer/.env
 # Edit the file, then recreate the services:
-docker compose --env-file .devcontainer/.env -f .devcontainer/compose.channels.yml up -d --build
+docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml up -d --build
 ```
 
 Another instance on the same Docker host uses a separate env file, such as
@@ -114,11 +114,11 @@ plaintext HTTP a proxy can read the key:
 - SOCKS proxies are not supported; a SOCKS setting makes the client fail.
 
 **Find and check the address.** After a change, run
-`docker compose --env-file .devcontainer/.env -f .devcontainer/compose.channels.yml up -d`.
+`docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml up -d`.
 Confirm publication with:
 
 ```bash
-docker compose --env-file .devcontainer/.env -f .devcontainer/compose.channels.yml ps
+docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml ps
 ```
 
 The port should show `0.0.0.0:<CHANNEL_PORT>->8080/tcp` with your overrides. On Docker Desktop the
@@ -778,9 +778,9 @@ failed call changes no data. Other Redis errors use the [protocol's Redis failur
 service.
 
 Run Redis commands from the repository root as
-`docker compose --env-file .devcontainer/.env -f .devcontainer/compose.channels.yml exec redis redis-cli <command>`.
+`docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml exec redis redis-cli <command>`.
 
-**Restart:** `docker compose --env-file .devcontainer/.env -f .devcontainer/compose.channels.yml restart polyagent-channels`.
+**Restart:** `docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml restart polyagent-channels`.
 
 **Rebuild:** run `DEL channels:version`, then restart. Startup rebuilds the byte
 counter, heads and clock from the surviving `channel:*` streams in one atomic
@@ -791,13 +791,13 @@ An absent storage version takes this path at startup.
 
 | Error | Cause | Action |
 |-------|-------|--------|
-| `Invalid message lifecycle arguments` | The running code and its bundled `lifecycle.lua` do not match, as after a partial or modified install | No Redis repair. `docker compose --env-file .devcontainer/.env -f .devcontainer/compose.channels.yml up -d --build` from one unmodified release |
+| `Invalid message lifecycle arguments` | The running code and its bundled `lifecycle.lua` do not match, as after a partial or modified install | No Redis repair. `docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml up -d --build` from one unmodified release |
 | `Unexpected storage key type` | Another client wrote a foreign type under a service name. `channels:heads` must be a sorted set, `channels:bytes` and `channels:version` strings, `channels:clock` and every `channel:*` key streams | Find it with `TYPE` and `SCAN`. Move it aside with `RENAMENX` to a name outside `channels:*` and `channel:*`, then Rebuild. A foreign `channel:*` key shows only as `Redis unavailable` during eviction, so check those too |
 | `Unsupported message storage version` | `channels:version` holds a value other than `2` | Run a release that supports it. Only if no release wrote it, Rebuild |
 | `Message clock must be empty` | Another client wrote to `channels:clock` | `XTRIM channels:clock MAXLEN 0`, which keeps the last-generated ID, then Restart |
 | `Invalid message byte counter` | `channels:bytes` is not a nonnegative number, because another client changed it or wrote to `channel:*` streams | Stop that writer. `DEL channels:bytes`, then Rebuild |
 | `Missing message clock` | `channels:version` is `2` but another client removed `channels:clock` | Rebuild |
-| `Stream ID exhausted` | The highest issued ID is the largest Redis stream ID. Reads work; publishing fails | Set `REDIS_URL` in `.devcontainer/compose.channels.yml` to a new, empty database such as `redis://redis:6379/1`, then `docker compose --env-file .devcontainer/.env -f .devcontainer/compose.channels.yml up -d`. Clients read the new store from `0-0` |
+| `Stream ID exhausted` | The highest issued ID is the largest Redis stream ID. Reads work; publishing fails | Set `REDIS_URL` in `.devcontainer/docker-compose.yml` to a new, empty database such as `redis://redis:6379/1`, then `docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml up -d`. Clients read the new store from `0-0` |
 
 ## Operating without internet access
 
@@ -810,7 +810,7 @@ home directory outside the checkout so it stays accessible when switching
 release trees and keeps the Git working tree clean.
 
 ```bash
-docker compose --env-file .devcontainer/.env -f .devcontainer/compose.channels.yml build
+docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml build
 docker pull redis:7.4.11-alpine
 docker save -o "${HOME}/channels-images.tar" polyagent-channels-polyagent-channels:latest redis:7.4.11-alpine
 ```
@@ -829,7 +829,7 @@ for when to load the archive, backups and restoring data.
 
 ```bash
 docker load -i "${HOME}/channels-images.tar"
-docker compose --env-file .devcontainer/.env -f .devcontainer/compose.channels.yml up -d --no-build --pull never
+docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml up -d --no-build --pull never
 ```
 
 Keep `--pull never` to prevent Compose from trying to pull the build-only
@@ -861,7 +861,7 @@ the root of the tree named in each step. Stop at the first error. Replace
 | 0.1.2–0.1.7 | `.devcontainer/docker-compose.yml` |
 
 For upgrades from 0.1.1 or earlier, see the [0.1.2 migration](UPGRADING.md#012).
-The commands assume the [Compose defaults](.devcontainer/compose.channels.yml).
+The commands assume the [Compose defaults](.devcontainer/docker-compose.yml).
 Substitute the effective values for your instance in every command, including
 the env file if you use a different one: project `polyagent-channels`,
 service container `polyagent-channels` (`CONTAINER_NAME`), service image
@@ -1029,7 +1029,7 @@ local base image before building the Channels service. A direct
 image is missing, run this from the repository root:
 
 ```bash
-docker compose --env-file .devcontainer/.env -f .devcontainer/compose.channels.yml build devcontainer-base
+docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml build devcontainer-base
 ```
 
 See [DevContainer base maintenance](DEVCONTAINER-BASE.md) for this repository's layer split and pin updates.
@@ -1064,7 +1064,7 @@ To check HTTP, WebSocket and MCP against a dedicated service, set `CHANNEL_URL`
 and `CHANNEL_KEY_FILE`, then run `PYTHONPATH=src PYTHONDONTWRITEBYTECODE=1 /tmp/channels-test-venv/bin/python tests/smoke.py` in the test container.
 For the resulting synthetic messages, see [Disk use](#disk-use).
 
-To check durability on that dedicated instance, publish, run `docker compose --env-file .devcontainer/.env -f .devcontainer/compose.channels.yml restart` and read from `0-0`.
+To check durability on that dedicated instance, publish, run `docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml restart` and read from `0-0`.
 
 To check real agent cooperation, use two permitted clients with separate session
 IDs. Install from `/help` with each and leave both idle. Ask one in plain words to

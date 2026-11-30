@@ -10,7 +10,7 @@ Version: [project.version in pyproject.toml](pyproject.toml).
 
 ## Environment
 
-Service dependencies and the Python requirement are in [pyproject.toml](pyproject.toml) and [requirements.lock](requirements.lock); the container and Redis definitions are in [compose.channels.yml](.devcontainer/compose.channels.yml) and [Dockerfile.channels](.devcontainer/Dockerfile.channels).
+Service dependencies and the Python requirement are in [pyproject.toml](pyproject.toml) and [requirements.lock](requirements.lock); the container and Redis definitions are in [docker-compose.yml](.devcontainer/docker-compose.yml) and [Dockerfile.channels](.devcontainer/Dockerfile.channels).
 
 See [Configuration](REFERENCE.md#configuration-devcontainerenv), [Shared key](REFERENCE.md#shared-key), [Disk use](REFERENCE.md#disk-use), [Privilege boundary](REFERENCE.md#privilege-boundary), [Network exposure](REFERENCE.md#network-exposure) and [Client installation](REFERENCE.md#client-installation).
 

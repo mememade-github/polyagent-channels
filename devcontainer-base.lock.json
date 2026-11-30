@@ -29,7 +29,6 @@
     ".codex/hooks/session-start.sh": "ab7a20984c40dc50e4148afd3f05887e3b754aa2",
     ".devcontainer/Dockerfile": "0e1ce1cbe4df31db81091396917566e215f28077",
     ".devcontainer/codex-launcher.sh": "c44161e3bdd24b29c34dce7e75c4c0f0c2c3a812",
-    ".devcontainer/docker-compose.yml": "2d4174606c36ba50f866f8773092d165cc752171",
     ".devcontainer/entrypoint.sh": "6ded5a1ee0adf609c6c861b79c258763d086d1c6",
     ".devcontainer/setup-env.sh": "91b32a9f4a4305138d225bebb4998acc4f87930b",
     ".devcontainer/verify-template.sh": "9b3120c811770088000e258f3b0e5450211cbf86",

@@ -11,6 +11,10 @@ SHARED_PATHS = {
     ".devcontainer/devcontainer.json": (
         "Review upstream settings against [DevContainer settings](#devcontainer-settings)."
     ),
+    ".devcontainer/docker-compose.yml": (
+        "Keep the product services, names and defaults. Port upstream changes to the base service that "
+        "the product service needs under [Compose definition](#compose-definition)."
+    ),
     ".devcontainer/.env.example": (
         "Keep the product override form. Review upstream variables against "
         "[Base environment inputs](#base-environment-inputs) and derive effective defaults in the "
@@ -68,7 +72,7 @@ def review(upstream, pin):
     if probe.returncode:
         raise SystemExit(f"Locked pin {previous} is unavailable in {upstream}. Fetch that commit before reviewing.")
     patch = git(upstream, "diff", "--patch", "--no-ext-diff", "--no-textconv", "--no-renames",
-                previous, pin, "--", *SHARED_PATHS, ".devcontainer/docker-compose.yml")
+                previous, pin, "--", *SHARED_PATHS)
     sys.stdout.buffer.write(patch)
 
 
