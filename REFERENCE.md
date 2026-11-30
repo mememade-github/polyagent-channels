@@ -1041,6 +1041,8 @@ See [DevContainer base maintenance](DEVCONTAINER-BASE.md) for this repository's 
 Run tests in throwaway containers, never in the running service container or
 its Redis. Mount the host workspace at `/workspaces` and create the virtual
 environment outside it, using Python >=3.12 ([pyproject.toml](pyproject.toml)).
+Git refuses a mounted workspace owned by another user; trust it in the test
+container with `git config --global --add safe.directory /workspaces`.
 From `/workspaces` in the test container:
 
 ```bash
