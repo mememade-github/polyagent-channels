@@ -303,9 +303,17 @@ async def subscribe(websocket):
                 await websocket.send_json({'type': 'heartbeat', 'cursor': cursor})
     except WebSocketDisconnect:
         pass
-    except (ValueError, RedisError) as exc:
-        await websocket.send_json({'error': report_storage_failure(exc) if isinstance(exc, RedisError) else str(exc)})
-        await websocket.close(code=1011 if isinstance(exc, RedisError) else 1008)
+    except RedisError as exc:
+        await end_subscription(websocket, report_storage_failure(exc), 1011)
+    except ValueError as exc:
+        await end_subscription(websocket, str(exc), 1008)
+
+
+async def end_subscription(websocket, error, code):
+    """Report the failure to a connected subscriber; one that has left ends quietly, as on the normal path."""
+    with contextlib.suppress(WebSocketDisconnect):
+        await websocket.send_json({'error': error})
+        await websocket.close(code=code)
 
 
 

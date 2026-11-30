@@ -140,6 +140,16 @@ def test_websocket_reports_storage_failure(client, headers, storage):
         assert websocket.receive_json() == {'error': 'Redis unavailable'}
 
 
+@pytest.mark.parametrize('query,failure', [(b'', RedisError('synthetic outage')), (b'cursor=bad', None)])
+def test_websocket_failure_after_subscriber_left_ends_quietly(server_module, storage, query, failure):
+    storage.xread.side_effect = failure
+    async def send(message):
+        if message['type'] == 'websocket.send':
+            raise OSError('synthetic subscriber left')  # the server's send fails with an OSError once the client has gone
+    scope = {'type': 'websocket', 'path': '/channels/general/subscribe', 'root_path': '', 'query_string': query, 'headers': []}
+    assert asyncio.run(server_module.inner(scope, AsyncMock(return_value={'type': 'websocket.connect'}), send)) is None
+
+
 def test_websocket_sends_message_and_advances_cursor(client, headers, server_module, monkeypatch):
     read_messages = AsyncMock(side_effect=[{'messages': [{'id': '5-0', 'text': 'hello'}], 'cursor': '5-0'}, WebSocketDisconnect()])
     monkeypatch.setattr(server_module, 'receive', read_messages)
