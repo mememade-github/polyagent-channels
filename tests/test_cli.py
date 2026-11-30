@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import shlex
+import shutil
 import time
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -12,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import certifi
 import httpx
 import pytest
 
@@ -1608,3 +1610,31 @@ def test_publish_tool_recipient_guidance_matches_announced_topic_peer(connection
     session.invoke(*arguments)
     assert (stdio_tools.RECIPIENT_REQUIREMENT in description, session.messages[-1]['to'],
             session.messages[-1]['session_id'], session.messages[-1]['text']) == (True, 'peer', 'native-self', 'hello')
+
+
+# Builds clients after the CA file read by the first one is gone, as a receiver does once the file that the client
+# archive's certifi extracted to the temporary folder is removed. The unsent scheme fails each request before any
+# connection, after its client was built.
+CA_FILE_REMOVAL = """
+import os
+from types import SimpleNamespace
+from polyagent_channels import cli
+options = SimpleNamespace(url='unsent://synthetic', channel='general')
+cli.exchange_client(options, 'synthetic-key')
+bundle = os.environ['SSL_CERT_FILE']
+os.remove(bundle)
+cli.exchange_client(options, 'synthetic-key')
+cli.service_cursor(options, 'synthetic-key')
+"""
+
+
+def test_clients_construct_after_the_ca_file_is_removed(monkeypatch, tmp_path):
+    installed = certifi.where()
+    bundle = tmp_path / 'cacert.pem'
+    shutil.copyfile(installed, bundle)
+    monkeypatch.setenv('SSL_CERT_FILE', str(bundle))
+    monkeypatch.setenv('PYTHONDONTWRITEBYTECODE', '1')
+    result = subprocess.run([sys.executable, '-c', CA_FILE_REMOVAL], capture_output=True, text=True, timeout=15)
+    errors = result.stderr
+    failure = errors.splitlines()[-1]
+    assert failure.startswith('httpx.UnsupportedProtocol')
