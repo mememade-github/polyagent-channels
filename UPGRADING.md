@@ -14,6 +14,17 @@ tree from the release-tree table in the
 [upgrade and rollback procedure](REFERENCE.md#upgrade-and-rollback). Carry any
 local edits of the 0.2.x product Compose file into the new file.
 
+A 0.2.x tree's `.devcontainer/docker-compose.yml` started with this instance's
+env file created a container of the service `polyagent-devcontainer` in the
+instance's project under the instance's container name (`CONTAINER_NAME`). In
+that state, `up` with the 0.3.0 file warns of orphan containers and fails
+because the container name is already in use; the old container keeps running.
+Copy out anything you need from it as the
+[upgrade and rollback procedure](REFERENCE.md#upgrade-and-rollback) describes,
+then add `--remove-orphans` to that `up` command. It removes every container of
+the project whose service the selected file does not define. Named volumes
+mounted in a removed container stay, with their contents.
+
 ## 0.2.1
 
 ### Upgrading from 0.2.0
