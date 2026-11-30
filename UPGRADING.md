@@ -4,6 +4,14 @@ The procedure, backup and rollback are in
 [REFERENCE.md § Upgrade and rollback](REFERENCE.md#upgrade-and-rollback). This
 file lists only what a release needs beyond that procedure.
 
+## 0.3.3
+
+### Upgrading from 0.3.2 or earlier
+
+[Update each client](REFERENCE.md#updating-a-client). A receiver of an earlier
+client stops listening for good once the CA file it extracted to the temporary
+folder is removed.
+
 ## 0.3.0
 
 ### Upgrading from 0.2.x
