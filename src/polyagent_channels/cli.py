@@ -3,6 +3,7 @@ import argparse
 import getpass
 import asyncio
 import contextlib
+import functools
 import itertools
 import json
 import math
@@ -185,8 +186,19 @@ def channel_address(options):
     return options.url.rstrip('/') + '/channels/' + options.channel
 
 
+@functools.cache
+def tls_context():
+    """Read the CA bundle once per process: run from the client archive, certifi extracts it to a temporary file
+    that can be removed while a receiver keeps running."""
+    return httpx.create_ssl_context()
+
+
+def http_client(**settings):
+    return httpx.Client(verify=tls_context(), **settings)
+
+
 def post_message(options, channel_url, headers):
-    with httpx.Client(timeout=70) as client:
+    with http_client(timeout=70) as client:
         require_recipient(options, client, headers)
         return client.post(channel_url + '/messages', headers=headers, json=publish_payload(options))
 
@@ -258,7 +270,7 @@ def read_shown_rows(options, key, before, default_read):
     true when the returned cursor is short of that end."""
     end = service_cursor(options, key)
     headers = {'Authorization': 'Bearer ' + key}
-    with httpx.Client(base_url=channel_address(options) + '/', timeout=70, headers=headers) as client:
+    with http_client(base_url=channel_address(options) + '/', timeout=70, headers=headers) as client:
         pages = itertools.islice(pages_to_end(client, options, end), MAX_SCANNED_PAGES)
         rows, cursor = collect_shown_rows(pages, options, before, default_read)
     return {'messages': rows, 'cursor': cursor, 'more': exchange.cursor_order(cursor) < exchange.cursor_order(end)}
@@ -389,7 +401,7 @@ def exchange_target(options):
 
 def exchange_client(options, key):
     return httpx.AsyncClient(base_url=options.url.rstrip('/') + '/', timeout=70,
-                             headers={'Authorization': 'Bearer ' + key})
+                             verify=tls_context(), headers={'Authorization': 'Bearer ' + key})
 
 
 def selected_adapter(options):
@@ -434,14 +446,14 @@ def presence_payload(options, state='connected', ttl_seconds=600):
 
 
 def announce_presence(options, key, state='connected', ttl_seconds=600):
-    with httpx.Client(timeout=10) as client:
+    with http_client(timeout=10) as client:
         response = client.post(options.url.rstrip('/') + '/sessions',
                                headers={'Authorization': 'Bearer ' + key}, json=presence_payload(options, state, ttl_seconds))
         response.raise_for_status()
 
 
 def service_cursor(options, key):
-    with httpx.Client(timeout=10) as client:
+    with http_client(timeout=10) as client:
         response = client.get(options.url.rstrip('/') + '/channels/' + options.channel + '/cursor',
                               headers={'Authorization': 'Bearer ' + key})
         response.raise_for_status()
@@ -939,7 +951,7 @@ def run_hook_config_error(options, code):
 
 
 def client_status(options, key):
-    with httpx.Client(timeout=10) as client:
+    with http_client(timeout=10) as client:
         response = client.get(options.url.rstrip('/') + '/status', headers={'Authorization': 'Bearer ' + key})
         response.raise_for_status()
         if response.json() != {'status': 'ready'}:
@@ -1044,7 +1056,7 @@ def run(options):
                           **reception_status(options)}))
         return
     if options.command == 'peers':
-        with httpx.Client(timeout=10) as client:
+        with http_client(timeout=10) as client:
             response = client.get(options.url.rstrip('/') + '/sessions', headers={'Authorization': 'Bearer ' + key})
             response.raise_for_status()
         print(json.dumps(response.json(), ensure_ascii=False))
