@@ -4,6 +4,16 @@ The procedure, backup and rollback are in
 [REFERENCE.md § Upgrade and rollback](REFERENCE.md#upgrade-and-rollback). This
 file lists only what a release needs beyond that procedure.
 
+## 0.3.0
+
+### Upgrading from 0.2.x
+
+The product Compose file moves to `.devcontainer/docker-compose.yml`, the file
+that the base DevContainer's Compose command selects. Select the file for each
+tree from the release-tree table in the
+[upgrade and rollback procedure](REFERENCE.md#upgrade-and-rollback). Carry any
+local edits of the 0.2.x product Compose file into the new file.
+
 ## 0.2.1
 
 ### Upgrading from 0.2.0
