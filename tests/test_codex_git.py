@@ -33,6 +33,9 @@ LOCAL = 'Git filter local to this clone'
 BLOCK = b'# polyagent-channels filter ownership: '
 INLINE_SERVERS = (b'mcp_servers = {}\n', b'mcp_servers = { other = { command = "other" } }\n')
 GIT = shutil.which('git')
+# Taken before isolated_git replaces HOME and the global Git config, so reading this repository keeps the Git trust
+# that the operator gave it.
+OPERATOR_ENVIRONMENT = dict(os.environ)
 
 
 def released_codex_block(wrapper, environment='env_vars = ["CODEX_HOME"]\n'):
@@ -51,6 +54,12 @@ def isolated_git(monkeypatch, tmp_path):
 
 def git(project, *arguments, check=True):
     return subprocess.run([GIT, '-C', project, *arguments], capture_output=True, check=check, timeout=30)
+
+
+def committed_content(repository, name):
+    shown = subprocess.run([GIT, '-C', repository, 'show', 'HEAD:' + name], capture_output=True, check=True,
+                           timeout=30, env=OPERATOR_ENVIRONMENT)
+    return shown.stdout
 
 
 def configured(project, content=BASE):
@@ -1497,14 +1506,16 @@ def test_sha256_clone_passes_pinned_base_lock_with_channel_installed(artifact, t
     from test_devcontainer_base import working_blob, working_git
 
     source = Path(__file__).resolve().parents[1]
-    lock = json.loads((source / 'devcontainer-base.lock.json').read_bytes())['blobs']
+    # The lock and the files come from one revision: a base update holds new ones uncommitted in the working tree,
+    # and a workspace with a Codex client installed holds its registration only in the working copy of the config.
+    lock = json.loads(committed_content(source, 'devcontainer-base.lock.json'))['blobs']
     upstream = tmp_path / 'upstream'
     upstream.mkdir()
     git(upstream, 'init', '-q', '--template=', '--object-format=sha256')
     for name in lock:
         path = upstream / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source / name, path)
+        path.write_bytes(committed_content(source, name))
     commit(upstream, 'pinned base')
     project = tmp_path / 'project'
     git(tmp_path, 'clone', '-q', upstream, project)
