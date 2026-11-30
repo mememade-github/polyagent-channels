@@ -45,6 +45,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     # see REFERENCE.md §Codex sandbox bypass)
     bubblewrap \
     docker.io \
+    # socat — Docker socket proxy (setup-env.sh step 1)
+    socat \
     && apt-get clean && rm -rf /var/lib/apt/lists/* \
     # Node.js LTS — Codex CLI infrastructure
     && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \

@@ -23,8 +23,9 @@ The service image keeps the inherited Polyagent DevContainer shape:
   `setup-env.sh` sets `core.filemode false` in that repository's git config
   at each start.
 - The service container mounts the Docker socket of its host at
-  `/var/run/docker.sock`, as the upstream DevContainer does, and `vscode` is
-  in the `docker` group. Every process in the container, the service and any
+  `/var/run/docker-host.sock`, as the upstream DevContainer does, and startup
+  serves it to `vscode` at `/var/run/docker.sock`, through the `docker` group
+  or a proxy owned by `vscode`. Every process in the container, the service and any
   agent run there included, controls that Docker daemon: it can start
   privileged containers, mount any path the daemon can reach and remove other
   projects' containers and volumes. On a Linux host this equals root on the
@@ -875,7 +876,7 @@ docker compose --env-file .devcontainer/.env -f "<old-compose-file>" up -d --no-
 
 ## DevContainer lifecycle
 
-See the [upstream lifecycle reference](https://github.com/mememade-github/polyagent-devcontainer/blob/66a7c1396e5a8085bee993b18e92bfdce81c5bfc/REFERENCE.md#devcontainer-lifecycle) for the base.
+See the [upstream lifecycle reference](https://github.com/mememade-github/polyagent-devcontainer/blob/9ad4ee8d272c49c98c70c7efa29aa41cdb4cca10/REFERENCE.md#devcontainer-lifecycle) for the base.
 The imported base files cite REFERENCE sections that this file does not
 have: Hooks, Codex sandbox bypass, Runtime layout and Tool versioning policy.
 They are sections of that upstream reference.
