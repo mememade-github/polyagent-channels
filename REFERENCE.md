@@ -858,7 +858,7 @@ the root of the tree named in each step. Stop at the first error. Replace
 
 | Release tree | Product Compose file |
 |--------------|----------------------|
-| 0.3.0–0.3.1 | `.devcontainer/docker-compose.yml` |
+| 0.3.0–0.3.2 | `.devcontainer/docker-compose.yml` |
 | 0.2.0–0.2.6 | `.devcontainer/compose.channels.yml` |
 | 0.1.2–0.1.7 | `.devcontainer/docker-compose.yml` |
 
