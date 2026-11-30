@@ -51,7 +51,7 @@ Test commands and the dedicated Redis procedure are in [Verification](REFERENCE.
 
 | Symptom | Fix |
 |---------|-----|
-| Build fails | `docker compose --env-file .devcontainer/.env -f .devcontainer/compose.channels.yml build --no-cache` |
+| Build fails | `docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml build --no-cache` |
 | Another computer or container cannot connect | Follow the address and firewall checks in [Network exposure](REFERENCE.md#network-exposure) |
 | Port stays unavailable after a change | See [Network exposure](REFERENCE.md#network-exposure) |
 | Files invisible or container unhealthy | See `HOST_WORKSPACE_PATH` in [Configuration](REFERENCE.md#configuration-devcontainerenv) |
