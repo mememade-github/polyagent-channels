@@ -29,30 +29,86 @@ echo ""
 # =============================================================================
 step "Setting permissions..."
 
-if [ -S /var/run/docker.sock ]; then
-    SOCK_GID=$(stat -c %g /var/run/docker.sock 2>/dev/null || true)
-    DOCKER_GROUP_GID=$(getent group docker 2>/dev/null | cut -d: -f3 || true)
-    if [ -z "$SOCK_GID" ]; then
-        echo "      WARN: could not read the group of docker.sock; docker access via the socket may be unavailable" >&2
-    elif [ "$SOCK_GID" = "0" ]; then
-        # Compatibility measure for a daemon that hands over its socket with
-        # group 0 (root), which the container user is not in. Applies only
-        # when the socket's group is 0; another group is matched by groupmod
-        # below and the socket is left alone. Limits: the socket is shared, so
-        # this changes its group for every container that mounts it and, where
-        # it is the host's own socket file, for the host, where this group
-        # number may belong to another group or to none; it is set only when
-        # this script runs, so a socket recreated later or changed by another
-        # container is not corrected until the next start; the mode is not
-        # changed, so a socket without group write permission stays unusable.
-        if ! sudo chgrp docker /var/run/docker.sock 2>/dev/null; then
-            echo "      WARN: could not set the group of docker.sock to docker; docker access via the socket may be unavailable" >&2
-        fi
-    elif [ "$SOCK_GID" != "$DOCKER_GROUP_GID" ]; then
-        if ! sudo groupmod -g "$SOCK_GID" docker 2>/dev/null; then
-            echo "      WARN: could not align docker group with docker.sock GID; docker access via the socket may be unavailable" >&2
+# The host socket is mounted at /var/run/docker-host.sock (docker-compose.yml);
+# clients use /var/run/docker.sock. No branch changes the mounted socket, which
+# every container on the daemon shares.
+DOCKER_SOURCE_SOCKET=/var/run/docker-host.sock
+DOCKER_SOCKET=/var/run/docker.sock
+DOCKER_PROXY_LOG=/tmp/polyagent-docker-proxy.log
+DOCKER_SOCKET_LOCK=/tmp/polyagent-docker-socket.lock
+DOCKER_PROXY_CMD="socat UNIX-LISTEN:${DOCKER_SOCKET},fork,mode=660,user=$(id -un),backlog=128 UNIX-CONNECT:${DOCKER_SOURCE_SOCKET}"
+
+docker_proxy_running() {
+    [ -S "$DOCKER_SOCKET" ] && [ ! -L "$DOCKER_SOCKET" ] &&
+        pgrep -x -f "$DOCKER_PROXY_CMD" >/dev/null 2>&1
+}
+
+docker_socket_setup() {
+    if [ ! -S "$DOCKER_SOURCE_SOCKET" ]; then
+        echo "      WARN: $DOCKER_SOURCE_SOCKET is not a socket (docker-compose.yml mounts the host socket there); docker access is unavailable" >&2
+        return 0
+    fi
+    local sock_gid docker_gid
+    sock_gid=$(stat -c %g "$DOCKER_SOURCE_SOCKET" 2>/dev/null || true)
+    docker_gid=$(getent group docker 2>/dev/null | cut -d: -f3 || true)
+    if [ -z "$sock_gid" ]; then
+        echo "      WARN: could not read the group of $DOCKER_SOURCE_SOCKET; docker access via the socket may be unavailable" >&2
+        return 0
+    fi
+    if [ "$sock_gid" != "$docker_gid" ] && [ "$sock_gid" != "0" ] &&
+        ! getent group "$sock_gid" >/dev/null 2>&1; then
+        if sudo groupmod -g "$sock_gid" docker 2>/dev/null; then
+            docker_gid=$sock_gid
+        else
+            echo "      WARN: could not align docker group with the socket's GID $sock_gid; using the proxy" >&2
         fi
     fi
+    if [ "$sock_gid" = "$docker_gid" ]; then
+        # Direct access: the docker group already has the socket's number.
+        if ! sudo ln -sfn "$DOCKER_SOURCE_SOCKET" "$DOCKER_SOCKET" 2>/dev/null; then
+            echo "      WARN: could not link $DOCKER_SOCKET to $DOCKER_SOURCE_SOCKET; docker access via the socket may be unavailable" >&2
+        fi
+        return 0
+    fi
+    # Compatibility measure, as in the devcontainers docker-outside-of-docker
+    # feature: the socket's group is 0 or a number another group in this
+    # container holds, so the user cannot be given that group without
+    # changing the shared socket or joining an unrelated group. A socat proxy
+    # owned by the user (mode 660) forwards to the mounted socket. Limits: if
+    # socat exits later, Docker access is lost until the next container start,
+    # and nothing warns then; the proxy log is $DOCKER_PROXY_LOG.
+    if ! docker_proxy_running; then
+        if ! sudo rm -f "$DOCKER_SOCKET" 2>/dev/null; then
+            echo "      WARN: could not replace $DOCKER_SOCKET with the proxy; docker access via the socket may be unavailable" >&2
+            return 0
+        fi
+        # stdin/stdout/stderr and the lock descriptor are not inherited, so
+        # the proxy holds neither the caller's output nor the lock.
+        # shellcheck disable=SC2086
+        sudo setsid $DOCKER_PROXY_CMD </dev/null >>"$DOCKER_PROXY_LOG" 2>&1 9>&- &
+        local i
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+            docker_proxy_running && break
+            sleep 0.5
+        done
+    fi
+    # A started or reused proxy counts only when the daemon answers through it.
+    if ! docker_proxy_running; then
+        echo "      WARN: the docker socket proxy did not start; see $DOCKER_PROXY_LOG" >&2
+    elif ! timeout 10 docker -H "unix://$DOCKER_SOCKET" version >/dev/null 2>&1; then
+        echo "      WARN: the docker socket proxy runs but the daemon did not answer through it; see $DOCKER_PROXY_LOG" >&2
+    fi
+    return 0
+}
+
+if command -v flock >/dev/null 2>&1; then
+    # The entrypoint run and path A's postCreateCommand run can overlap; two
+    # proxies would race on the same path.
+    if ! ( flock 9 && docker_socket_setup ) 9>"$DOCKER_SOCKET_LOCK"; then
+        echo "      WARN: could not take $DOCKER_SOCKET_LOCK; docker access via the socket may be unavailable" >&2
+    fi
+else
+    docker_socket_setup
 fi
 
 WS="/workspaces"

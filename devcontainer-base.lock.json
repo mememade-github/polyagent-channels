@@ -1,5 +1,5 @@
 {
-  "pin": "66a7c1396e5a8085bee993b18e92bfdce81c5bfc",
+  "pin": "9ad4ee8d272c49c98c70c7efa29aa41cdb4cca10",
   "blobs": {
     ".agents/hooks.json": "b5d68d4d4dc80509830f8ad65ffba5313d6b95f7",
     ".agents/hooks/claude-hooks-adapter.sh": "8289cab524550b73be8c9eebe7f5b4de952fc9e3",
@@ -27,10 +27,10 @@
     ".codex/hooks.json": "daa7cc77dd77bafe0f2ffe9e1f804b6bf45098fe",
     ".codex/hooks/pre-push-gate.sh": "4ed6a8b52607df1bcbf388f58fae704d6c0d61fd",
     ".codex/hooks/session-start.sh": "ab7a20984c40dc50e4148afd3f05887e3b754aa2",
-    ".devcontainer/Dockerfile": "0e1ce1cbe4df31db81091396917566e215f28077",
+    ".devcontainer/Dockerfile": "228b5479b04cb29014b5cc5d3f674d7ae5f3c506",
     ".devcontainer/codex-launcher.sh": "c44161e3bdd24b29c34dce7e75c4c0f0c2c3a812",
-    ".devcontainer/entrypoint.sh": "6ded5a1ee0adf609c6c861b79c258763d086d1c6",
-    ".devcontainer/setup-env.sh": "91b32a9f4a4305138d225bebb4998acc4f87930b",
+    ".devcontainer/entrypoint.sh": "f5265c4af1ea90aed0c7d0b8e2874b2cf87f9f09",
+    ".devcontainer/setup-env.sh": "b7669afc228c49342625a88979ca7db735501bac",
     ".devcontainer/verify-template.sh": "9b3120c811770088000e258f3b0e5450211cbf86",
     ".gitattributes": "5495240a49e0e558e0e89617b02b5b81489a5cc0",
     ".vscode/launch.json": "d4cdc31b714590903547506ee5d779d7bab4fd3e",

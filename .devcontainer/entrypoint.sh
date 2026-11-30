@@ -7,8 +7,8 @@
 # always applied.
 #
 # VS Code additionally runs postCreateCommand (setup-env.sh) once when the
-# container is created. The two runs can overlap in time; only the Codex
-# update is serialized (codex-launcher's flock).
+# container is created. The two runs can overlap in time; the Docker socket
+# setup (step 1) and the Codex update (codex-launcher) each take a flock.
 # =============================================================================
 
 # Run environment setup (non-fatal if it errors out)
