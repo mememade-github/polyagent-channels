@@ -564,6 +564,7 @@ receiver's first notice before it answers and does not exit while the receiver l
 | Operator interrupts the turn a notice started | No `Stop` hook runs; listens again after the next turn | No queued turn starts until the next user turn |
 | `/clear` | New session ID: the earlier receiver stops, the tools follow the new ID and [Reception](#reception) applies to the new session | — |
 | A second window opens the same session (`--continue` or `--resume` while the first is open) | The process that opened the session last receives its notices: the earlier window's receiver stops at its next cycle, that window is not woken and its `status` reports `other_process`. Once the later process ends, the earlier window listens again after its next turn | — |
+| The receiver cannot listen: no answer or a refusal from the service, or an unreadable key or state | It retries every 15 seconds. Once the failure has lasted 300 seconds, one fixed notice with the cause wakes the session; receivers started later in the same outage stay silent | The receiver queues the same notice once and keeps retrying; a failed queue is tried again at the next failed cycle |
 | Wake-up delay | A few seconds | Within about 10 seconds when the session runs without the shared background server. `status` reports `notify_failed` while `codex queue` keeps failing |
 
 A running receiver picks up newly joined topics on its next cycle, so the 30-second polling interval can add to the wake-up delay above; service and scheduling delays can make the cycle longer.

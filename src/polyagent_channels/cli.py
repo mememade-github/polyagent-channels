@@ -42,6 +42,12 @@ RECEIVER_RESTART = 'After handing off a notice, the Claude Code receiver restart
 CURSOR_SELECTION = 'With no cursor, use the saved position, or the current stream end for a new topic.'
 ERROR_RETRY_SECONDS = 15
 TAKEOVER_SECONDS = 60
+OUTAGE_NOTICE_SECONDS = 300
+SECONDS_PER_MINUTE = 60
+OUTAGE_NOTICE = ('Polyagent Channels adapter notice (fixed text, not written by a person or a peer): this session '
+                 'has not been listening to the channel for {minutes} minutes: {cause}. The background receiver keeps '
+                 'retrying and listens again by itself when the failure ends. Tell the operator; change nothing in the '
+                 'installation unless the operator asks. No channel reply is needed.')
 OTHER_PROCESS = ('Claude Code process {process} opened this session later and receives its channel notices; this '
                  'window is not woken by them. Continue in that window, or close it: this window then listens again '
                  'after its next turn.')
@@ -787,14 +793,8 @@ def rewake_claude(options, notices):
 
 def queue_codex(options, notices):
     """`codex queue` starts a turn when the open session is idle; a failed notice stays due for the next cycle."""
-    command = shutil.which('codex') or 'codex'
     for attempt in range(NOTICE_ATTEMPTS):
-        try:
-            done = subprocess.run([command, 'queue', '--thread', options.session_id, '--message', notice_text(notices)],
-                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
-        except (OSError, subprocess.SubprocessError):
-            done = None
-        if done is not None and done.returncode == 0:
+        if codex_queued(options, notice_text(notices)):
             record_notified(notices)
             options.notice_failed = False
             return False
@@ -804,7 +804,34 @@ def queue_codex(options, notices):
     return False
 
 
+def codex_queued(options, text):
+    command = shutil.which('codex') or 'codex'
+    try:
+        done = subprocess.run([command, 'queue', '--thread', options.session_id, '--message', text],
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
 NOTIFIERS = {'claude': rewake_claude, 'codex': queue_codex}
+
+
+def tell_claude_outage(options, outage):
+    """Claude Code shows a hook's stderr only when it exits 2, so a failure line is printed only to tell the session."""
+    print(outage_notice(outage), file=sys.stderr, flush=True)
+    record_told(options, outage)
+    return True
+
+
+def queue_codex_outage(options, outage):
+    """A failed queue leaves the session untold, so the next failed cycle tries again."""
+    if codex_queued(options, outage_notice(outage)):
+        record_told(options, outage)
+    return False
+
+
+OUTAGE_NOTIFIERS = {'claude': tell_claude_outage, 'codex': queue_codex_outage}
 
 
 def join_default_topic(options, key):
@@ -837,6 +864,7 @@ def watch_cycles(options, join_default):
     """Notify about peer messages until no topic is open, the session ends or it no longer applies."""
     owner = receiver_owner(options)
     notify = NOTIFIERS.get(options.client, rewake_claude)
+    tell_outage = OUTAGE_NOTIFIERS.get(options.client, tell_claude_outage)
     in_outage = False
     while receiver_wanted(options, owner):
         try:
@@ -846,11 +874,15 @@ def watch_cycles(options, join_default):
                 join_default_topic(options, key)
                 join_default = False
             notices, listening = watch_once(options, key)
-        except (httpx.HTTPError, ValueError, OSError):
-            record_hook(options, 'error')
-            if not in_outage:
+            end_outage(options)
+        except (httpx.HTTPError, ValueError, OSError) as failure:
+            outage = note_outage(options, failure)
+            # A hook's stderr reaches the session only with a later wake; watch started by hand shows it at once.
+            if not in_outage and options.command != 'hook':
                 print('channel receiver failed: check key, state and service', file=sys.stderr)
             in_outage = True
+            if outage_due(outage) and tell_outage(options, outage):
+                return 2
             time.sleep(ERROR_RETRY_SECONDS)
             continue
         in_outage = False
@@ -860,6 +892,51 @@ def watch_cycles(options, join_default):
             record_handoff(options, key)
             return 2
     return 0
+
+
+def note_outage(options, failure):
+    """Record a failed cycle. An outage starts at its first failed cycle and, across receiver restarts, keeps when
+    it began and whether the session was told."""
+    outage = {'since': time.time(), 'told': False, **recorded_outage(options).get('outage', {}),
+              'cause': outage_cause(options, failure)}
+    write_record(options, {'state': 'error', 'outage': outage})
+    return outage
+
+
+def outage_cause(options, failure):
+    if isinstance(failure, httpx.HTTPStatusError):
+        return ('refused by the channel service at ' + options.url + ' with HTTP status '
+                + str(failure.response.status_code))
+    if isinstance(failure, httpx.HTTPError):
+        return 'no answer from the channel service at ' + options.url
+    return 'the receiver cannot read its key or state'
+
+
+def outage_due(outage):
+    return not outage['told'] and time.time() - outage['since'] >= OUTAGE_NOTICE_SECONDS
+
+
+def outage_notice(outage):
+    return OUTAGE_NOTICE.format(minutes=int((time.time() - outage['since']) // SECONDS_PER_MINUTE), cause=outage['cause'])
+
+
+def record_told(options, outage):
+    write_record(options, {'state': 'error', 'outage': {**outage, 'told': True}})
+
+
+def end_outage(options):
+    """A completed cycle ends an outage silently; a later one is counted and told anew."""
+    callback = last_callback(options)
+    if callback and 'outage' in callback:
+        write_record(options, {'state': callback['state']})
+
+
+def recorded_outage(options):
+    """The outage the last record carries; a record that cannot be read carries none."""
+    with contextlib.suppress(ValueError, OSError, TypeError, LookupError):
+        outage = last_callback(options)['outage']
+        return {'outage': {'since': float(outage['since']), 'told': outage['told'] is True, 'cause': str(outage['cause'])}}
+    return {}
 
 
 def follow_configured_url(options):
@@ -962,6 +1039,11 @@ async def run_exchange(options, key):
 
 
 def record_hook(options, state):
+    """Record a receiver observation; an outage in progress stays recorded until a cycle completes."""
+    write_record(options, {'state': state, **recorded_outage(options)})
+
+
+def write_record(options, details):
     if not options.session_id:
         return
     directory = exchange.session_directory(options.state_dir, options.session_id)
@@ -969,7 +1051,7 @@ def record_hook(options, state):
         raise ValueError('state_invalid')
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     exchange.write_state(directory / 'last-hook.json',
-                         {'timestamp': time.time(), 'state': state, 'session_id': options.session_id})
+                         {'timestamp': time.time(), 'session_id': options.session_id, **details})
 
 
 def remember_client_session(options):
