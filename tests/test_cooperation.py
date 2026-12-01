@@ -717,16 +717,12 @@ def test_receiver_retries_after_service_failure_without_waking(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize('failures, outages', [([True, True, True], 1), ([True, True, False, True, True], 2)])
-def test_receiver_reports_once_per_outage_and_keeps_retries(tmp_path, monkeypatch, capsys, failures, outages):
+def test_receiver_started_by_hand_reports_once_per_outage_and_keeps_retries(tmp_path, monkeypatch, capsys, failures, outages):
     opened(tmp_path)
-    selected = hook_options(tmp_path)
-    selected.session_id = 'native-a'
+    selected = cli.command_parser().parse_args(['--state-dir', str(tmp_path), '--session-id', 'native-a', 'watch'])
+    apply_config(selected, [])
     remaining = list(failures)
-    recorded, pauses = [], []
-    original = cli.record_hook
-    def record(options, state):
-        recorded.append(state)
-        original(options, state)
+    pauses = []
     def watch(options, key):
         if remaining.pop(0):
             raise httpx.ConnectError('synthetic-sensitive-detail')
@@ -735,12 +731,99 @@ def test_receiver_reports_once_per_outage_and_keeps_retries(tmp_path, monkeypatc
     monkeypatch.setattr(cli, 'read_secret', lambda path: 'synthetic-key')
     monkeypatch.setattr(cli, 'receiver_wanted', lambda options, owner: bool(remaining))
     monkeypatch.setattr(cli, 'watch_once', watch)
-    monkeypatch.setattr(cli, 'record_hook', record)
     monkeypatch.setattr(cli.time, 'sleep', lambda delay: pauses.append((delay, cli.last_callback(selected)['state'])))
     status = cli.watch_cycles(selected, False)
-    assert (status, capsys.readouterr().err.splitlines(), recorded, pauses, cli.last_callback(selected)['state']) == (
-        0, ['channel receiver failed: check key, state and service'] * outages,
-        ['error' if failure else 'waiting' for failure in failures], [(15, 'error')] * sum(failures), 'error')
+    assert (status, capsys.readouterr().err.splitlines(), pauses, cli.last_callback(selected)['state']) == (
+        0, ['channel receiver failed: check key, state and service'] * outages, [(15, 'error')] * sum(failures), 'error')
+
+
+NO_ANSWER = httpx.ConnectError('synthetic-sensitive-detail')
+NOTICE_CYCLES = cli.OUTAGE_NOTICE_SECONDS // cli.ERROR_RETRY_SECONDS + 1
+
+
+def told(cause, minutes=cli.OUTAGE_NOTICE_SECONDS // 60):
+    return cli.OUTAGE_NOTICE.format(minutes=minutes, cause=cause)
+
+
+@pytest.fixture
+def outage(tmp_path, monkeypatch):
+    """Drive receiver cycles on a stubbed clock. Each outcome is a failure raised after the cycle recorded waiting,
+    or None for a completed cycle; each pause advances the clock by its delay. Return the status and last record."""
+    opened(tmp_path)
+    clock, remaining = [time.time()], []
+    def watch(options, key):
+        cli.record_hook(options, 'waiting')
+        failure = remaining.pop(0)
+        if failure is not None:
+            raise failure
+        return [], True
+    monkeypatch.setattr(cli.time, 'time', lambda: clock[0])
+    monkeypatch.setattr(cli.time, 'sleep', lambda delay: clock.__setitem__(0, clock[0] + delay))
+    monkeypatch.setattr(cli, 'read_secret', lambda path: 'synthetic-key')
+    monkeypatch.setattr(cli, 'receiver_wanted', lambda options, owner: bool(remaining))
+    monkeypatch.setattr(cli, 'watch_once', watch)
+    def run(command, outcomes, *arguments):
+        remaining[:] = outcomes
+        argv = ['--url', 'http://synthetic-service', '--state-dir', str(tmp_path), '--session-id', 'native-a', *arguments]
+        selected = cli.command_parser().parse_args([*argv, command])
+        apply_config(selected, argv)
+        return cli.watch_cycles(selected, False), cli.last_callback(selected)
+    return run
+
+
+def test_hook_receiver_tells_its_session_once_when_it_cannot_listen(outage, capsys):
+    first, first_record = outage('hook', [NO_ANSWER] * NOTICE_CYCLES)
+    first_error = capsys.readouterr().err
+    restarted, record = outage('hook', [NO_ANSWER] * 3)
+    assert (first, first_error.strip(), restarted, capsys.readouterr().err, record['outage']['told'],
+            record['outage']['since']) == (
+        2, told('no answer from the channel service at http://synthetic-service'), 0, '', True,
+        first_record['outage']['since'])
+
+
+@pytest.mark.parametrize('failure, cause', [
+    (httpx.HTTPStatusError('synthetic', request=httpx.Request('GET', 'http://synthetic-service'), response=httpx.Response(503)),
+     'refused by the channel service at http://synthetic-service with HTTP status 503'),
+    (ValueError('key_missing: synthetic-path'), 'the receiver cannot read its key or state')])
+def test_outage_notice_names_the_cause(outage, capsys, failure, cause):
+    assert (outage('hook', [failure] * NOTICE_CYCLES)[0], capsys.readouterr().err.strip()) == (2, told(cause))
+
+
+def test_completed_cycle_ends_a_short_outage_silently_and_a_later_one_is_counted_anew(outage, capsys):
+    short, record = outage('hook', [NO_ANSWER] * (NOTICE_CYCLES - 1) + [None])
+    short_error = capsys.readouterr().err
+    later = outage('hook', [NO_ANSWER] * NOTICE_CYCLES)[0]
+    assert (short, short_error, record, later, capsys.readouterr().err.strip()) == (
+        0, '', {'timestamp': record['timestamp'], 'session_id': 'native-a', 'state': 'waiting'}, 2,
+        told('no answer from the channel service at http://synthetic-service'))
+
+
+def test_codex_receiver_queues_the_outage_notice_until_it_is_taken_and_keeps_retrying(outage, monkeypatch):
+    queued, outcomes = [], iter([1, 0])
+    def run(command, **settings):
+        queued.append(command[-1])
+        return subprocess.CompletedProcess(command, next(outcomes))
+    monkeypatch.setattr(cli.subprocess, 'run', run)
+    status, record = outage('watch', [NO_ANSWER] * (NOTICE_CYCLES + 2), '--client', 'codex')
+    assert (status, queued, record['outage']['told']) == (
+        0, [told('no answer from the channel service at http://synthetic-service')] * 2, True)
+
+
+def test_a_wake_after_an_outage_carries_only_the_wake_notice(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, 'read_secret', lambda path: 'synthetic-key')
+    monkeypatch.delenv('CLAUDE_PID', raising=False)
+    stream = peer_stream([{'id': '1-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'work'}])
+    down = [True]
+    def handler(request):
+        if down[0]:
+            raise httpx.ConnectError('synthetic-sensitive-detail')
+        return stream.handle_request(request)
+    use_transport(monkeypatch, httpx.MockTransport(handler))
+    monkeypatch.setattr(cli.time, 'sleep', lambda delay: down.__setitem__(0, False))
+    exchange.open_exchange(tmp_path, 'idle-session', exchange.new_state('idle-session', {**TARGET, 'conversation_id': 'main'}, 600))
+    monkeypatch.setattr('sys.stdin', io.StringIO(json.dumps({'session_id': 'idle-session', 'hook_event_name': 'Stop'})))
+    status = cli.run_hook(hook_options(tmp_path))
+    assert (status, capsys.readouterr().err.strip()) == (2, cli.WAKE_NOTICE.format(topics='channel general conversation_id main'))
 
 
 def configured_receiver(tmp_path, monkeypatch, argv, change):
