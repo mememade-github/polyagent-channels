@@ -4,6 +4,13 @@ The procedure, backup and rollback are in
 [REFERENCE.md § Upgrade and rollback](REFERENCE.md#upgrade-and-rollback). This
 file lists only what a release needs beyond that procedure.
 
+## 0.4.2
+
+### Upgrading from 0.4.1 or earlier
+
+[Update each client](REFERENCE.md#updating-a-client). With an earlier client,
+a session whose window was closed stays listed as away for up to 7 days.
+
 ## 0.4.1
 
 ### Upgrading from 0.4.0 or earlier
