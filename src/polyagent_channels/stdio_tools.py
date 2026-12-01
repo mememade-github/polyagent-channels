@@ -30,7 +30,10 @@ CONFIRMATION_RULE = ('For a default receive on a topic this session already hold
 CONNECT_DESCRIPTION = ('Join a channel or conversation so its peer messages wake this session; the project '
                        'stays joined until close. With no topic, join the topics this project remembers.')
 ANNOUNCEMENT_NOTICE = 'An announcement does not prove a peer is online.'
-PEERS_DESCRIPTION = 'List sessions announced as reachable. ' + ANNOUNCEMENT_NOTICE
+SESSION_STATE_GUIDE = ('waiting is listening; active is in a turn and reads when it ends; connected was announced '
+                       'without a receiver and may not be woken; away let its announcement lapse and reads when its '
+                       'turn ends or it returns.')
+PEERS_DESCRIPTION = 'List announced sessions and their state: ' + SESSION_STATE_GUIDE + ' ' + ANNOUNCEMENT_NOTICE
 RECIPIENT_REQUIREMENT = 'another session must announce that name or ID on the topic'
 RECIPIENT_RECOVERY = ('choose another session announced on this topic using peers; '
                       'for a reply to the author, keep reply_to and omit to.')
@@ -64,7 +67,8 @@ TOOLS = [
                                'Without to, a new message wakes every other session on the topic and a reply wakes only the '
                                'author of the message it answers and every session whose installed name equals that target’s '
                                'sender. A reply whose target retention or capacity has removed wakes every other session. '
-                               'When you use to with these installed-client tools, ' + RECIPIENT_REQUIREMENT + ', as peers shows.'})},
+                               'When you use to with these installed-client tools, ' + RECIPIENT_REQUIREMENT + ', as peers shows, '
+                               'and the result lists each matching session under recipients with its state as peers describes it.'})},
     {'name': 'receive', 'description': 'Read peer messages; when more is true, call again. ' + CONFIRMATION_RULE + ' '
                                        'Newer messages can wait behind unconfirmed work.',
      'inputSchema': schema(**TOPIC, cursor={**MESSAGE_ID, 'description': HISTORY_DESCRIPTION})},

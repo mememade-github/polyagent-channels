@@ -105,6 +105,30 @@ def test_publish_tool_refuses_an_empty_recipient(tmp_path, monkeypatch, installe
     assert (result['isError'], result['content'][0]['text'].strip()) == (True, 'channel client failed: recipient_invalid')
 
 
+def test_publish_tool_result_reports_the_addressed_session_state(tmp_path, monkeypatch, installed_archive):
+    monkeypatch.setenv('CLAUDE_CODE_SESSION_ID', 'session')
+    (tmp_path / 'config.json').write_text('{"url":"http://synthetic-service"}')
+    key = tmp_path / '.env/channel.key'
+    key.parent.mkdir(mode=0o700)
+    key.write_text('synthetic-key')
+    key.chmod(0o600)
+    installed_archive.write_text(
+        'import httpx\n'
+        'from polyagent_channels import cli\n'
+        'original = httpx.Client\n'
+        'peer = {"session_id": "peer-session", "name": "peer", "state": "away", "topics": ["general/main"], "last_seen_ms": 5}\n'
+        'def respond(request):\n'
+        '    if request.url.path == "/sessions":\n'
+        '        return httpx.Response(200, json={"sessions": [peer]})\n'
+        '    return httpx.Response(200, json={"id": "1-0", "channel": "general", "conversation_id": "main"})\n'
+        'cli.httpx.Client = lambda **settings: original(transport=httpx.MockTransport(respond), **settings)\n'
+        'cli.main()\n')
+    result = stdio_tools.call(adapter_options(tmp_path, 'claude'),
+                              {'name': 'publish', 'arguments': {'text': 'hello', 'to': 'peer'}}, None)
+    assert (result['isError'], json.loads(result['content'][0]['text']).get('recipients')) == (
+        False, [{'name': 'peer', 'session_id': 'peer-session', 'state': 'away', 'last_seen_ms': 5}])
+
+
 @pytest.mark.parametrize('arguments, expected', [
     ({}, ['connect']),
     ({'channel': 'review'}, ['connect', 'review']),

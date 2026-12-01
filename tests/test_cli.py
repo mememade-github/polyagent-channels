@@ -838,6 +838,23 @@ def test_publish_accepts_shared_name_or_session_id(connection_client, recipient)
     assert (session.messages[-1]['to'], 'to' in result) == (recipient, False)
 
 
+@pytest.mark.parametrize('arguments, expected', [
+    (('--to', 'peer'), [{'name': 'peer', 'session_id': 'away-session', 'state': 'away', 'last_seen_ms': 1000},
+                        {'name': 'peer', 'session_id': 'connected-session', 'state': 'connected', 'last_seen_ms': 2000}]),
+    ((), None),
+], ids=['addressed', 'unaddressed'])
+def test_publish_reports_the_state_of_each_addressed_session(connection_client, arguments, expected):
+    session = connection_client
+    session.presence.extend([
+        {'session_id': 'away-session', 'client': 'claude', 'name': 'peer', 'state': 'away', 'topics': ['general/main'],
+         'ttl_seconds': 604800, 'last_seen_ms': 1000, 'expires_at_ms': 604801000},
+        {'session_id': 'connected-session', 'client': 'codex', 'name': 'peer', 'state': 'connected', 'topics': ['general/main'],
+         'ttl_seconds': 600, 'last_seen_ms': 2000, 'expires_at_ms': 602000},
+        {'session_id': 'elsewhere', 'name': 'peer', 'state': 'waiting', 'topics': ['review/main'], 'last_seen_ms': 3000}])
+    result = session.invoke('publish', '--text', 'hello', *arguments)
+    assert result.get('recipients') == expected
+
+
 @pytest.mark.parametrize('recipient, for_you', [('native-self', True), ('검사 agent', True), ('someone else', False)])
 def test_recipient_controls_read_annotation_and_unconfirmed_work(named_connection_client, recipient, for_you):
     session = named_connection_client
@@ -1552,7 +1569,7 @@ def test_refused_state_leaves_the_saved_one_readable(tmp_path):
 
 def test_failed_publish_leaves_no_state(connection_client, monkeypatch):
     session = connection_client
-    monkeypatch.setattr(cli, 'post_message', lambda *args: httpx.Response(503))
+    monkeypatch.setattr(cli, 'post_message', lambda *args: ([], httpx.Response(503)))
     with pytest.raises(ValueError, match='HTTP 503'):
         session.invoke('publish', '--text', 'failed request')
     assert exchange.list_states(session.directory, 'native-self') == []
