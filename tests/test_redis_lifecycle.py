@@ -48,6 +48,7 @@ def test_session_topics_round_trip(database, monkeypatch):
     connection, _, _, owned = database
     session_id = 'rooms-test-' + uuid.uuid4().hex
     owned.add('channels:session:' + session_id)
+    owned.add('channels:remembered:' + session_id)
 
     async def announce():
         storage = AsyncRedis.from_url(os.environ['REDIS_TEST_URL'], decode_responses=True)
@@ -61,6 +62,35 @@ def test_session_topics_round_trip(database, monkeypatch):
     result = asyncio.run(announce())
     assert (result, connection.hget('channels:session:' + session_id, 'topics')) == (
         (['general/main', 'review/design'],) * 3, '["general/main", "review/design"]')
+
+
+def test_concurrent_announcements_list_live_and_away_sessions(database, monkeypatch):
+    """Sessions announcing at once: short leases lapse into away rows, long ones stay live, and a newer namesake wins."""
+    from redis.asyncio import Redis as AsyncRedis
+
+    connection, _, _, owned = database
+    prefix = 'away-test-' + uuid.uuid4().hex
+    lapsing = [f'{prefix}-lapsing-{number}' for number in range(40)]
+    live = [f'{prefix}-live-{number}' for number in range(40)]
+    owned.update(key + session_id for key in ('channels:session:', 'channels:remembered:') for session_id in lapsing + live)
+
+    async def announce_and_list():
+        storage = AsyncRedis.from_url(os.environ['REDIS_TEST_URL'], decode_responses=True)
+        monkeypatch.setattr(persistence, 'redis', storage)
+        await asyncio.gather(*(persistence.lease_session(session_id, 'active', 1, name=session_id, topics=['general/main'])
+                               for session_id in lapsing),
+                             *(persistence.lease_session(session_id, 'waiting', 90, name=session_id) for session_id in live))
+        await asyncio.sleep(1.5)
+        # The newest announcement under a lapsed name hides the lapsed session.
+        await asyncio.gather(*(persistence.lease_session(session_id, 'closed', 1, name=lapsing[0]) for session_id in live[:1]))
+        listed = await persistence.list_sessions()
+        await storage.aclose()
+        return listed['sessions']
+
+    sessions = asyncio.run(announce_and_list())
+    lifetimes = {connection.ttl('channels:remembered:' + session_id) for session_id in lapsing + live}
+    assert ({session['session_id']: session['state'] for session in sessions}, min(lifetimes) > 604790) == (
+        {**{session_id: 'away' for session_id in lapsing[1:]}, **{session_id: 'waiting' for session_id in live[1:]}}, True)
 
 
 def assert_accounting(connection):

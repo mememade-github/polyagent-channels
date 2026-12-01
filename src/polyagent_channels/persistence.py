@@ -47,7 +47,13 @@ READ_TIMEOUT = 0
 MAX_READ_TIMEOUT = 60
 MAX_READ_LIMIT = 100
 SESSION_STATES = ('connected', 'waiting', 'active', 'closed')
+LISTENING_STATES = ('waiting', 'active')
+AWAY_STATE = 'away'
 MAX_SESSION_TTL = 600
+SESSION_KEY = 'channels:session:'
+REMEMBERED_KEY = 'channels:remembered:'
+REMEMBERED_SESSION_DAYS = 7
+REMEMBERED_SESSION_SECONDS = REMEMBERED_SESSION_DAYS * 86_400
 MAX_CLIENT_LABEL_BYTES = 64
 STORAGE_STATE_REPLIES = frozenset({
     'Invalid message lifecycle arguments', 'Unsupported message storage version', 'Message clock must be empty',
@@ -181,8 +187,12 @@ async def lease_session(session_id: str, state: str, ttl_seconds: int,
     if topics is not None:
         validate_topics(topics)
         record['topics'] = json.dumps(topics)
-    key = 'channels:session:' + session_id
+    key = SESSION_KEY + session_id
+    remembered = REMEMBERED_KEY + session_id
     async with redis.pipeline(transaction=True) as transaction:
+        # The remembered copy outlives the lease, so a session that stops renewing during a long turn stays addressable.
+        transaction.hset(remembered, mapping=record)
+        transaction.expire(remembered, REMEMBERED_SESSION_SECONDS)
         transaction.hset(key, mapping=record)
         transaction.expire(key, ttl_seconds)
         transaction.hgetall(key)
@@ -202,21 +212,59 @@ def session_record(fields, remaining_ms, now):
             'expires_at_ms': expires_at_ms}
 
 
+def remembered_record(fields, remaining_ms, now):
+    """The remembered lifetime replaces the lease's, so last_seen_ms is the time of the last announcement."""
+    return session_record({**fields, 'ttl_seconds': str(REMEMBERED_SESSION_SECONDS)}, remaining_ms, now)
+
+
 async def list_sessions() -> dict:
-    """List unexpired lease observations; absent sessions may simply be disconnected."""
-    keys = [key async for key in redis.scan_iter(match='channels:session:*', count=100)]
+    """List unexpired lease observations and away sessions; absent sessions may simply be disconnected."""
+    lease_keys = [key async for key in redis.scan_iter(match=SESSION_KEY + '*', count=100)]
+    remembered_keys = [key async for key in redis.scan_iter(match=REMEMBERED_KEY + '*', count=100)]
+    stored, now = await stored_sessions(lease_keys + remembered_keys)
+    live = {fields['session_id']: session_record(fields, remaining_ms, now)
+            for fields, remaining_ms in unexpired(stored[:len(lease_keys)])}
+    remembered = {fields['session_id']: remembered_record(fields, remaining_ms, now)
+                  for fields, remaining_ms in unexpired(stored[len(lease_keys):])}
+    listed = {**away_records(live, remembered), **open_records(live)}
+    return {'sessions': [listed[key] for key in sorted(listed)]}
+
+
+async def stored_sessions(keys):
     async with redis.pipeline(transaction=True) as transaction:
-        for key in keys:
-            transaction.hgetall(key)
-            transaction.pttl(key)
+        queue_session_reads(transaction, keys)
         transaction.time()
         results = await transaction.execute()
-    now = results[-1]
-    records = {value['session_id']: session_record(value, remaining_ms, now)
-               for value, remaining_ms in zip(results[:-1:2], results[1:-1:2])
-               if value and remaining_ms > 0}
-    return {'sessions': [records[key] for key in sorted(records)
-                         if records[key]['state'] != 'closed']}
+    return list(zip(results[:-1:2], results[1:-1:2])), results[-1]
+
+
+def queue_session_reads(transaction, keys):
+    for key in keys:
+        transaction.hgetall(key)
+        transaction.pttl(key)
+
+
+def unexpired(stored):
+    return [(fields, remaining_ms) for fields, remaining_ms in stored if fields and remaining_ms > 0]
+
+
+def open_records(records):
+    return {session_id: record for session_id, record in records.items() if record['state'] != 'closed'}
+
+
+def away_records(live, remembered):
+    """A named session whose lease lapsed while it listened, unless a session announced its name since."""
+    taken = {record['name'] for record in open_records(live).values()}
+    latest = latest_by_name(remembered.values())
+    return {session_id: {**record, 'state': AWAY_STATE} for session_id, record in remembered.items()
+            if session_id not in live and record['state'] in LISTENING_STATES
+            and record['name'] not in taken and latest.get(record['name']) is record}
+
+
+def latest_by_name(records):
+    """The last announcement under each name, whatever its state; equal times resolve by session ID."""
+    ordered = sorted(records, key=lambda record: (record['last_seen_ms'], record['session_id']))
+    return {record['name']: record for record in ordered if record['name'] is not None}
 
 
 async def publish(channel: str, text: str, session_id: str, reply_to: str | None = None,

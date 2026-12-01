@@ -91,7 +91,7 @@ def test_lease_timestamps_follow_delayed_redis_commit(session_storage):
 @pytest.mark.parametrize('updates', [
     {'session_id': '../bad'}, {'state': 'online'}, {'state': []}, {'ttl_seconds': True},
     {'ttl_seconds': 0}, {'ttl_seconds': 601}, {'ttl_seconds': 1.5}, {'ttl_seconds': '90'},
-    {'client': ''}, {'client': 'x' * 65}, {'client': 1}, {'name': ' '}, {'name': '🙂' * 65},
+    {'client': ''}, {'client': 'x' * 65}, {'client': 1}, {'name': ' '}, {'name': '🙂' * 65}, {'state': 'away'},
 ])
 def test_invalid_lease_is_rejected_before_storage(storage, updates):
     arguments = {'session_id': 'synthetic-session', 'state': 'waiting', 'ttl_seconds': 90, **updates}
@@ -129,6 +129,71 @@ def test_list_sessions_sorts_by_session_id(session_storage, monkeypatch):
         stored_session('mike'), 90000, (1700, 123000)]
     result = asyncio.run(persistence.list_sessions())
     assert [record['session_id'] for record in result['sessions']] == ['alpha', 'mike', 'zulu']
+
+
+REMEMBERED_MS = persistence.REMEMBERED_SESSION_SECONDS * 1000
+
+
+def listed_sessions(session_storage, monkeypatch, leases, remembered):
+    """Serve lease rows under channels:session:* and remembered rows under channels:remembered:*; the transaction
+    answers each queued command for the key it names."""
+    storage, transaction = session_storage
+    stored = {**{'channels:session:' + row['session_id']: (row, remaining) for row, remaining in leases},
+              **{'channels:remembered:' + row['session_id']: (row, remaining) for row, remaining in remembered}}
+    queued = []
+
+    async def scan(match, count):
+        for key in [key for key in stored if key.startswith(match[:-1])]:
+            yield key
+
+    monkeypatch.setattr(storage, 'scan_iter', scan)
+    transaction.hgetall.side_effect = lambda key: queued.append(stored[key][0])
+    transaction.pttl.side_effect = lambda key: queued.append(stored[key][1])
+    transaction.execute.side_effect = lambda: [*queued, (1700, 123000)]
+    return asyncio.run(persistence.list_sessions())['sessions']
+
+
+def remembered_row(session_id, age_ms, **updates):
+    """A remembered record last announced age_ms before the listing."""
+    return stored_session(session_id, name='peer', topics='["general/main"]', **updates), REMEMBERED_MS - age_ms
+
+
+@pytest.mark.parametrize('state', ['waiting', 'active'])
+def test_session_that_lapsed_while_listening_is_listed_as_away(session_storage, monkeypatch, state):
+    sessions = listed_sessions(session_storage, monkeypatch, [], [remembered_row('lapsed', 5000, state=state)])
+    assert sessions == [{'session_id': 'lapsed', 'client': None, 'name': 'peer', 'state': 'away', 'topics': ['general/main'],
+                         'ttl_seconds': 604800, 'last_seen_ms': 1695123, 'expires_at_ms': 1700123 + REMEMBERED_MS - 5000}]
+
+
+@pytest.mark.parametrize('leases, remembered, expected', [
+    ([], [(stored_session('unnamed'), REMEMBERED_MS - 5000)], []),
+    ([], [remembered_row('lapsed', 5000, state='connected')], []),
+    ([], [remembered_row('lapsed', 5000, state='closed')], []),
+    ([(stored_session('live', name='peer'), 90000)], [remembered_row('lapsed', 5000)], [('live', 'waiting')]),
+    ([(stored_session('live', name='peer', state='connected'), 90000)], [remembered_row('lapsed', 5000)], [('live', 'connected')]),
+    ([], [remembered_row('older', 9000), remembered_row('newer', 5000, state='closed')], []),
+    ([], [remembered_row('older', 9000), remembered_row('newer', 5000, state='connected')], []),
+    ([], [remembered_row('older', 9000), remembered_row('newer', 5000)], [('newer', 'away')]),
+    ([(stored_session('lapsed', name='peer'), 90000)], [remembered_row('lapsed', 5000)], [('lapsed', 'waiting')]),
+], ids=['unnamed', 'last-connected', 'last-closed', 'live-name', 'connected-name', 'later-closed', 'later-connected',
+        'later-waiting', 'own-lease'])
+def test_away_listing_excludes_sessions_superseded_or_not_listening(session_storage, monkeypatch, leases, remembered, expected):
+    """A lapsed session under another name stays away beside each excluded case."""
+    control = remembered_row('control', 7000)
+    control[0]['name'] = 'other'
+    sessions = listed_sessions(session_storage, monkeypatch, leases, [*remembered, control])
+    assert [(session['session_id'], session['state']) for session in sessions] == sorted([*expected, ('control', 'away')])
+
+
+def test_lease_remembers_the_session_in_the_same_transaction(session_storage):
+    storage, transaction = session_storage
+    transaction.execute.return_value = [1, True, 1, True, stored_session(), 90000, (1700, 123000)]
+    asyncio.run(persistence.lease_session('synthetic-session', 'waiting', 90, name='peer'))
+    record = {'session_id': 'synthetic-session', 'state': 'waiting', 'ttl_seconds': 90, 'name': 'peer'}
+    assert (storage.pipeline.call_args.kwargs, [call.args for call in transaction.expire.call_args_list],
+            [call.kwargs['mapping'] for call in transaction.hset.call_args_list]) == (
+        {'transaction': True}, [('channels:remembered:synthetic-session', 604800), ('channels:session:synthetic-session', 90)],
+        [record, record])
 
 
 @pytest.mark.parametrize('method,path', [('GET', '/channels/general/cursor'), ('GET', '/sessions'), ('POST', '/sessions')])
