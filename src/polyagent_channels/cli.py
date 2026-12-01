@@ -45,6 +45,7 @@ OBSERVATION_FRESH_SECONDS = 90
 NOTICE_ATTEMPTS = 3
 LIVE_LEASE_SECONDS = 90
 ACTIVE_LEASE_SECONDS = 600
+CLOSED_LEASE_SECONDS = 1
 PAGE_SIZE = 100
 MAX_SCANNED_PAGES = 50
 RECIPIENT_FIELDS = ('name', 'session_id', 'state', 'last_seen_ms')
@@ -694,10 +695,15 @@ def receiver_wanted(options, owner):
         return False
     if options.command == 'hook' and current_client_session(options) not in (None, options.session_id):
         return False
+    return not binding_removed(options)
+
+
+def binding_removed(options):
+    """Uninstall removed this receiver's project and client, whether or not other installations keep the root."""
     if not options.config:
-        return True
+        return False
     from polyagent_channels.setup import canonical_path, installed_project
-    return installed_project(canonical_path(installation_root(options)), canonical_path(options.project), options.client) is not None
+    return installed_project(canonical_path(installation_root(options)), canonical_path(options.project), options.client) is None
 
 
 def live_topic_paths(options):
@@ -830,10 +836,19 @@ def run_receiver(options, join_default=False, redeliver=False):
         if redeliver:
             exchange.redeliver_unconfirmed(options.state_dir, options.session_id)
         status = watch_cycles(options, join_default)
+    if status == 0 and binding_removed(options):
+        announce_removal(options)
     if status == 0 and options.config and not Path(options.config).exists():
         from polyagent_channels.setup import finish_removal
         finish_removal(installation_root(options))
     return status
+
+
+def announce_removal(options):
+    """Closing the announcement lets the removed installation's name leave peers. Presence is advisory: no key
+    or an unreachable service must neither block removal nor change the exit status."""
+    with contextlib.suppress(httpx.HTTPError, ValueError, OSError):
+        announce_presence(options, read_secret(options.key_file), 'closed', CLOSED_LEASE_SECONDS)
 
 
 def open_topic(options, target):
@@ -885,7 +900,7 @@ async def run_exchange(options, key):
         return 0
     close_topic(options, target)
     live = bool(live_topic_paths(options)[0])
-    announce_presence(options, key, 'connected' if live else 'closed', LIVE_LEASE_SECONDS if live else 1)
+    announce_presence(options, key, 'connected' if live else 'closed', LIVE_LEASE_SECONDS if live else CLOSED_LEASE_SECONDS)
     print(json.dumps({'type': 'closed', **target}))
     return 0
 
