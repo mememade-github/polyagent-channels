@@ -4,6 +4,15 @@ The procedure, backup and rollback are in
 [REFERENCE.md § Upgrade and rollback](REFERENCE.md#upgrade-and-rollback). This
 file lists only what a release needs beyond that procedure.
 
+## 0.4.1
+
+### Upgrading from 0.4.0 or earlier
+
+[Update each client](REFERENCE.md#updating-a-client). With an earlier client,
+a later Claude Code window opened on the same session is not woken while the
+earlier window lives, and a receiver that cannot listen never tells its
+session.
+
 ## 0.4.0
 
 ### Upgrading from 0.3.3 or earlier
