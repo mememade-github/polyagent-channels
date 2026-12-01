@@ -4,6 +4,8 @@ import fcntl
 import io
 import json
 import os
+import signal
+import socket
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -654,7 +656,7 @@ def slot_attempt(tmp_path, monkeypatch, window, release):
             os.close(holders.pop())
     monkeypatch.setattr(exchange.time, 'monotonic', lambda: clock[0])
     monkeypatch.setattr(exchange.time, 'sleep', pause)
-    monkeypatch.setattr(cli, 'watch_cycles', lambda options, join_default: watched.append(options.session_id) or 0)
+    monkeypatch.setattr(cli, 'watch_cycles', lambda options, join_default, owner: watched.append(options.session_id) or 0)
     cli.run_receiver(window_options(tmp_path, window))
     for holder in holders:
         os.close(holder)
@@ -700,6 +702,133 @@ def test_receiver_stops_when_its_owner_is_gone(tmp_path):
     assert cli.receiver_wanted(hook_options(tmp_path), process.pid) is False
 
 
+@pytest.fixture
+def announced(tmp_path, monkeypatch):
+    """Presence states a synthetic service received for shared-session, each with whether a receiver held the
+    session's slot then. The SIGTERM handler that run_receiver installs is restored afterwards."""
+    states = []
+    directory = exchange.session_directory(tmp_path, 'shared-session')
+    def record(request):
+        with exchange.receiver_slot(directory) as free:
+            states.append((json.loads(request.content)['state'], not free))
+        return httpx.Response(200, json={})
+    use_transport(monkeypatch, httpx.MockTransport(record))
+    monkeypatch.setattr(cli, 'read_secret', lambda path: 'synthetic-key')
+    previous = signal.getsignal(signal.SIGTERM)
+    yield states
+    signal.signal(signal.SIGTERM, previous)
+
+
+def close_window(process):
+    process.kill()
+    process.wait()
+
+
+def terminate_watching(options, join_default, owner):
+    signal.raise_signal(signal.SIGTERM)
+    pytest.fail('SIGTERM must end the receiver')
+
+
+def test_receiver_ended_by_sigterm_announces_closed_while_it_holds_the_slot(tmp_path, two_windows, announced, monkeypatch):
+    close_window(two_windows[0])
+    monkeypatch.setattr(cli, 'watch_cycles', terminate_watching)
+    with pytest.raises(SystemExit) as ended:
+        cli.run_receiver(window_options(tmp_path, two_windows[1]))
+    assert (ended.value.code, announced) == (0, [('closed', True)])
+
+
+def test_receiver_whose_owner_is_gone_announces_closed_while_it_holds_the_slot(tmp_path, two_windows, announced):
+    for window in two_windows:
+        close_window(window)
+    assert (cli.run_receiver(window_options(tmp_path, two_windows[1])), announced) == (0, [('closed', True)])
+
+
+def test_closing_one_of_two_live_windows_announces_nothing(tmp_path, two_windows, announced, monkeypatch):
+    monkeypatch.setattr(cli, 'watch_cycles', terminate_watching)
+    with pytest.raises(SystemExit):
+        cli.run_receiver(window_options(tmp_path, two_windows[1]))
+    assert announced == []
+
+
+def test_sigterm_while_waiting_for_the_slot_announces_nothing(tmp_path, two_windows, announced, monkeypatch):
+    """The later window waits for the earlier receiver's slot; the earlier window closes and then this one."""
+    directory = exchange.session_directory(tmp_path, 'shared-session')
+    directory.mkdir(parents=True)
+    holder = exchange.acquire_lock(directory / 'receiver.lock', fcntl.LOCK_EX)
+    def close_both(seconds):
+        close_window(two_windows[0])
+        signal.raise_signal(signal.SIGTERM)
+    monkeypatch.setattr(exchange.time, 'sleep', close_both)
+    monkeypatch.setattr(cli, 'watch_cycles', lambda options, join_default, owner: pytest.fail('never got the slot'))
+    with pytest.raises(SystemExit):
+        cli.run_receiver(window_options(tmp_path, two_windows[1]))
+    os.close(holder)
+    assert announced == []
+
+
+# The key reader and client class themselves, read at import before the announced fixture replaces them.
+READ_SECRET = cli.read_secret
+HTTP_CLIENT = httpx.Client
+
+
+def answer_announcements(monkeypatch, handler):
+    monkeypatch.setattr(cli.httpx, 'Client', lambda **settings: HTTP_CLIENT(transport=httpx.MockTransport(handler), **settings))
+
+
+def refuse_with_status(monkeypatch):
+    answer_announcements(monkeypatch, lambda request: httpx.Response(503))
+
+
+def refuse_connection(monkeypatch):
+    def refuse(request):
+        raise httpx.ConnectError('synthetic-sensitive-detail')
+    answer_announcements(monkeypatch, refuse)
+
+
+def read_missing_key(monkeypatch):
+    monkeypatch.setattr(cli, 'read_secret', READ_SECRET)
+
+
+@pytest.mark.parametrize('failure', [refuse_with_status, refuse_connection, read_missing_key],
+                         ids=['refused', 'unreachable', 'no-key'])
+def test_failed_closed_announcement_changes_neither_exit_nor_output(tmp_path, two_windows, announced, monkeypatch, capsys, failure):
+    close_window(two_windows[0])
+    failure(monkeypatch)
+    monkeypatch.setattr(cli, 'watch_cycles', terminate_watching)
+    with pytest.raises(SystemExit) as ended:
+        cli.run_receiver(window_options(tmp_path, two_windows[1], '--key-file', str(tmp_path / 'missing.key')))
+    assert (ended.value.code, tuple(capsys.readouterr())) == (0, ('', ''))
+
+
+# Above the closed announcement's bound and well below the ten seconds every other announcement allows.
+SILENT_SERVICE_LIMIT_SECONDS = 2
+
+
+def test_closed_announcement_to_a_silent_service_ends_the_receiver_within_its_bound(tmp_path, two_windows, announced, monkeypatch):
+    """The listening socket's backlog accepts the connection, and nothing ever answers the request."""
+    close_window(two_windows[0])
+    monkeypatch.setattr(cli.httpx, 'Client', HTTP_CLIENT)
+    monkeypatch.setattr(cli, 'watch_cycles', terminate_watching)
+    with socket.create_server(('127.0.0.1', 0)) as silent:
+        selected = window_options(tmp_path, two_windows[1], '--url', 'http://127.0.0.1:' + str(silent.getsockname()[1]))
+        started = time.monotonic()
+        with pytest.raises(SystemExit):
+            cli.run_receiver(selected)
+        assert time.monotonic() - started < SILENT_SERVICE_LIMIT_SECONDS
+
+
+def test_watch_receiver_whose_parent_died_announces_closed_though_another_process_adopted_it(tmp_path, announced, monkeypatch):
+    """After its parent dies, os.getppid() names the live process that adopted the receiver."""
+    parent = subprocess.Popen(['sleep', '600'])
+    parents = iter([parent.pid])
+    monkeypatch.setattr(cli.os, 'getppid', lambda: next(parents, os.getpid()))
+    monkeypatch.setattr(cli, 'watch_cycles', lambda options, join_default, owner: close_window(parent) or 0)
+    selected = cli.command_parser().parse_args(['--state-dir', str(tmp_path), '--session-id', 'shared-session',
+                                                '--client', 'codex', 'watch'])
+    apply_config(selected, [])
+    assert (cli.run_receiver(selected), announced) == (0, [('closed', True)])
+
+
 def test_receiver_retries_after_service_failure_without_waking(tmp_path, monkeypatch, capsys):
     exchange.open_exchange(tmp_path, 'native-a', exchange.new_state('native-a', {**TARGET, 'conversation_id': 'main'}, 600))
     monkeypatch.setattr(cli, 'read_secret', lambda path: 'synthetic-key')
@@ -711,7 +840,7 @@ def test_receiver_retries_after_service_failure_without_waking(tmp_path, monkeyp
     monkeypatch.setattr(cli, 'receiver_wanted', lambda options, owner: next(wanted))
     selected = hook_options(tmp_path)
     selected.session_id = 'native-a'
-    status = cli.watch_cycles(selected, False)
+    status = cli.watch_cycles(selected, False, cli.receiver_owner(selected))
     diagnostic = json.loads((exchange.session_directory(tmp_path, 'native-a') / 'last-hook.json').read_text())
     assert status == 0 and diagnostic['state'] == 'error' and 'synthetic-secret-detail' not in capsys.readouterr().err
 
@@ -732,7 +861,7 @@ def test_receiver_started_by_hand_reports_once_per_outage_and_keeps_retries(tmp_
     monkeypatch.setattr(cli, 'receiver_wanted', lambda options, owner: bool(remaining))
     monkeypatch.setattr(cli, 'watch_once', watch)
     monkeypatch.setattr(cli.time, 'sleep', lambda delay: pauses.append((delay, cli.last_callback(selected)['state'])))
-    status = cli.watch_cycles(selected, False)
+    status = cli.watch_cycles(selected, False, cli.receiver_owner(selected))
     assert (status, capsys.readouterr().err.splitlines(), pauses, cli.last_callback(selected)['state']) == (
         0, ['channel receiver failed: check key, state and service'] * outages, [(15, 'error')] * sum(failures), 'error')
 
@@ -767,7 +896,7 @@ def outage(tmp_path, monkeypatch):
         argv = ['--url', 'http://synthetic-service', '--state-dir', str(tmp_path), '--session-id', 'native-a', *arguments]
         selected = cli.command_parser().parse_args([*argv, command])
         apply_config(selected, argv)
-        return cli.watch_cycles(selected, False), cli.last_callback(selected)
+        return cli.watch_cycles(selected, False, cli.receiver_owner(selected)), cli.last_callback(selected)
     return run
 
 
@@ -847,7 +976,7 @@ def configured_receiver(tmp_path, monkeypatch, argv, change):
     monkeypatch.setattr(cli, 'watch_once', watch)
     cycles = iter([True, True, False])
     monkeypatch.setattr(cli, 'receiver_wanted', lambda options, owner: next(cycles))
-    cli.watch_cycles(selected, False)
+    cli.watch_cycles(selected, False, cli.receiver_owner(selected))
     return addresses, cli.last_callback(selected)['state']
 
 
@@ -934,7 +1063,7 @@ def test_receiver_retries_a_failed_notice_until_it_is_delivered(tmp_path, monkey
     monkeypatch.setattr(cli, 'receiver_wanted', lambda options, owner: next(wanted))
     selected = cli.command_parser().parse_args(['--client', 'codex', '--session-id', 'thread-under-test', '--state-dir', str(tmp_path), 'watch'])
     apply_config(selected, [])
-    status = cli.watch_cycles(selected, False)
+    status = cli.watch_cycles(selected, False, cli.receiver_owner(selected))
     assert status == 0 and len(attempts) == 4 and exchange.read_state(exchange.owned_state(tmp_path, 'thread-under-test'))['notified'] == '1-0'
 
 

@@ -56,6 +56,9 @@ NOTICE_ATTEMPTS = 3
 LIVE_LEASE_SECONDS = 90
 ACTIVE_LEASE_SECONDS = 600
 CLOSED_LEASE_SECONDS = 1
+PRESENCE_TIMEOUT_SECONDS = 10
+# A window's end leaves its receiver about a second before SIGKILL, and the slot stays held while it announces.
+CLOSED_TIMEOUT_SECONDS = 1
 PAGE_SIZE = 100
 MAX_SCANNED_PAGES = 50
 RECIPIENT_FIELDS = ('name', 'session_id', 'state', 'last_seen_ms')
@@ -460,8 +463,8 @@ def presence_payload(options, state='connected', ttl_seconds=600):
     return payload
 
 
-def announce_presence(options, key, state='connected', ttl_seconds=600):
-    with http_client(timeout=10) as client:
+def announce_presence(options, key, state='connected', ttl_seconds=600, timeout=PRESENCE_TIMEOUT_SECONDS):
+    with http_client(timeout=timeout) as client:
         response = client.post(options.url.rstrip('/') + '/sessions',
                                headers={'Authorization': 'Bearer ' + key}, json=presence_payload(options, state, ttl_seconds))
         response.raise_for_status()
@@ -860,9 +863,8 @@ def watch_once(options, key):
     return asyncio.run(wait()), True
 
 
-def watch_cycles(options, join_default):
+def watch_cycles(options, join_default, owner):
     """Notify about peer messages until no topic is open, the session ends or it no longer applies."""
-    owner = receiver_owner(options)
     notify = NOTIFIERS.get(options.client, rewake_claude)
     tell_outage = OUTAGE_NOTIFIERS.get(options.client, tell_claude_outage)
     in_outage = False
@@ -963,25 +965,47 @@ def run_receiver(options, join_default=False, redeliver=False):
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     # A session in use keeps listening: each turn end or receiver start renews its open topics.
     renew_live_topics(options)
+    # For watch the owner is the parent at start; after the parent dies os.getppid() names another live process.
+    owner = receiver_owner(options)
     with exchange.receiver_slot(directory, slot_wait(options)) as sole_receiver:
         if not sole_receiver:
             return 0
         if redeliver:
             exchange.redeliver_unconfirmed(options.state_dir, options.session_id)
-        status = watch_cycles(options, join_default)
+        status = watch_until_window_ends(options, join_default, owner)
     if status == 0 and binding_removed(options):
-        announce_removal(options)
+        announce_closed(options)
     if status == 0 and options.config and not Path(options.config).exists():
         from polyagent_channels.setup import finish_removal
         finish_removal(installation_root(options))
     return status
 
 
-def announce_removal(options):
-    """Closing the announcement lets the removed installation's name leave peers. Presence is advisory: no key
-    or an unreachable service must neither block removal nor change the exit status."""
+def watch_until_window_ends(options, join_default, owner):
+    """A window ends with SIGTERM to its receiver or with its owner gone; the receiver announces closed while it
+    still holds the slot. Claude Code sends SIGKILL about a second after SIGTERM, so this is one attempt."""
+    try:
+        status = watch_cycles(options, join_default, owner)
+    except SystemExit:
+        announce_window_closed(options, owner)
+        raise
+    if status == 0 and not owner_alive(owner):
+        announce_window_closed(options, owner)
+    return status
+
+
+def announce_window_closed(options, owner):
+    """Another live Claude process that announced this session keeps it listed when one of its windows closes."""
+    if any(process != owner for process in session_processes(options)):
+        return
+    announce_closed(options)
+
+
+def announce_closed(options):
+    """Closing the announcement lets the session or removed installation's name leave peers. Presence is advisory:
+    no key or an unreachable service must neither block removal nor change the exit status."""
     with contextlib.suppress(httpx.HTTPError, ValueError, OSError):
-        announce_presence(options, read_secret(options.key_file), 'closed', CLOSED_LEASE_SECONDS)
+        announce_presence(options, read_secret(options.key_file), 'closed', CLOSED_LEASE_SECONDS, timeout=CLOSED_TIMEOUT_SECONDS)
 
 
 def open_topic(options, target):
