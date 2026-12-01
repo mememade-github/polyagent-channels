@@ -69,10 +69,13 @@ def read_config(path):
 
 def apply_config(options, arguments):
     root = Path(options.config).expanduser().absolute().parent if options.config else default_root()
+    # A long-lived receiver rereads address_file each cycle; an explicit --url leaves it None and keeps winning.
+    options.address_file = None
     if options.config:
         url = read_config(options.config)
         if not any(item == '--url' or item.startswith('--url=') for item in arguments):
             options.url = url
+            options.address_file = options.config
     options.url = service_url(options.url)
     if options.key_file is None:
         options.key_file = str(root / '.env/channel.key')

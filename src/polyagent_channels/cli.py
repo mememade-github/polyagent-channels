@@ -24,7 +24,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus
 
 from polyagent_channels import exchange, identity, membership
-from polyagent_channels.client_config import SESSION_RESTART, ConfigError, apply_config
+from polyagent_channels.client_config import SESSION_RESTART, ConfigError, ConfigMissing, apply_config, read_config
 from polyagent_channels.stdio_tools import (ACK_GUIDANCE, CLOSE_DESCRIPTION, CONFIRMATION_RULE, CONNECT_DESCRIPTION,
                                           FOLLOW_UP_GUIDANCE, HISTORY_DESCRIPTION, PEER_TRUST, PEERS_DESCRIPTION,
                                           RECEIVE_ON_WAKE, RECIPIENT_RECOVERY, REPLY_GUIDANCE, STATUS_DESCRIPTION)
@@ -778,6 +778,7 @@ def watch_cycles(options, join_default):
     in_outage = False
     while receiver_wanted(options, owner):
         try:
+            follow_configured_url(options)
             key = read_secret(options.key_file) if join_default or live_topic_paths(options)[0] or remembered_topics(options) else None
             if join_default:
                 join_default_topic(options, key)
@@ -797,6 +798,15 @@ def watch_cycles(options, join_default):
             record_handoff(options, key)
             return 2
     return 0
+
+
+def follow_configured_url(options):
+    """Use the address the installation saved last, unless an explicit --url chose one. A missing file keeps the
+    last address: removal is under way, and receiver_wanted and run_receiver end the receiver as before."""
+    if options.address_file is None:
+        return
+    with contextlib.suppress(ConfigMissing):
+        options.url = read_config(options.address_file)
 
 
 def record_handoff(options, key):

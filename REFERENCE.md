@@ -269,7 +269,7 @@ Uninstall every one of them with `harness.pyz uninstall --project PATH
 shared URL in place and a new URL is refused.
 See [Updating a client](#updating-a-client) for name restoration.
 
-After the last uninstall, follow the [first-connection procedure](#client-installation) at the new service URL for each project and client. Its restart step matters here: a receiver keeps the address it read when it started. If the new service also uses a different key,
+After the last uninstall, follow the [first-connection procedure](#client-installation) at the new service URL for each project and client. A receiver still running after the reinstall uses the new address from its next cycle; a session whose receiver ended at the uninstall needs that procedure's restart step. If the new service also uses a different key,
 save it with `channels key --replace-key`.
 
 ### Shared key
