@@ -4,6 +4,16 @@ The procedure, backup and rollback are in
 [REFERENCE.md § Upgrade and rollback](REFERENCE.md#upgrade-and-rollback). This
 file lists only what a release needs beyond that procedure.
 
+## 0.4.0
+
+### Upgrading from 0.3.3 or earlier
+
+[Update each client](REFERENCE.md#updating-a-client). Earlier clients keep
+working with this service, but their `publish --to` does not report the
+recipients' state, their receivers keep the service address they read at
+start, and a receiver ended by uninstall does not announce `closed`, so the
+removed name stays listed as away.
+
 ## 0.3.3
 
 ### Upgrading from 0.3.2 or earlier
