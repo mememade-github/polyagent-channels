@@ -47,6 +47,7 @@ LIVE_LEASE_SECONDS = 90
 ACTIVE_LEASE_SECONDS = 600
 PAGE_SIZE = 100
 MAX_SCANNED_PAGES = 50
+RECIPIENT_FIELDS = ('name', 'session_id', 'state', 'last_seen_ms')
 
 
 class HookInputRequired(ValueError):
@@ -198,22 +199,25 @@ def http_client(**settings):
 
 
 def post_message(options, channel_url, headers):
+    """Return the announced sessions the recipient names, and the service's answer to the publish."""
     with http_client(timeout=70) as client:
-        require_recipient(options, client, headers)
-        return client.post(channel_url + '/messages', headers=headers, json=publish_payload(options))
+        recipients = require_recipient(options, client, headers)
+        return recipients, client.post(channel_url + '/messages', headers=headers, json=publish_payload(options))
 
 
 def require_recipient(options, client, headers):
     if options.to is None:
-        return
+        return []
     validate_message_label(options.to, 'recipient')
     response = client.get(options.url.rstrip('/') + '/sessions', headers=headers)
     response.raise_for_status()
     label = identity.topic_label(options.channel, options.conversation_id)
     peers = response.json()['sessions']
-    if not any(peer.get('session_id') != options.session_id and options.to in (peer.get('name'), peer.get('session_id'))
-               and label in (peer.get('topics') or []) for peer in peers):
+    recipients = [peer for peer in peers if peer.get('session_id') != options.session_id
+                  and options.to in (peer.get('name'), peer.get('session_id')) and label in (peer.get('topics') or [])]
+    if not recipients:
         raise ValueError('recipient_unknown: ' + RECIPIENT_RECOVERY)
+    return recipients
 
 
 def service_error(response):
@@ -982,14 +986,21 @@ def brief_reception(options):
     return {field: status[field] for field in ('reception', 'reception_open', 'next_action')}
 
 
-def report_publication(options, row):
+def report_publication(options, row, recipients):
     """Remember the send position, confirm what a reply finished, and report without echoing the text to the model."""
     target = topic_of(options)
     with contextlib.suppress(ValueError):
         exchange.remember_position(options.state_dir, options.session_id, target, row['id'])
     exchange.confirm_answered(options.state_dir, options.session_id, target, options.reply_to)
     summary = {field: row.get(field) for field in ('id', 'session_id', 'channel', 'conversation_id', 'reply_to')}
-    print(json.dumps({**summary, **brief_reception(options)}, ensure_ascii=False))
+    print(json.dumps({**summary, **recipient_report(options, recipients), **brief_reception(options)}, ensure_ascii=False))
+
+
+def recipient_report(options, recipients):
+    """Show an addressed sender each matching session's state, which the peers description explains."""
+    if options.to is None:
+        return {}
+    return {'recipients': [{field: peer.get(field) for field in RECIPIENT_FIELDS} for peer in recipients]}
 
 
 def report_page(options, key, default_read):
@@ -1074,10 +1085,10 @@ def run(options):
         asyncio.run(listen_until_timeout(options, channel_url, headers))
         return
     if options.command == 'publish':
-        response = post_message(options, channel_url, headers)
+        recipients, response = post_message(options, channel_url, headers)
         if response.is_error:
             raise service_error(response)
-        return report_publication(options, response.json())
+        return report_publication(options, response.json(), recipients)
     return report_page(options, key, default_read)
 
 

@@ -66,6 +66,7 @@ def definitions():
     values['setup.codex_next'] = setup.NEXT_STEP['codex']
     values['setup.unload_delay'] = tomllib.loads(setup.CODEX_SETTING)['thread_unload_delay_secs']
     values['storage.validation'] = storage_validation()
+    values['cli.recipient_fields'] = ', '.join('`' + field + '`' for field in cli.RECIPIENT_FIELDS)
     values['read.scan_limit'] = format(cli.PAGE_SIZE * cli.MAX_SCANNED_PAGES, ',')
     values['state.kib'] = exchange.STATE_MAX_BYTES // 1024
     values['tools.names'] = ', '.join('`' + tool['name'] + '`' for tool in stdio_tools.TOOLS)
