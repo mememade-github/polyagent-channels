@@ -874,6 +874,81 @@ def test_receiver_uses_the_installed_name(named_connection_client):
     assert (bool(notices), listening) == (True, True)
 
 
+LAST_REMOVAL = ['config.json', 'install-manifest.json']
+
+
+def receiver_during_removal(session, monkeypatch, removed):
+    """A joined session's receiver whose watching ends when uninstall removes REMOVED; FINISHED collects removal roots."""
+    session.invoke('connect')
+    finished = []
+    monkeypatch.setattr(cli.signal, 'signal', lambda *arguments: None)
+    monkeypatch.setattr(setup, 'finish_removal', lambda root: finished.append(root))
+
+    def watch_until_removed(options, join_default):
+        for name in removed:
+            (session.root / name).unlink()
+        return 0
+
+    monkeypatch.setattr(cli, 'watch_cycles', watch_until_removed)
+    selected = options('--config', str(session.root / 'config.json'), '--client', 'codex', '--session-id', 'native-self', 'watch')
+    return selected, finished
+
+
+def test_receiver_ended_by_removal_announces_closed(named_connection_client, monkeypatch):
+    session = named_connection_client
+    selected, finished = receiver_during_removal(session, monkeypatch, LAST_REMOVAL)
+    assert (cli.run_receiver(selected), finished, session.presence[-1]['state'], session.presence[-1]['ttl_seconds']) == (
+        0, [session.root], 'closed', 1)
+
+
+def test_receiver_of_one_uninstalled_project_announces_closed_while_the_root_stays(named_connection_client, monkeypatch):
+    """Uninstalling one of two projects keeps config.json; the removed project's receiver still announces closed."""
+    session = named_connection_client
+    manifest_path = session.root / 'install-manifest.json'
+    manifest = json.loads(manifest_path.read_text())
+    remaining = setup.binding_record(session.root, session.root.parent / 'other-project', 'codex')
+    manifest_path.write_text(json.dumps({**manifest, 'hooks': [*manifest['hooks'], remaining]}))
+    selected, finished = receiver_during_removal(session, monkeypatch, [])
+
+    def uninstall_this_project(options, join_default):
+        manifest_path.write_text(json.dumps({**manifest, 'hooks': [remaining]}))
+        return 0
+
+    monkeypatch.setattr(cli, 'watch_cycles', uninstall_this_project)
+    assert (cli.run_receiver(selected), finished, session.presence[-1]['state']) == (0, [], 'closed')
+
+
+@pytest.mark.parametrize('status', [0, 2], ids=['ended', 'handed-off'])
+def test_receiver_that_ends_while_installed_announces_nothing(named_connection_client, monkeypatch, status):
+    session = named_connection_client
+    selected, finished = receiver_during_removal(session, monkeypatch, [])
+    announced = list(session.presence)
+    monkeypatch.setattr(cli, 'watch_cycles', lambda options, join_default: status)
+    assert (cli.run_receiver(selected), finished, session.presence) == (status, [], announced)
+
+
+# The client class itself, read at import before a fixture replaces it.
+HTTP_CLIENT = httpx.Client
+
+
+def refuse_connection(request):
+    raise httpx.ConnectError('synthetic')
+
+
+def test_removal_finishes_without_a_key(named_connection_client, monkeypatch):
+    session = named_connection_client
+    selected, finished = receiver_during_removal(session, monkeypatch, [*LAST_REMOVAL, '.env/channel.key'])
+    assert (cli.run_receiver(selected), finished) == (0, [session.root])
+
+
+@pytest.mark.parametrize('handler', [lambda request: httpx.Response(503), refuse_connection], ids=['refused', 'unreachable'])
+def test_removal_finishes_when_the_service_fails(named_connection_client, monkeypatch, handler):
+    session = named_connection_client
+    selected, finished = receiver_during_removal(session, monkeypatch, LAST_REMOVAL)
+    monkeypatch.setattr(cli.httpx, 'Client', lambda **settings: HTTP_CLIENT(transport=httpx.MockTransport(handler), **settings))
+    assert (cli.run_receiver(selected), finished) == (0, [session.root])
+
+
 @pytest.mark.parametrize('author, wakes', [('검사 agent', True), ('another member', False)])
 def test_reply_to_an_earlier_named_session_reaches_its_new_session(named_connection_client, author, wakes):
     session = named_connection_client
