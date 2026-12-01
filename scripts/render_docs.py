@@ -222,6 +222,8 @@ def diagnostics():
             ('hook_invalid', 'The native binding differs from its record or cannot be read', invalid),
             ('not_open', 'No topic is listening', not_open_action())]
     rows.extend(callback_diagnostics())
+    rows.append(('other_process', 'Another live Claude Code process announced this listening session later',
+                 cli.other_process_reception({}, '&lt;process-id&gt;')['next_action']))
     header = '| `reception` | Meaning | Action |\n|-------------|---------|--------|\n'
     return header + '\n'.join('| `' + name + '` | ' + meaning + ' | ' + action + ' |'
                              for name, meaning, action in rows)

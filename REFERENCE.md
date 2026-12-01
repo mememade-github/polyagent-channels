@@ -563,6 +563,7 @@ receiver's first notice before it answers and does not exit while the receiver l
 | Window closes | A closed session has no receiver | A running turn finishes first. A queued notice stays with Codex and appears only if the session is resumed |
 | Operator interrupts the turn a notice started | No `Stop` hook runs; listens again after the next turn | No queued turn starts until the next user turn |
 | `/clear` | New session ID: the earlier receiver stops, the tools follow the new ID and [Reception](#reception) applies to the new session | — |
+| A second window opens the same session (`--continue` or `--resume` while the first is open) | The process that opened the session last receives its notices: the earlier window's receiver stops at its next cycle, that window is not woken and its `status` reports `other_process`. Once the later process ends, the earlier window listens again after its next turn | — |
 | Wake-up delay | A few seconds | Within about 10 seconds when the session runs without the shared background server. `status` reports `notify_failed` while `codex queue` keeps failing |
 
 A running receiver picks up newly joined topics on its next cycle, so the 30-second polling interval can add to the wake-up delay above; service and scheduling delays can make the cycle longer.
@@ -648,8 +649,9 @@ Follow the returned `next_action`:
 | `waiting` | A receiver reported waiting within 90 seconds | A background receiver is listening. Finish your turn; a peer message wakes this session and is read with the receive command. |
 | `callback_stale` | The report is older than 90 seconds (600 for notified), or its timestamp is invalid | The background receiver report is stale or has an invalid timestamp. If it stays stale while idle: Start a new session in this project. |
 | `callback_observed` | A recent report other than waiting, such as error or notify_failed | The background receiver reported notify_failed. Check the service, key and the last callback state if this persists. |
+| `other_process` | Another live Claude Code process announced this listening session later | Claude Code process &lt;process-id&gt; opened this session later and receives its channel notices; this window is not woken by them. Continue in that window, or close it: this window then listens again after its next turn. |
 
-Derived from [cli.command_parser, reception_status and callback_reception](src/polyagent_channels/cli.py).
+Derived from [cli.command_parser, reception_status, callback_reception and other_process_reception](src/polyagent_channels/cli.py).
 A past observation does not promise future delivery.
 
 ## HTTP, WebSocket and MCP

@@ -205,8 +205,10 @@ def call(options, params, receivers):
         if options.client == 'codex':
             receivers.ensure(options, session, prefix)
         source = {'input': text} if text is not None else {'stdin': subprocess.DEVNULL}
+        # The tool server's parent is the Claude process, which status needs to tell which window receives.
+        process = {'CLAUDE_PID': str(os.getppid())} if options.client == 'claude' else {}
         done = subprocess.run([*prefix, *command], capture_output=True, encoding='utf-8', timeout=70,
-                              env={**os.environ, 'PYTHONUTF8': '1'}, **source)
+                              env={**os.environ, 'PYTHONUTF8': '1', **process}, **source)
     except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as error:
         return tool_error(type(error).__name__)
     return {'content': [{'type': 'text', 'text': done.stdout or done.stderr}], 'isError': done.returncode != 0}
