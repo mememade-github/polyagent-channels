@@ -1,3 +1,4 @@
+import argparse
 import asyncio
 import fcntl
 import io
@@ -7,6 +8,7 @@ import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -576,6 +578,120 @@ def test_clear_supersedes_the_earlier_session_receiver(tmp_path, monkeypatch):
     assert cli.receiver_wanted(selected, os.getpid()) is False
     selected.session_id = 'session-after-clear'
     assert cli.receiver_wanted(selected, os.getpid()) is True
+
+
+@pytest.fixture
+def two_windows(tmp_path, monkeypatch):
+    """Two live stand-ins for Claude processes that announced one session, the second one later."""
+    processes = [subprocess.Popen(['sleep', '600']) for window in range(2)]
+    for order, process in enumerate(processes, start=1):
+        monkeypatch.setenv('CLAUDE_PID', str(process.pid))
+        cli.remember_client_session(argparse.Namespace(state_dir=str(tmp_path), session_id='shared-session'))
+        os.utime(exchange.client_pointer(tmp_path, process.pid), ns=(order * 10**9, order * 10**9))
+    yield processes
+    for process in processes:
+        process.kill()
+        process.wait()
+
+
+def window_options(directory, process, *arguments):
+    """Options of a hook in PROCESS's window; the two_windows fixture restores CLAUDE_PID afterwards."""
+    os.environ['CLAUDE_PID'] = str(process.pid)
+    selected = hook_options(directory, *arguments)
+    selected.session_id = 'shared-session'
+    return selected
+
+
+def test_the_process_that_announced_a_session_last_runs_its_receiver(tmp_path, two_windows):
+    earlier, later = two_windows
+    superseded = cli.receiver_wanted(window_options(tmp_path, earlier), earlier.pid)
+    receiving = cli.receiver_wanted(window_options(tmp_path, later), later.pid)
+    later.kill()
+    later.wait()
+    assert (superseded, receiving, cli.receiver_wanted(window_options(tmp_path, earlier), earlier.pid)) == (False, True, True)
+
+
+def test_compaction_in_the_earlier_window_leaves_the_session_with_the_later_one(tmp_path, two_windows, monkeypatch):
+    earlier, later = two_windows
+    monkeypatch.setattr(cli, 'run_receiver', lambda options, join_default, redeliver: 0)
+    monkeypatch.setattr('sys.stdin', io.StringIO(json.dumps({'session_id': 'shared-session', 'hook_event_name': 'SessionStart', 'source': 'compact'})))
+    cli.run_hook(window_options(tmp_path, earlier))
+    assert (cli.receiver_wanted(window_options(tmp_path, earlier), earlier.pid),
+            cli.receiver_wanted(window_options(tmp_path, later), later.pid)) == (False, True)
+
+
+def test_a_pointer_removed_while_listed_never_ends_the_receiver(tmp_path, two_windows, monkeypatch):
+    earlier, later = two_windows
+    listed = cli.Path.iterdir
+    monkeypatch.setattr(cli.Path, 'iterdir', lambda directory: [*listed(directory), directory / '4194305'])
+    assert (cli.receiver_wanted(window_options(tmp_path, earlier), earlier.pid),
+            cli.receiver_wanted(window_options(tmp_path, later), later.pid)) == (False, True)
+
+
+def test_only_the_later_window_is_woken(tmp_path, two_windows, monkeypatch, capsys):
+    earlier, later = two_windows
+    monkeypatch.setattr(cli, 'read_secret', lambda path: 'synthetic-key')
+    use_transport(monkeypatch, peer_stream([{'id': '1-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'work'}]))
+    exchange.open_exchange(tmp_path, 'shared-session', exchange.new_state('shared-session', {**TARGET, 'conversation_id': 'main'}, 600))
+    statuses = []
+    for window in (earlier, later):
+        monkeypatch.setattr('sys.stdin', io.StringIO(json.dumps({'session_id': 'shared-session', 'hook_event_name': 'Stop'})))
+        statuses.append(cli.run_hook(window_options(tmp_path, window)))
+    assert (statuses, capsys.readouterr().err.strip()) == (
+        [0, 2], cli.WAKE_NOTICE.format(topics='channel general conversation_id main'))
+
+
+def slot_attempt(tmp_path, monkeypatch, window, release):
+    """Start WINDOW's receiver while another receiver holds the slot; RELEASE says whether that one ends at the first retry.
+    Return the sessions watched and the seconds waited."""
+    clock, watched = [0], []
+    directory = exchange.session_directory(tmp_path, 'shared-session')
+    directory.mkdir(parents=True)
+    holders = [exchange.acquire_lock(directory / 'receiver.lock', fcntl.LOCK_EX)]
+    def pause(seconds):
+        clock[0] += seconds
+        while release and holders:
+            os.close(holders.pop())
+    monkeypatch.setattr(exchange.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(exchange.time, 'sleep', pause)
+    monkeypatch.setattr(cli, 'watch_cycles', lambda options, join_default: watched.append(options.session_id) or 0)
+    cli.run_receiver(window_options(tmp_path, window))
+    for holder in holders:
+        os.close(holder)
+    return watched, clock[0]
+
+
+def test_the_later_window_takes_the_slot_when_the_earlier_receiver_ends(tmp_path, two_windows, monkeypatch):
+    assert slot_attempt(tmp_path, monkeypatch, two_windows[1], True) == (['shared-session'], exchange.SLOT_RETRY_SECONDS)
+
+
+def test_the_later_window_gives_up_after_a_bounded_wait(tmp_path, two_windows, monkeypatch):
+    assert slot_attempt(tmp_path, monkeypatch, two_windows[1], False) == ([], cli.TAKEOVER_SECONDS)
+
+
+def test_the_earlier_window_never_waits_for_the_slot(tmp_path, two_windows, monkeypatch):
+    assert slot_attempt(tmp_path, monkeypatch, two_windows[0], True) == ([], 0)
+
+
+def test_a_single_window_finding_the_slot_held_exits_at_once(tmp_path, two_windows, monkeypatch):
+    two_windows[0].kill()
+    two_windows[0].wait()
+    assert slot_attempt(tmp_path, monkeypatch, two_windows[1], True) == ([], 0)
+
+
+def window_reception(directory, window):
+    selected = window_options(directory, window, '--client', 'claude')
+    with patch.object(cli, 'binding_diagnostics', return_value={}):
+        result = cli.reception_status(selected)
+    return result['reception'], result['next_action']
+
+
+def test_status_in_the_earlier_window_names_the_process_that_receives(tmp_path, two_windows):
+    earlier, later = two_windows
+    exchange.open_exchange(tmp_path, 'shared-session', exchange.new_state('shared-session', TARGET, 600))
+    cli.record_hook(window_options(tmp_path, later), 'waiting')
+    assert (window_reception(tmp_path, earlier), window_reception(tmp_path, later)[0]) == (
+        ('other_process', cli.OTHER_PROCESS.format(process=later.pid)), 'waiting')
 
 
 def test_receiver_stops_when_its_owner_is_gone(tmp_path):

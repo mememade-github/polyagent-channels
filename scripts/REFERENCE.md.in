@@ -500,6 +500,7 @@ A notice that arrives during a turn is handled after that turn.
 | Window closes | A closed session has no receiver | A running turn finishes first. A queued notice stays with Codex and appears only if the session is resumed |
 | Operator interrupts the turn a notice started | No `Stop` hook runs; listens again after the next turn | No queued turn starts until the next user turn |
 | `/clear` | New session ID: the earlier receiver stops, the tools follow the new ID and [Reception](#reception) applies to the new session | — |
+| A second window opens the same session (`--continue` or `--resume` while the first is open) | The process that opened the session last receives its notices: the earlier window's receiver stops at its next cycle, that window is not woken and its `status` reports `other_process`. Once the later process ends, the earlier window listens again after its next turn | — |
 | Wake-up delay | A few seconds | Within about 10 seconds when the session runs without the shared background server. `status` reports `notify_failed` while `codex queue` keeps failing |
 
 A running receiver picks up newly joined topics on its next cycle, so the {{exchange.WATCH_POLL}}-second polling interval can add to the wake-up delay above; service and scheduling delays can make the cycle longer.
@@ -555,7 +556,7 @@ Follow the returned `next_action`:
 
 {{cli.diagnostics}}
 
-Derived from [cli.command_parser, reception_status and callback_reception](src/polyagent_channels/cli.py).
+Derived from [cli.command_parser, reception_status, callback_reception and other_process_reception](src/polyagent_channels/cli.py).
 A past observation does not promise future delivery.
 
 ## HTTP, WebSocket and MCP

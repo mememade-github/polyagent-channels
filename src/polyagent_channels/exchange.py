@@ -24,6 +24,7 @@ except ImportError:  # Python 3.10, which the client installer still supports
 RECEPTION_TIMEOUT = 604800
 POLL_TIMEOUT = 60
 WATCH_POLL = 30
+SLOT_RETRY_SECONDS = 1
 STATE_MAX_BYTES = 16384
 STATE_FIELDS = {'session_id', 'channel', 'conversation_id', 'cursor', 'notified', 'delivered', 'deadline', 'errors', 'pending'}
 LARGEST_SEQUENCE = 2**64 - 1
@@ -163,8 +164,12 @@ def session_directory(directory, session_id):
     return Path(directory) / hashlib.sha256(session_id.encode('ascii')).hexdigest()
 
 
+def client_directory(directory):
+    return Path(directory) / 'clients'
+
+
 def client_pointer(directory, pid):
-    return Path(directory) / 'clients' / str(pid) if str(pid).isdecimal() else None
+    return client_directory(directory) / str(pid) if str(pid).isdecimal() else None
 
 
 def topic_name(target):
@@ -252,17 +257,32 @@ def locked_state(path):
 
 
 @contextlib.contextmanager
-def receiver_slot(directory):
-    """Yield whether this process became the session's one receiver; the kernel frees it at exit."""
-    try:
-        descriptor = acquire_lock(directory / 'receiver.lock', fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+def receiver_slot(directory, wait_seconds=0):
+    """Yield whether this process became the session's one receiver within WAIT_SECONDS; the kernel frees it at exit."""
+    descriptor = slot_within(directory / 'receiver.lock', time.monotonic() + wait_seconds)
+    if descriptor is None:
         yield False
         return
     try:
         yield True
     finally:
         os.close(descriptor)
+
+
+def slot_within(path, deadline):
+    descriptor = free_slot(path)
+    while descriptor is None and time.monotonic() < deadline:
+        time.sleep(SLOT_RETRY_SECONDS)
+        descriptor = free_slot(path)
+    return descriptor
+
+
+def free_slot(path):
+    """Return the slot's descriptor, or None while another receiver holds it."""
+    try:
+        return acquire_lock(path, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return None
 
 
 def write_state(path, state):

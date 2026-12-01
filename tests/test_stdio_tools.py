@@ -60,6 +60,13 @@ def test_claude_uses_the_session_announced_for_its_process(tmp_path, monkeypatch
     assert [command[command.index('--session-id') + 1] for command, settings in executed] == ['spawn-time-session', 'session-after-clear']
 
 
+def test_claude_commands_name_the_claude_process_that_runs_the_tools(tmp_path, monkeypatch, executed):
+    monkeypatch.setenv('CLAUDE_CODE_SESSION_ID', 'session')
+    monkeypatch.delenv('CLAUDE_PID', raising=False)
+    stdio_tools.call(adapter_options(tmp_path, 'claude'), {'name': 'status', 'arguments': {}}, None)
+    assert executed[0][1]['env']['CLAUDE_PID'] == str(os.getppid())
+
+
 def test_codex_without_thread_metadata_fails_visibly_and_sends_nothing(tmp_path, executed):
     result = stdio_tools.call(adapter_options(tmp_path, 'codex'), {'name': 'publish', 'arguments': {'text': 'hello'}}, stdio_tools.Receivers())
     assert result['isError'] is True and executed == []

@@ -41,6 +41,10 @@ DELIVERY_NOTE = PEER_TRUST + ' ' + CONFIRMATION_RULE
 RECEIVER_RESTART = 'After handing off a notice, the Claude Code receiver restarts when the turn ends.'
 CURSOR_SELECTION = 'With no cursor, use the saved position, or the current stream end for a new topic.'
 ERROR_RETRY_SECONDS = 15
+TAKEOVER_SECONDS = 60
+OTHER_PROCESS = ('Claude Code process {process} opened this session later and receives its channel notices; this '
+                 'window is not woken by them. Continue in that window, or close it: this window then listens again '
+                 'after its next turn.')
 OBSERVATION_FRESH_SECONDS = 90
 NOTICE_ATTEMPTS = 3
 LIVE_LEASE_SECONDS = 90
@@ -640,7 +644,23 @@ def reception_status(options):
         result['callback_observation'] = 'callback_observed'
     if not result['reception_open']:
         return result
+    later = asking_process_superseded(options)
+    if later is not None:
+        return other_process_reception(result, later)
     return callback_reception(result, callback, age)
+
+
+def asking_process_superseded(options):
+    """The Claude process that opened this session after the one asking, which then is not woken."""
+    process = os.environ.get('CLAUDE_PID', '')
+    if not process.isdecimal() or selected_adapter(options) != 'claude':
+        return None
+    return later_process(options, int(process))
+
+
+def other_process_reception(result, process):
+    result.update(reception='other_process', next_action=OTHER_PROCESS.format(process=process))
+    return result
 
 
 def callback_reception(result, callback, age):
@@ -695,7 +715,43 @@ def receiver_wanted(options, owner):
         return False
     if options.command == 'hook' and current_client_session(options) not in (None, options.session_id):
         return False
+    if options.command == 'hook' and later_process(options, owner) is not None:
+        return False
     return not binding_removed(options)
+
+
+def later_process(options, owner):
+    """The live Claude process that announced this session last, when it is not OWNER; the session's notices belong to it."""
+    processes = session_processes(options)
+    return processes[-1] if processes and processes[-1] != owner else None
+
+
+def session_processes(options):
+    """Live Claude processes whose pointer names this session, in the order they announced it."""
+    pointers = []
+    with contextlib.suppress(OSError):
+        pointers = list(exchange.client_directory(options.state_dir).iterdir())
+    announced = sorted(filter(None, (announcement(options, pointer) for pointer in pointers)))
+    return [process for moment, process in announced]
+
+
+def announcement(options, pointer):
+    """Return when POINTER's live process announced this session; a pointer removed meanwhile announces nothing."""
+    process = int(pointer.name) if pointer.name.isdecimal() else 0
+    try:
+        moment = pointer.lstat().st_mtime_ns
+        named = pointer.read_text().strip() if pointer.is_file() and not pointer.is_symlink() else None
+    except (OSError, ValueError):
+        return None
+    listed = named == options.session_id and process > 0 and owner_alive(process)
+    return (moment, process) if listed else None
+
+
+def slot_wait(options):
+    """The session's process waits for an earlier process's receiver to end; any other hook gives up at once."""
+    processes = session_processes(options) if options.command == 'hook' else []
+    taking_over = len(processes) > 1 and processes[-1] == receiver_owner(options)
+    return TAKEOVER_SECONDS if taking_over else 0
 
 
 def binding_removed(options):
@@ -830,7 +886,7 @@ def run_receiver(options, join_default=False, redeliver=False):
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     # A session in use keeps listening: each turn end or receiver start renews its open topics.
     renew_live_topics(options)
-    with exchange.receiver_slot(directory) as sole_receiver:
+    with exchange.receiver_slot(directory, slot_wait(options)) as sole_receiver:
         if not sole_receiver:
             return 0
         if redeliver:
@@ -950,10 +1006,12 @@ def run_hook(options):
     if isinstance(project, str) and Path(project).is_absolute():
         options.project = Path(project)
     try:
-        if name == 'SessionStart':
-            remember_client_session(options)
         source = event.get('source') if name == 'SessionStart' else None
-        return run_receiver(options, join_default=name == 'SessionStart' and source != 'compact', redeliver=source == 'resume')
+        # Compaction continues a window; announcing it would take the session from a window opened later.
+        window_opened = name == 'SessionStart' and source != 'compact'
+        if window_opened:
+            remember_client_session(options)
+        return run_receiver(options, join_default=window_opened, redeliver=source == 'resume')
     except Exception:  # noqa: BLE001 - a background callback reports through status and never leaks details
         with contextlib.suppress(Exception):
             print('channel hook failed: check key, session input, state and service', file=sys.stderr)
