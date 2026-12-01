@@ -25,6 +25,9 @@ from polyagent_channels.persistence import (
     MAX_READ_TIMEOUT,
     MAX_READ_LIMIT,
     SESSION_STATES,
+    LISTENING_STATES,
+    AWAY_STATE,
+    REMEMBERED_SESSION_DAYS,
     MAX_SESSION_TTL,
     MAX_CLIENT_LABEL_BYTES,
     StorageStateError,
@@ -90,8 +93,12 @@ TTL is 1..{MAX_SESSION_TTL} seconds. Optional client is nonblank and <={MAX_CLIE
 optional name is nonblank and <={MAX_MEMBER_LABEL_BYTES} UTF-8 bytes. Optional topics is a list of at most
 {MAX_SESSION_TOPICS} channel/conversation_id labels. Omitted client, name and topics retain their values;
 topics is returned as a list, or null for an announcement without it.
-GET /sessions lists unexpired, non-closed announcements. The CLI peers command
-uses this list.
+GET /sessions lists unexpired, non-closed announcements. It also lists, with
+state {AWAY_STATE}, a named session whose lease lapsed after it last announced
+{' or '.join(LISTENING_STATES)}, for {REMEMBERED_SESSION_DAYS} days after that announcement, unless a session
+announced the same name later or holds an unexpired non-closed lease with it.
+An {AWAY_STATE} row's last_seen_ms is its last announcement; its ttl_seconds and
+expires_at_ms describe that memory. The CLI peers command uses this list.
 
 HTTP errors: 400 invalid input, 401 unauthorized, 411 missing MCP Content-Length,
 413 oversized body, 503 Redis unavailable or storage state: <cause>

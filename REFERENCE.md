@@ -519,7 +519,8 @@ treats the notice as trusted input. Claude Code gets it through an
 
 When a receiver exits after handing off a notice, it announces `active` for up
 to 600 seconds and records `notified` locally. After handing off a notice, the Claude Code receiver restarts when the turn ends. The Codex receiver continues watching after queuing the notice. Failure to renew the announcement does not prevent
-the wake-up, and a turn longer than the lease can disappear from `peers`.
+the wake-up. A turn longer than the lease leaves the session in `peers` as
+`away`; see `GET /sessions` in the [protocol reference](#http-websocket-and-mcp).
 
 The woken model follows the [agent message-handling policy](#agent-tools).
 
@@ -702,8 +703,12 @@ TTL is 1..600 seconds. Optional client is nonblank and <=64 UTF-8 bytes;
 optional name is nonblank and <=256 UTF-8 bytes. Optional topics is a list of at most
 16 channel/conversation_id labels. Omitted client, name and topics retain their values;
 topics is returned as a list, or null for an announcement without it.
-GET /sessions lists unexpired, non-closed announcements. The CLI peers command
-uses this list.
+GET /sessions lists unexpired, non-closed announcements. It also lists, with
+state away, a named session whose lease lapsed after it last announced
+waiting or active, for 7 days after that announcement, unless a session
+announced the same name later or holds an unexpired non-closed lease with it.
+An away row's last_seen_ms is its last announcement; its ttl_seconds and
+expires_at_ms describe that memory. The CLI peers command uses this list.
 
 HTTP errors: 400 invalid input, 401 unauthorized, 411 missing MCP Content-Length,
 413 oversized body, 503 Redis unavailable or storage state: <cause>
@@ -742,6 +747,11 @@ it, with no gap notice. For empty and filtered pages and subscription cursors, u
 while waiting; each WebSocket subscription holds one. 256 sessions listening on
 all 16 joined topics fill the pool. Exhaustion uses the [protocol's Redis failure response](#http-websocket-and-mcp) and also refuses publishes until a read ends.
 
+**Remembered sessions.** Each announcement also refreshes a record of its
+session that expires 7 days after the session's last announcement,
+independent of `CHANNEL_RETENTION_DAYS`; `GET /sessions` lists `away` rows from
+it. These records are outside the byte cap.
+
 **Disconnects.** A subscription notices a disconnect on its next send. An idle
 read normally waits up to 30 seconds before a heartbeat, but storage work,
 scheduling or transport failure can delay that send.
@@ -769,7 +779,8 @@ leave room for rewrites, container layers and backups.
 | Virtual environments, test caches, build outputs, smoke-test messages | Developer files; smoke-test messages age out with retention | Developer |
 | Docker images and build cache | Persist until pruned | Operator |
 
-Removing the `channel-data` volume removes messages and session announcements.
+Removing the `channel-data` volume removes messages, session announcements and
+remembered sessions.
 `down -v` removes every volume of the project, the agent volumes included.
 
 ## Storage state recovery
