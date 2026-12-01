@@ -627,6 +627,63 @@ def test_receiver_reports_once_per_outage_and_keeps_retries(tmp_path, monkeypatc
         ['error' if failure else 'waiting' for failure in failures], [(15, 'error')] * sum(failures), 'error')
 
 
+def configured_receiver(tmp_path, monkeypatch, argv, change):
+    """Run two receiver cycles; CHANGE rewrites the configuration file during the first. Return each cycle's address."""
+    opened(tmp_path)
+    config = tmp_path / 'config.json'
+    config.write_text('{"url":"http://first-service"}')
+    selected = cli.command_parser().parse_args(['--config', str(config), '--state-dir', str(tmp_path),
+                                                '--session-id', 'native-a', *argv, 'watch'])
+    apply_config(selected, argv)
+    addresses = []
+
+    def watch(options, key):
+        addresses.append(options.url)
+        change(config)
+        cli.record_hook(options, 'waiting')
+        return [], True
+
+    monkeypatch.setattr(cli, 'read_secret', lambda path: 'synthetic-key')
+    monkeypatch.setattr(cli, 'ERROR_RETRY_SECONDS', 0)
+    monkeypatch.setattr(cli, 'watch_once', watch)
+    cycles = iter([True, True, False])
+    monkeypatch.setattr(cli, 'receiver_wanted', lambda options, owner: next(cycles))
+    cli.watch_cycles(selected, False)
+    return addresses, cli.last_callback(selected)['state']
+
+
+def write_second_address(config):
+    config.write_text('{"url":"http://second-service"}')
+
+
+def write_invalid_address(config):
+    config.write_text('{"url": 1}')
+
+
+def remove_configuration(config):
+    config.unlink(missing_ok=True)
+
+
+def test_receiver_follows_a_changed_configured_address(tmp_path, monkeypatch):
+    assert configured_receiver(tmp_path, monkeypatch, [], write_second_address) == (
+        ['http://first-service', 'http://second-service'], 'waiting')
+
+
+def test_receiver_keeps_an_explicit_address_when_the_file_changes(tmp_path, monkeypatch):
+    assert configured_receiver(tmp_path, monkeypatch, ['--url', 'http://explicit-service'], write_second_address) == (
+        ['http://explicit-service'] * 2, 'waiting')
+
+
+def test_receiver_keeps_its_address_while_the_file_is_removed(tmp_path, monkeypatch, capsys):
+    assert (configured_receiver(tmp_path, monkeypatch, [], remove_configuration), capsys.readouterr().err) == (
+        (['http://first-service'] * 2, 'waiting'), '')
+
+
+def test_invalid_configuration_is_a_reported_receiver_error_without_a_traceback(tmp_path, monkeypatch, capsys):
+    assert (configured_receiver(tmp_path, monkeypatch, [], write_invalid_address), capsys.readouterr().err) == (
+        (['http://first-service'], 'error'), 'channel receiver failed: check key, state and service\n')
+
+
 def due_notices(directory, *conversations):
     notices = []
     for name in conversations:
