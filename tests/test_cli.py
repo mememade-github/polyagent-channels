@@ -572,7 +572,7 @@ def test_receiver_start_at_topic_limit_keeps_watching(full_session_with_left_pen
     wanted = iter([True, False])
     monkeypatch.setattr(cli, 'receiver_wanted', lambda options, owner: next(wanted))
     monkeypatch.setattr(cli, 'ERROR_RETRY_SECONDS', 0)
-    status = cli.watch_cycles(selected, True)
+    status = cli.watch_cycles(selected, True, cli.receiver_owner(selected))
     watched = [sorted(call.args[1]) for call in watcher.await_args_list]
     assert (status, watched, exchange.read_state(path)['pending'], cli.last_callback(selected)['state']) == (
         0, [original_paths], ['2-0'], 'waiting')
@@ -884,7 +884,7 @@ def receiver_during_removal(session, monkeypatch, removed):
     monkeypatch.setattr(cli.signal, 'signal', lambda *arguments: None)
     monkeypatch.setattr(setup, 'finish_removal', lambda root: finished.append(root))
 
-    def watch_until_removed(options, join_default):
+    def watch_until_removed(options, join_default, owner):
         for name in removed:
             (session.root / name).unlink()
         return 0
@@ -910,7 +910,7 @@ def test_receiver_of_one_uninstalled_project_announces_closed_while_the_root_sta
     manifest_path.write_text(json.dumps({**manifest, 'hooks': [*manifest['hooks'], remaining]}))
     selected, finished = receiver_during_removal(session, monkeypatch, [])
 
-    def uninstall_this_project(options, join_default):
+    def uninstall_this_project(options, join_default, owner):
         manifest_path.write_text(json.dumps({**manifest, 'hooks': [remaining]}))
         return 0
 
@@ -923,7 +923,7 @@ def test_receiver_that_ends_while_installed_announces_nothing(named_connection_c
     session = named_connection_client
     selected, finished = receiver_during_removal(session, monkeypatch, [])
     announced = list(session.presence)
-    monkeypatch.setattr(cli, 'watch_cycles', lambda options, join_default: status)
+    monkeypatch.setattr(cli, 'watch_cycles', lambda options, join_default, owner: status)
     assert (cli.run_receiver(selected), finished, session.presence) == (status, [], announced)
 
 
