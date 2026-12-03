@@ -1,9 +1,13 @@
 import asyncio
 import contextlib
+import datetime
 import io
+import ipaddress
 import json
 import shlex
 import shutil
+import socket
+import ssl
 import time
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -16,6 +20,9 @@ from unittest.mock import AsyncMock
 import certifi
 import httpx
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 
 from polyagent_channels import cli, exchange, membership, setup, stdio_tools
 from polyagent_channels.client_config import apply_config
@@ -1730,6 +1737,77 @@ def test_clients_construct_after_the_ca_file_is_removed(monkeypatch, tmp_path):
     errors = result.stderr
     failure = errors.splitlines()[-1]
     assert failure.startswith('httpx.UnsupportedProtocol')
+
+
+@pytest.fixture
+def fresh_tls_context(monkeypatch):
+    """A process without CA settings in its environment, before its first client."""
+    for name in ('SSL_CERT_FILE', 'SSL_CERT_DIR'):
+        monkeypatch.delenv(name, raising=False)
+    cli.tls_context.cache_clear()
+    yield
+    cli.tls_context.cache_clear()
+
+
+def tls_settings(context):
+    return (context.get_ca_certs(), context.verify_mode, context.check_hostname, context.options, context.verify_flags,
+            context.minimum_version, context.maximum_version, context.protocol)
+
+
+def refuse_bundle_file():
+    pytest.fail('the CA bundle must not be read through a file')
+
+
+def test_tls_context_loads_httpx_certificates_from_memory(monkeypatch, fresh_tls_context):
+    expected = tls_settings(httpx.create_ssl_context())
+    monkeypatch.setattr(certifi, 'where', refuse_bundle_file)
+    assert tls_settings(cli.tls_context()) == expected
+
+
+def test_one_tls_context_serves_the_whole_process(fresh_tls_context):
+    assert cli.tls_context() is cli.tls_context()
+
+
+def refuse_bundle_text():
+    pytest.fail('a configured CA location replaces the bundle')
+
+
+@pytest.mark.parametrize('variable', ['SSL_CERT_FILE', 'SSL_CERT_DIR'])
+def test_tls_context_follows_a_configured_ca_location_as_httpx_does(monkeypatch, tmp_path, fresh_tls_context, variable):
+    first = certifi.contents().split('-----END CERTIFICATE-----')[0] + '-----END CERTIFICATE-----\n'
+    (tmp_path / 'ca.pem').write_text(first)
+    monkeypatch.setenv(variable, str(tmp_path / 'ca.pem' if variable == 'SSL_CERT_FILE' else tmp_path))
+    expected = tls_settings(httpx.create_ssl_context())
+    monkeypatch.setattr(certifi, 'contents', refuse_bundle_text)
+    assert tls_settings(cli.tls_context()) == expected
+
+
+def self_signed_server(directory):
+    """A TLS listener on 127.0.0.1 whose certificate no public CA signed."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, 'synthetic self-signed')])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    certificate = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+                   .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(minutes=1))
+                   .not_valid_after(now + datetime.timedelta(hours=1))
+                   .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address('127.0.0.1'))]), False)
+                   .sign(key, hashes.SHA256()))
+    (directory / 'server.pem').write_bytes(certificate.public_bytes(serialization.Encoding.PEM) + key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(directory / 'server.pem')
+    listener = socket.create_server(('127.0.0.1', 0))
+    def serve():
+        with contextlib.suppress(OSError), context.wrap_socket(listener.accept()[0], server_side=True) as connection:
+            connection.recv(1)
+    threading.Thread(target=serve, daemon=True).start()
+    return listener
+
+
+def test_self_signed_server_is_refused(tmp_path, fresh_tls_context):
+    with (self_signed_server(tmp_path) as listener, cli.http_client(timeout=5) as client,
+          pytest.raises(httpx.ConnectError, match='CERTIFICATE_VERIFY_FAILED')):
+        client.get('https://127.0.0.1:' + str(listener.getsockname()[1]) + '/status')
 
 
 def test_session_context_opens_no_connection(monkeypatch, capsys):

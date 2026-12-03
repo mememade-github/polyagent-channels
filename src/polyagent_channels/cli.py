@@ -12,6 +12,7 @@ import select
 import shlex
 import shutil
 import signal
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlencode
 
+import certifi
 import httpx
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus
@@ -210,9 +212,11 @@ def channel_address(options):
 
 @functools.cache
 def tls_context():
-    """Read the CA bundle once per process: run from the client archive, certifi extracts it to a temporary file
-    that can be removed while a receiver keeps running."""
-    return httpx.create_ssl_context()
+    """One context per process, with httpx's certificates and settings. Run from the client archive, httpx's default
+    has certifi extract its bundle to a temporary file, so the bundle text is loaded from memory instead."""
+    if os.environ.get('SSL_CERT_FILE') or os.environ.get('SSL_CERT_DIR'):
+        return httpx.create_ssl_context()
+    return ssl.create_default_context(cadata=certifi.contents())
 
 
 def http_client(**settings):
