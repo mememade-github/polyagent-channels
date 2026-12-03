@@ -1,4 +1,4 @@
-"""Read-only plan, shared-key client installation and conservative uninstall."""
+"""Read-only plan, shared-key client installation, a root's address change and conservative uninstall."""
 import argparse
 from contextlib import contextmanager, ExitStack
 import fcntl
@@ -373,8 +373,8 @@ def installation_name(value):
 
 def main(arguments=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('plan', 'install', 'uninstall'))
-    parser.add_argument('--url')
+    parser.add_argument('action', choices=('plan', 'install', 'uninstall', 'address'))
+    parser.add_argument('--url', help="Service address; for address, the root's new address")
     parser.add_argument('--target', type=Path, default=default_root())
     parser.add_argument('--client', choices=('claude', 'codex'))
     parser.add_argument('--project', type=Path, default=Path.cwd())
@@ -383,10 +383,12 @@ def main(arguments=None):
     parser.add_argument('--purge-key', action='store_true')
     parser.add_argument('--replace', action='store_true')
     options = parser.parse_args(arguments)
-    if options.action != 'uninstall' and (not options.url or not options.client):
+    if options.action in ('plan', 'install') and (not options.url or not options.client):
         parser.error('plan/install require --url and --client')
+    if options.action == 'address' and not options.url:
+        parser.error('address requires --url')
     try:
-        execute(options)
+        ACTIONS.get(options.action, execute)(options)
     except ConfigError as error:
         print('channel setup failed: ' + error.code, file=sys.stderr)
         return 1
@@ -397,6 +399,50 @@ def main(arguments=None):
         print('channel setup failed: ' + type(error).__name__ + ' (check paths and settings)', file=sys.stderr)
         return 1
     return 0
+
+
+def change_address(options):
+    """Point every project and client of a root at another service. Tool calls read config.json each time and
+    receivers at each cycle, so running sessions follow without reinstall or restart. Receivers hold no installer
+    lock; a running channel command does, and the change then fails with Installation in use."""
+    root = canonical_path(options.target)
+    url = service_url(options.url)
+    config = root / 'config.json'
+    # A root without a configuration is refused before anything is locked or written.
+    read_config(config)
+    with lifecycle_lock(root, exclusive=True):
+        previous = read_config(config)
+        content = config_content(url)
+        manifest = manifest_data(root)
+        atomic_write(config, content)
+        record_address(root, manifest, content)
+    print(json.dumps({'action': 'address', 'root': str(root), 'previous': previous, 'url': url}))
+
+
+def record_address(root, manifest, content):
+    """The manifest keeps config.json's digest so that the last uninstall removes it as the product's own file."""
+    files = manifest['files']
+    if 'config.json' not in files:
+        return
+    files['config.json'] = digest(content)
+    write_manifest(root, manifest)
+
+
+def config_content(url):
+    """The bytes of a root's config.json for the service address URL."""
+    return (json.dumps({'url': url}) + '\n').encode()
+
+
+def write_manifest(root, manifest, mode=None):
+    atomic_write(root / 'install-manifest.json', (json.dumps(manifest, indent=2) + '\n').encode(), mode)
+
+
+ACTIONS = {'address': change_address}
+
+
+def address_command(root):
+    """The address command for ROOT, runnable from any directory once NEW_URL is replaced."""
+    return shlex.join(['python3', str(root / 'harness.pyz'), 'address', '--target', str(root), '--url', 'NEW_URL'])
 
 
 def native_binding(project, client):
@@ -631,7 +677,7 @@ def installation_matches(options, root, project):
             return False
         wrapper = root / 'bin/channels'
         files = {'harness.pyz': (source.read_bytes(), 0o600),
-                 'config.json': ((json.dumps({'url': service_url(options.url)}) + '\n').encode(), 0o600),
+                 'config.json': (config_content(service_url(options.url)), 0o600),
                  'bin/channels': (wrapper_content(Path(os.path.abspath(sys.executable)), root), 0o700)}
         for name, (body, mode) in files.items():
             path = canonical_path(root / name)
@@ -671,8 +717,8 @@ def install(options, root, project, git_binding=None, program=None, filter_notic
     saved_url = read_config(config) if config.exists() else None
     if saved_url is not None and saved_url != url:
         raise SetupError(f'This root uses {saved_url}. Install with --url {shlex.quote(saved_url)} '
-                         'to add a project or client to the same service. Shared URL change: uninstall every project '
-                         'and client using this root, then install with the new --url')
+                         'to add a project or client to the same service. Shared URL change for every project and '
+                         f'client of this root: {address_command(root)}')
     binding = native_binding(project, options.client)
     command = binding_command(root, options.client)
     previous, binding_bytes, created = [], b'', []
@@ -702,7 +748,7 @@ def install(options, root, project, git_binding=None, program=None, filter_notic
         return
     if source.suffix != '.pyz' or not archive_owned(source):
         raise SetupError('Install requires the downloaded zipapp')
-    files = {'harness.pyz': source.read_bytes(), 'config.json': (json.dumps({'url': url}) + '\n').encode(),
+    files = {'harness.pyz': source.read_bytes(), 'config.json': config_content(url),
              'bin/channels': content}
     for directory in (root, wrapper.parent, key.parent):
         canonical_path(directory).mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -749,7 +795,7 @@ def record_ownership(root, manifest, record):
     """Write the manifest with RECORD as the only binding record for its project and client."""
     others = [item for item in manifest['hooks'] if (item['project'], item['client']) != (record['project'], record['client'])]
     manifest['hooks'] = others + [record]
-    atomic_write(root / 'install-manifest.json', (json.dumps(manifest, indent=2) + '\n').encode(), 0o600)
+    write_manifest(root, manifest, 0o600)
 
 
 def legacy_hooks_update(project, root):
@@ -875,7 +921,7 @@ def uninstall(options, root, project, clients, git_binding=None):
     manifest['hooks'] = remaining
     kept = []
     if manifest['hooks']:
-        atomic_write(root / 'install-manifest.json', (json.dumps(manifest, indent=2) + '\n').encode())
+        write_manifest(root, manifest)
     if not manifest['hooks'] and not legacy:
         for name, expected in manifest['files'].items():
             if name not in ('harness.pyz', 'config.json', 'bin/channels'):

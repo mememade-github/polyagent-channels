@@ -181,7 +181,7 @@ administrator. Find the adapter's MAC address on the host:
 | Linux | `ip -br link` |
 
 If the address changes, follow [Changing the service address](#changing-the-service-address)
-for every installed project and client.
+for every client root that uses it.
 
 ## Client installation
 
@@ -263,14 +263,21 @@ For saved data, see [Retained data](#retained-data). Uninstall removes the saved
 
 ### Changing the service address
 
-The URL is shared by every project and client using an installation root.
-Uninstall every one of them with `harness.pyz uninstall --project PATH
---client CLIENT` (and `--target ROOT` for a custom root). For saved data, see [Uninstall](#uninstall). Removing only one of several installations leaves the
-shared URL in place and a new URL is refused.
-See [Updating a client](#updating-a-client) for name restoration.
+The URL is shared by every project and client using an installation root, and
+installation refuses another one. Change it for all of them at once, using
+`ROOT` from [Client installation](#client-installation):
 
-After the last uninstall, follow the [first-connection procedure](#client-installation) at the new service URL for each project and client. A receiver still running after the reinstall uses the new address from its next cycle; a session whose receiver ended at the uninstall needs that procedure's restart step. If the new service also uses a different key,
-save it with `channels key --replace-key`.
+```bash
+python3 "$ROOT/harness.pyz" address --target "$ROOT" --url NEW_URL
+```
+
+It checks the URL as installation does, replaces only the root's `config.json`
+and the installation record's digest of it, contacts no service and prints
+`action`, `root`, `previous` and `url`. Open sessions need no reinstall or
+restart: their tool calls use the new address at once, and their receivers from
+their next cycle. While a channel command is running it fails with
+`Installation in use`; run it again. If the new service also uses a different
+key, save it with `channels key --replace-key`.
 
 ### Shared key
 
