@@ -4,6 +4,26 @@ The procedure, backup and rollback are in
 [REFERENCE.md § Upgrade and rollback](REFERENCE.md#upgrade-and-rollback). This
 file lists only what a release needs beyond that procedure.
 
+## 0.4.3
+
+### Upgrading from 0.4.2 or earlier
+
+[Update each client](REFERENCE.md#updating-a-client). Until then a Claude
+project keeps listening, `status` reports its hook binding as `hook_invalid`,
+a closed window is announced only by its receiver, and a new session is not
+told at start that the channel is installed.
+
+### Rolling back to 0.4.2
+
+Before installing a 0.4.2 client in a Claude project, remove the 0.4.3 client
+there with the [removal command](REFERENCE.md#uninstall) of the 0.4.3 client
+plus `--client claude`. The 0.4.2 client neither knows nor removes the
+`SessionEnd` callback and the second `SessionStart` callback: installed over
+them it keeps them and that `SessionStart` callback fails at every session
+start, and its uninstall leaves both behind, which a later uninstall then
+refuses as an ambiguous receiver. Delete such leftover entries from the
+project's `.claude/settings.local.json` by hand.
+
 ## 0.4.2
 
 ### Upgrading from 0.4.1 or earlier
