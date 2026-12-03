@@ -41,7 +41,9 @@ UNINSTALL_NOTICE = ('Open sessions stop listening after their current receive or
                     'unconfirmed: reinstalling and resuming that session continues them.')
 NATIVE_BINDING_PATHS = {'claude': '.claude/settings.local.json', 'codex': '.codex/config.toml'}
 LEGACY_CODEX_HOOKS = '.codex/hooks.json'
-RECEIVER_EVENTS = ('SessionStart', 'Stop')
+CLAUDE_EVENTS = ('SessionStart', 'Stop', 'SessionEnd')
+# Claude Code ends a SessionEnd hook about 1.5 s after it starts, whatever this allows.
+PLAIN_CALLBACK_SECONDS = 5
 MCP_NAME = 'channels'
 CLAUDE_TOOL_RULE = 'mcp__channels'
 LEGACY_LOCK_FILES = {'root': ('.install.lock', '.lifecycle.lock'),
@@ -132,14 +134,27 @@ def receiver_callback(command):
     return {'type': 'command', 'command': command, 'asyncRewake': True, 'timeout': RECEPTION_TIMEOUT}
 
 
+def plain_callback(command):
+    """A callback the client waits for before it goes on."""
+    return {'type': 'command', 'command': command, 'timeout': PLAIN_CALLBACK_SECONDS}
+
+
+def claude_callbacks(command):
+    """The callbacks installation adds to each Claude Code event, one entry each; COMMAND is this root's hook command."""
+    return {'SessionStart': [receiver_callback(command)], 'Stop': [receiver_callback(command)],
+            'SessionEnd': [plain_callback(command)]}
+
+
 LEGACY_CALLBACK_KIND = '--profile'
 # install --replace may replace callbacks of these kinds; without it they conflict.
 REPLACEABLE_WITH_FLAG = (LEGACY_CALLBACK_KIND,)
 
 
-def hook_owner(hook, position, command=None):
-    """The managed binding a hook's command names, or None for an unrelated hook."""
-    if command and command == hook.get('command') and not Path(shlex.split(command)[0]).exists():
+def hook_owner(hook, position, commands=()):
+    """The managed binding a hook's command names, or None for an unrelated hook. One of COMMANDS, which installation
+    is about to write, is this root's even while its wrapper does not exist yet."""
+    command = hook.get('command')
+    if command in commands and not Path(shlex.split(command)[0]).exists():
         return callback_binding(command)
     try:
         return managed_binding(hook.get('command', ''))
@@ -155,9 +170,9 @@ def hook_recovery_hint(hook):
     return missing_root_hint(words[0]) if words else ''
 
 
-def owned_hooks(data, event, command=None):
+def owned_hooks(data, event, commands=()):
     """Each entry of EVENT with its hooks paired with their owners; every hook is checked before anything changes."""
-    return [(entry, [(hook, hook_owner(hook, f'{event}[{entry_index}].hooks[{hook_index}]', command))
+    return [(entry, [(hook, hook_owner(hook, f'{event}[{entry_index}].hooks[{hook_index}]', commands))
                      for hook_index, hook in enumerate(entry.get('hooks', []))])
             for entry_index, entry in enumerate(data.get('hooks', {}).get(event) or [])]
 
@@ -191,28 +206,29 @@ def remove_hook_event(data, event, command):
     data['hooks'][event] = remaining_entries(filtered)
 
 
-def replacement_problem(hook, owner, command, replaceable):
+def replacement_problem(hook, owner, commands, replaceable):
     """Why an existing callback of this client may not be replaced, as a message template, or None."""
-    if owner != callback_binding(command) and owner[1] not in replaceable:
+    if owner != callback_binding(commands[0]) and owner[1] not in replaceable:
         return 'Native scope conflict at {event}; --replace only replaces verified legacy callbacks'
-    if not is_callback(hook, command) and owner[1] != LEGACY_CALLBACK_KIND:
+    if not any(is_callback(hook, command) for command in commands) and owner[1] != LEGACY_CALLBACK_KIND:
         return 'Ambiguous managed callback at {event}; inspect manually'
     return None
 
 
-def add_hook_event(data, event, command, replaceable):
-    """Put this root's callback on one event and return the earlier callbacks it replaces.
+def add_hook_event(data, event, callbacks, replaceable):
+    """Put this root's CALLBACKS on one event, one entry each, and return the earlier callbacks they replace.
 
     REPLACEABLE names the legacy callback kinds that may be replaced; any other managed callback of this client
     stops installation."""
-    client = shlex.split(command)[2]
-    classified = owned_hooks(data, event, command)
+    commands = [callback['command'] for callback in callbacks]
+    client = shlex.split(commands[0])[2]
+    classified = owned_hooks(data, event, commands)
     ours = [(hook, owner) for _, hooks in classified for hook, owner in hooks if owned_by_client(owner, client)]
-    problems = [problem for hook, owner in ours if (problem := replacement_problem(hook, owner, command, replaceable))]
+    problems = [problem for hook, owner in ours if (problem := replacement_problem(hook, owner, commands, replaceable))]
     if problems:
         raise SetupError(problems[0].format(event=event))
     filtered = [(entry, [hook for hook, owner in hooks if not owned_by_client(owner, client)]) for entry, hooks in classified]
-    data.setdefault('hooks', {})[event] = remaining_entries(filtered) + [{'hooks': [receiver_callback(command)]}]
+    data.setdefault('hooks', {})[event] = remaining_entries(filtered) + [{'hooks': [callback]} for callback in callbacks]
     return [list(owner) for _, owner in ours]
 
 
@@ -229,19 +245,19 @@ def claude_created_entries(path, data):
     hooks = data.get('hooks', {})
     permissions = data.get('permissions', {})
     candidates = {'directory': not path.parent.exists(), 'file': not path.exists(), 'hooks': 'hooks' not in data,
-                  **{'hooks.' + event: event not in hooks for event in RECEIVER_EVENTS},
+                  **{'hooks.' + event: event not in hooks for event in CLAUDE_EVENTS},
                   'permissions': 'permissions' not in data, 'permissions.allow': 'allow' not in permissions,
                   'rule': CLAUDE_TOOL_RULE not in permissions.get('allow', [])}
     return [name for name, created in candidates.items() if created]
 
 
 def claude_settings(path, command, replaceable):
-    """Return the settings bytes with both background callbacks and the tool rule, and what they add."""
+    """Return the settings bytes with this root's callbacks and the tool rule, and what they add."""
     data = settings_document(path)
     created = claude_created_entries(path, data)
     previous = []
-    for event in RECEIVER_EVENTS:
-        previous.extend(add_hook_event(data, event, command, replaceable))
+    for event, callbacks in claude_callbacks(command).items():
+        previous.extend(add_hook_event(data, event, callbacks, replaceable))
     allowed = data.setdefault('permissions', {}).setdefault('allow', [])
     if CLAUDE_TOOL_RULE not in allowed:
         allowed.append(CLAUDE_TOOL_RULE)
@@ -251,13 +267,18 @@ def claude_settings(path, command, replaceable):
 def claude_settings_removed(path, command, created):
     """Return the settings with this binding removed; only keys this install created disappear."""
     data = settings_document(path)
-    for event in RECEIVER_EVENTS:
-        remove_hook_event(data, event, command)
+    for event, callbacks in claude_callbacks(command).items():
+        remove_callbacks(data, event, callbacks)
     if 'rule' in created and CLAUDE_TOOL_RULE in data.get('permissions', {}).get('allow', []):
         data['permissions']['allow'].remove(CLAUDE_TOOL_RULE)
-    for name in ('hooks.SessionStart', 'hooks.Stop', 'hooks', 'permissions.allow', 'permissions'):
+    for name in (*('hooks.' + event for event in CLAUDE_EVENTS), 'hooks', 'permissions.allow', 'permissions'):
         drop_if_empty(data, name.split('.'), name in created)
     return data
+
+
+def remove_callbacks(data, event, callbacks):
+    for callback in callbacks:
+        remove_hook_event(data, event, callback['command'])
 
 
 def drop_if_empty(data, keys, created):
@@ -418,16 +439,32 @@ def installed_project(root, project, client):
 
 
 def claude_binding_mismatch(path, root):
-    document = json.loads(path.read_text())
-    command = binding_command(root, 'claude')
-    for event in RECEIVER_EVENTS:
-        entries = document.get('hooks', {}).get(event, [])
-        matching = [hook for entry in entries for hook in entry.get('hooks', []) if hook.get('command') == command]
-        if matching != [receiver_callback(command)]:
-            return event, 'callback_mismatch'
-        if any(entry.get('matcher') for entry in entries if any(hook.get('command') == command for hook in entry.get('hooks', []))):
-            return event, 'scope_mismatch'
+    hooks = settings_document(path).get('hooks', {})
+    wanted = claude_callbacks(binding_command(root, 'claude'))
+    mismatches = [(event, mismatch) for event in CLAUDE_EVENTS if (mismatch := event_mismatch(hooks, event, wanted[event]))]
+    return next(iter(mismatches), None)
+
+
+def event_mismatch(hooks, event, callbacks):
+    """Why EVENT in HOOKS does not hold each of CALLBACKS exactly once, in an entry without a matcher, or None."""
+    entries = hooks.get(event, [])
+    mismatches = [mismatch for callback in callbacks if (mismatch := callback_mismatch(entries, callback))]
+    return next(iter(mismatches), None)
+
+
+def callback_mismatch(entries, callback):
+    command = callback['command']
+    holding = [entry for entry in entries if held_hooks(entry, command)]
+    if [hook for entry in holding for hook in held_hooks(entry, command)] != [callback]:
+        return 'callback_mismatch'
+    if any(entry.get('matcher') for entry in holding):
+        return 'scope_mismatch'
     return None
+
+
+def held_hooks(entry, command):
+    hooks = entry.get('hooks', [])
+    return [hook for hook in hooks if hook.get('command') == command]
 
 
 def codex_binding_mismatch(path, root):
