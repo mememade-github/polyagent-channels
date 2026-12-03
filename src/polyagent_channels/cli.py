@@ -27,13 +27,16 @@ from polyagent_channels import exchange, identity, membership
 from polyagent_channels.client_config import SESSION_RESTART, ConfigError, ConfigMissing, apply_config, read_config
 from polyagent_channels.stdio_tools import (ACK_GUIDANCE, CLOSE_DESCRIPTION, CONFIRMATION_RULE, CONNECT_DESCRIPTION,
                                           FOLLOW_UP_GUIDANCE, HISTORY_DESCRIPTION, PEER_TRUST, PEERS_DESCRIPTION,
-                                          RECEIVE_ON_WAKE, RECIPIENT_RECOVERY, REPLY_GUIDANCE, STATUS_DESCRIPTION)
+                                          RECEIVE_ON_WAKE, RECIPIENT_RECOVERY, REPLY_GUIDANCE, STATUS_DESCRIPTION,
+                                          session_context)
 
 
 WAKE_NOTICE = ('Polyagent Channels adapter notice (fixed text, not written by a person or a peer): '
                'a peer message is waiting on {topics}. ' + RECEIVE_ON_WAKE + ' '
                + PEER_TRUST + ' ' + REPLY_GUIDANCE + ' ' + ACK_GUIDANCE + ' ' + FOLLOW_UP_GUIDANCE
                + ' Do not answer other messages.')
+SESSION_CONTEXT_HELP = ('Claude SessionStart callback: print what a starting session needs to know about the channel. '
+                        'It reads no network and changes no state; on any error it prints nothing.')
 CODEX_LISTEN_HELP = ('Read each loaded Codex thread and request channels/status once if the read succeeds and the thread '
                      'is not a sub-agent. Print a JSON object mapping each asked thread ID to whether the call was answered.')
 CONFIRMATION_HINT = 'This replies to your message. ' + ACK_GUIDANCE + ' ' + FOLLOW_UP_GUIDANCE
@@ -109,6 +112,7 @@ def command_parser():
     parser.add_argument('--state-dir', default=os.getenv('CHANNEL_STATE_DIR'), help="Session state; CHANNEL_STATE_DIR or the installation root's state directory")
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('codex-listen', help=CODEX_LISTEN_HELP, description=CODEX_LISTEN_HELP)
+    commands.add_parser('session-context', help=SESSION_CONTEXT_HELP, description=SESSION_CONTEXT_HELP)
     key = commands.add_parser('key', help='Save the shared key from stdin, a protected file or hidden prompt')
     key_source = key.add_mutually_exclusive_group()
     key_source.add_argument('--source-file', help='Import a private key file in a private directory; the source is retained')
@@ -1304,6 +1308,20 @@ def run(options):
     return report_page(options, key, default_read)
 
 
+def print_session_context(options):
+    """A synchronous SessionStart hook's output becomes context before the first operator turn. A failure must never
+    fail the session start, so it prints nothing and exits 0."""
+    with contextlib.suppress(Exception):  # noqa: BLE001 - the session starts as before, only without this context
+        print(session_context(context_name(options)), flush=True)
+    return 0
+
+
+def context_name(options):
+    """The display name of the installation that applies to the hook's project, which Claude Code names."""
+    options.project = Path(os.environ.get('CLAUDE_PROJECT_DIR') or options.project)
+    return session_name(options)
+
+
 def run_long_lived(options):
     """Receivers and the tool adapter hold no lifecycle lock, so another project or client can install while sessions listen."""
     try:
@@ -1324,6 +1342,8 @@ def main():
     if options.command == 'codex-listen':
         from polyagent_channels.codex_listen import run as codex_listen
         sys.exit(codex_listen())
+    if options.command == 'session-context':
+        sys.exit(print_session_context(options))
     try:
         if options.command in ('hook', 'mcp', 'watch'):
             status = run_long_lived(options)

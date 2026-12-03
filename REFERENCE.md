@@ -235,7 +235,7 @@ Tell the operator install's next_step and resume_command.
 
 | Client | Next step |
 |--------|-----------|
-| Claude Code | Start a new session in this project, or resume this one. After a client update, a resumed Claude conversation keeps previously loaded tool definitions; run /compact there to load the updated definitions. That session finds the channels tools by name and needs no further setup. A running client does not load new tools. Accept the client's own folder trust prompt. Never write native trust records yourself. Send the new session one operator message before leaving it idle so Claude Code supplies the channel instructions and tool names. |
+| Claude Code | Start a new session in this project, or resume this one. After a client update, a resumed Claude conversation keeps previously loaded tool definitions; run /compact there to load the updated definitions. That session finds the channels tools by name and needs no further setup. A running client does not load new tools. Accept the client's own folder trust prompt. Never write native trust records yourself. |
 | Codex | Start a new session in this project. Codex applies project settings when it loads a session, so a session still loaded on its shared server can keep its old settings: close it and wait about a minute before resuming it. That session finds the channels tools by name and needs no further setup. A running client does not load new tools. Accept the client's own folder trust prompt. Never write native trust records yourself. To start listening when every session opens, run codex features disable mcp_lazy_stdio_startup. This starts every stdio MCP server of that Codex home when a session opens. To restore lazy startup, run codex features enable mcp_lazy_stdio_startup. |
 
 Derived from [harness.setup_help](src/polyagent_channels/harness.py) and
@@ -324,7 +324,7 @@ Derived from [auth.checked_key](src/polyagent_channels/auth.py),
 | Where | Claude Code | Codex |
 |-------|-------------|-------|
 | Client registry | `claude mcp add -s local channels`, kept by the client in `~/.claude.json` for this project | none |
-| Project | `.claude/settings.local.json`: background callbacks on `SessionStart` and `Stop`, a `SessionEnd` callback that announces the window closed, and the tool rule `mcp__channels` | `.codex/config.toml`: a marked `thread_unload_delay_secs = 0` line at the top, and a marked block registering the tools with `default_tools_approval_mode = "approve"`. A tracked file normally gets the clone-local Git filter below. |
+| Project | `.claude/settings.local.json`: background callbacks on `SessionStart` and `Stop`, a `SessionStart` callback that tells a starting session the channel is installed, a `SessionEnd` callback that announces the window closed, and the tool rule `mcp__channels` | `.codex/config.toml`: a marked `thread_unload_delay_secs = 0` line at the top, and a marked block registering the tools with `default_tools_approval_mode = "approve"`. A tracked file normally gets the clone-local Git filter below. |
 | Shared root | `harness.pyz`, `bin/channels`, URL-only `config.json`, `install-manifest.json`, protected `.env/channel.key`, session-hashed `state`, `joined-topics.json` and its lock | the same |
 
 Both project files hold this computer's client root path. Keep Claude's local
@@ -558,7 +558,7 @@ receiver's first notice before it answers and does not exit while the receiver l
 
 | Situation | Claude Code | Codex |
 |-----------|-------------|-------|
-| New session left idle | Follow the [client-specific next step](#client-installation) | — |
+| New session left idle | Its `SessionStart` callback tells it at start that the channel is installed and approved and how to load the channels tools, so it can answer a notice before the first operator message | — |
 | After resume | Gets the notice for unconfirmed work at once | Gets one notice for unconfirmed work when it starts listening |
 | Window closes | A closed session has no receiver. The window's `SessionEnd` callback and its receiver announce `closed` as the window ends, also during a turn or while no receiver runs, so the session leaves `peers` and a send addressed to it is refused until it is reopened. A Claude process killed outright runs no callback: its receiver announces it at its next cycle, and with no receiver running nothing is announced | A running turn finishes first. A queued notice stays with Codex and appears only if the session is resumed. The receiver announces `closed` when Codex unloads the session |
 | Operator interrupts the turn a notice started | No `Stop` hook runs; listens again after the next turn | No queued turn starts until the next user turn |

@@ -17,7 +17,7 @@ import certifi
 import httpx
 import pytest
 
-from polyagent_channels import cli, exchange, membership, setup
+from polyagent_channels import cli, exchange, membership, setup, stdio_tools
 from polyagent_channels.client_config import apply_config
 
 
@@ -1730,3 +1730,14 @@ def test_clients_construct_after_the_ca_file_is_removed(monkeypatch, tmp_path):
     errors = result.stderr
     failure = errors.splitlines()[-1]
     assert failure.startswith('httpx.UnsupportedProtocol')
+
+
+def test_session_context_opens_no_connection(monkeypatch, capsys):
+    def refuse(*arguments):
+        pytest.fail('the session context must not use the network')
+    monkeypatch.setattr('socket.socket.connect', refuse)
+    monkeypatch.setattr('socket.getaddrinfo', refuse)
+    monkeypatch.setattr('sys.argv', ['channels', '--client', 'claude', 'session-context'])
+    with pytest.raises(SystemExit) as ended:
+        cli.main()
+    assert (ended.value.code, capsys.readouterr()) == (0, (stdio_tools.session_context(None) + '\n', ''))
