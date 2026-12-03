@@ -95,7 +95,8 @@ resolving. Redis has no published host port or password; containers on its Docke
 
 Plaintext HTTP exposes the Bearer header. {{client_config.TRANSPORT_TRUST}} To restrict access, save `CHANNEL_BIND=127.0.0.1` before the first start to allow only the Docker
 host itself, excluding other containers on that host, or use HTTPS through a
-proxy or a VPN.
+proxy or a VPN. An HTTPS proxy must pass the client's `Host` header and set
+`X-Forwarded-Proto: https`, so that `/help` gives clients the `https://` address.
 
 Clients send the key only to the configured address: HTTP requests do not
 follow redirects, and `listen` refuses any WebSocket redirect with
