@@ -9,6 +9,7 @@ import shutil
 import socket
 import ssl
 import time
+import unicodedata
 import threading
 from concurrent.futures import ThreadPoolExecutor
 import subprocess
@@ -380,6 +381,22 @@ def test_websocket_client_handles_message_heartbeat_and_error(monkeypatch, capsy
     asyncio.run(cli.listen('http://localhost/channels/general', {}, '0-0'))
     output = capsys.readouterr().out
     assert output == '' if event.get('type') == 'heartbeat' else json.loads(output) == event
+
+
+PEER_EVENT = {'id': '1-0', 'sender': 'peer\x9b31m', 'text': 'ok \x9b2K \x9d0;title\x9c \u202eevil\u202c del\x7f \ud55c\uad6d\uc5b4 tag\U000e0001'}
+
+
+def test_terminal_output_escapes_control_and_format_characters_only(monkeypatch):
+    monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
+    printed = cli.terminal_json(PEER_EVENT)
+    raw = [character for character in printed if unicodedata.category(character) in ('Cc', 'Cf')]
+    assert (json.loads(printed), raw, '\ud55c\uad6d\uc5b4' in printed, '\\u009b' in printed, '\\udb40\\udc01' in printed) == (
+        PEER_EVENT, [], True, True, True)
+
+
+def test_piped_output_is_unchanged(monkeypatch):
+    monkeypatch.setattr(sys.stdout, 'isatty', lambda: False)
+    assert cli.terminal_json(PEER_EVENT) == json.dumps(PEER_EVENT, ensure_ascii=False)
 
 
 def test_outer_cli_boundary_redacts_exception_values(monkeypatch, capsys):
