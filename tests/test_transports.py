@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 from unittest.mock import AsyncMock
 
+import anyio
 import pytest
 from redis.exceptions import RedisError
 from starlette.websockets import WebSocketDisconnect
@@ -174,8 +175,40 @@ def test_websocket_failure_after_subscriber_left_ends_quietly(server_module, sto
     async def send(message):
         if message['type'] == 'websocket.send':
             raise OSError('synthetic subscriber left')  # the server's send fails with an OSError once the client has gone
+    pending = [{'type': 'websocket.connect'}]
+    async def receive():
+        if pending:
+            return pending.pop()
+        await anyio.sleep_forever()  # a vanished subscriber sends no close
     scope = {'type': 'websocket', 'path': '/channels/general/subscribe', 'root_path': '', 'query_string': query, 'headers': []}
-    assert asyncio.run(server_module.inner(scope, AsyncMock(return_value={'type': 'websocket.connect'}), send)) is None
+    assert asyncio.run(server_module.inner(scope, receive, send)) is None
+
+
+async def idle_read(*arguments, **options):
+    await anyio.sleep_forever()
+
+
+def test_websocket_client_data_ends_subscription(client, headers, server_module, monkeypatch):
+    monkeypatch.setattr(server_module, 'receive', idle_read)
+    with client.websocket_connect('/channels/general/subscribe', headers=headers) as websocket, pytest.raises(WebSocketDisconnect) as closed:
+        websocket.send_text('unread')
+        error = websocket.receive_json()
+        websocket.receive_json()
+    assert (error, closed.value.code) == ({'error': 'Subscribers send no data'}, 1008)
+
+
+def test_websocket_client_close_ends_waiting_read(client, headers, server_module, monkeypatch):
+    cancelled = []
+    async def tracked_read(*arguments, **options):
+        try:
+            await idle_read()
+        except anyio.get_cancelled_exc_class():
+            cancelled.append('read')
+            raise
+    monkeypatch.setattr(server_module, 'receive', tracked_read)
+    with client.websocket_connect('/channels/general/subscribe', headers=headers):
+        pass
+    assert cancelled == ['read']
 
 
 def test_websocket_sends_message_and_advances_cursor(client, headers, server_module, monkeypatch):
