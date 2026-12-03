@@ -34,6 +34,17 @@ The service image keeps the inherited Polyagent DevContainer shape:
   container that acts on a hostile message, reaches all of that and not only
   this repository. No setting turns the mount off. Run the service only on a
   host and network where this is acceptable.
+- A Docker host account whose user ID and group ID equal those of the
+  service's or of the Redis container's processes reaches, through
+  `/proc/<pid>/root` of such a process, what that process can read, without root
+  or the right to run containers. The service's identity reaches everything the
+  service's processes can read, the shared key included; the Redis identity
+  reaches the Redis socket and data. Under plain Compose the service's IDs are
+  the image's `vscode` (1000 and 1000); a DevContainer client can adjust them, see
+  [DevContainer settings](DEVCONTAINER-BASE.md#devcontainer-settings). The Redis
+  IDs are the image's `redis` (999 and 1000). On a host with several accounts,
+  give neither ID pair to anyone else, or map container IDs away with Docker's
+  `userns-remap` or rootless mode.
 - Do not recreate the service container from inside it: the command ends with
   the container it runs in, before the new one starts.
 - No host agent credentials are mounted. Every process in the container can read the
@@ -91,7 +102,15 @@ other containers on the same Docker host all connect to
 address. `host.docker.internal` and container names depend on each container's
 DNS and network settings and are not supported client addresses. In particular,
 an explicit container `dns:` setting can prevent `host.docker.internal` from
-resolving. Redis has no published host port or password; containers on its Docker network can also reach it.
+resolving. Redis listens on no TCP port, only on a Unix socket in the `channel-data`
+volume, which only the Redis and service containers mount (the service read-only).
+Reaching it takes root on the Docker host, the right to run containers there, or
+a host account whose user ID and group ID equal those of the service's or of the
+Redis container's processes, as described in
+[Privilege boundary](#privilege-boundary). From Docker Engine 20.10.9 the
+directory permissions on the path to the socket stop unrelated host accounts;
+before 20.10.9 the directory modes let unrelated host accounts traverse to the
+socket.
 
 Plaintext HTTP exposes the Bearer header. {{client_config.TRANSPORT_TRUST}} To restrict access, save `CHANNEL_BIND=127.0.0.1` before the first start to allow only the Docker
 host itself, excluding other containers on that host, or use HTTPS through a
@@ -652,7 +671,7 @@ failed call changes no data. Other Redis errors use the [protocol's Redis failur
 service.
 
 Run Redis commands from the repository root as
-`docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml exec redis redis-cli <command>`.
+`docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml exec redis redis-cli -s /data/redis.sock <command>`.
 
 **Restart:** `docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml restart polyagent-channels`.
 
@@ -671,7 +690,7 @@ An absent storage version takes this path at startup.
 | `Message clock must be empty` | Another client wrote to `channels:clock` | `XTRIM channels:clock MAXLEN 0`, which keeps the last-generated ID, then Restart |
 | `Invalid message byte counter` | `channels:bytes` is not a nonnegative number, because another client changed it or wrote to `channel:*` streams | Stop that writer. `DEL channels:bytes`, then Rebuild |
 | `Missing message clock` | `channels:version` is `{{storage.version}}` but another client removed `channels:clock` | Rebuild |
-| `Stream ID exhausted` | The highest issued ID is the largest Redis stream ID. Reads work; publishing fails | Set `REDIS_URL` in `.devcontainer/docker-compose.yml` to a new, empty database such as `redis://redis:6379/1`, then `docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml up -d`. Clients read the new store from `0-0` |
+| `Stream ID exhausted` | The highest issued ID is the largest Redis stream ID. Reads work; publishing fails | Set `REDIS_URL` in `.devcontainer/docker-compose.yml` to a new, empty database such as `unix:///run/channel-redis/redis.sock?db=1`, then `docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml up -d`. Clients read the new store from `0-0` |
 
 ## Operating without internet access
 
@@ -852,7 +871,7 @@ Then confirm (in Windows PowerShell, use `curl.exe` for `curl`):
   prints the same hash twice.
 - `docker exec {{compose.CONTAINER_NAME}} /home/vscode/channels-venv/bin/python -c "import importlib.metadata as m; print(m.version('polyagent-channels'), m.version('mcp'))"`
   prints the release and the `mcp` pin of `requirements.lock`, and
-  `docker exec {{compose.COMPOSE_PROJECT_NAME}}-redis-1 redis-cli INFO server` reports the
+  `docker exec {{compose.COMPOSE_PROJECT_NAME}}-redis-1 redis-cli -s /data/redis.sock INFO server` reports the
   Redis version of the compose file.
 - A client updated by [the client update procedure](#updating-a-client) is woken once in a new session by a peer message, and
   messages from before the upgrade stay readable with `receive --cursor 0-0`.
