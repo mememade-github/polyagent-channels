@@ -1,6 +1,7 @@
 """Synthetic bundled installer lifecycle and preservation checks."""
 import concurrent.futures
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ import pytest
 
 from polyagent_channels import exchange, membership
 from polyagent_channels.stdio_tools import session_context
+from polyagent_channels.setup import main as setup_main
 from polyagent_channels.setup import (CLAUDE_TOOL_RULE, CODEX_SETTING, NEXT_STEP, PLAIN_CALLBACK_SECONDS, SetupError, codex_block,
                                       finish_removal, hook_binding_status, installed_project, lifecycle_lock, wrapper_content)
 
@@ -207,8 +209,135 @@ def test_url_change_explains_how_to_replace_a_shared_address(artifact, tmp_path)
     changed = invoke(artifact, 'install', *args(tmp_path, 'codex'), '--url', 'http://new.invalid:18765', cwd=tmp_path)
     assert (changed.returncode, changed.stderr.strip()) == (
         1, 'channel setup failed: This root uses http://localhost:18765. Install with --url http://localhost:18765 '
-           'to add a project or client to the same service. Shared URL change: uninstall every project and client using this root, '
-           'then install with the new --url')
+           'to add a project or client to the same service. Shared URL change for every project and client of this root: '
+           'python3 ' + str(tmp_path / 'root/harness.pyz') + ' address --target ' + str(tmp_path / 'root') + ' --url NEW_URL')
+
+
+def test_printed_address_command_runs_from_another_directory(artifact, tmp_path):
+    root = two_installations(artifact, tmp_path)
+    refused = invoke(artifact, 'install', *args(tmp_path, 'codex', tmp_path / 'codex'), '--url', 'http://new.invalid:18765',
+                     cwd=tmp_path)
+    printed = refused.stderr.strip().split('of this root: ', 1)[1].replace('NEW_URL', 'http://moved.invalid')
+    elsewhere = project_directory(tmp_path / 'elsewhere')
+    environment = {key: value for key, value in os.environ.items() if not key.startswith(('CHANNEL_', 'PYTHON'))}
+    changed = subprocess.run(shlex.split(printed), cwd=elsewhere, env=environment, text=True, capture_output=True, timeout=30)
+    assert (changed.returncode, changed.stderr, json.loads((root / 'config.json').read_text())) == (
+        0, '', {'url': 'http://moved.invalid'})
+
+
+def test_address_that_cannot_read_the_installation_record_changes_nothing(artifact, tmp_path, synthetic_claude):
+    root = two_installations(artifact, tmp_path)
+    (root / 'install-manifest.json').write_text('{"version": 1}\n')
+    before = tree_snapshot(tmp_path / 'root', tmp_path / 'claude', tmp_path / 'codex', synthetic_claude)
+    refused = invoke(artifact, 'address', '--target', root, '--url', 'http://moved.invalid', cwd=tmp_path)
+    assert (refused.returncode, tree_snapshot(tmp_path / 'root', tmp_path / 'claude', tmp_path / 'codex', synthetic_claude) == before) == (
+        1, True)
+
+
+def two_installations(artifact, tmp_path):
+    """A root that a Claude project and a Codex project share."""
+    for client in ('claude', 'codex'):
+        project = project_directory(tmp_path / client)
+        installed = invoke(artifact, 'install', *args(tmp_path, client, project), cwd=tmp_path)
+        assert installed.returncode == 0, installed.stderr
+    return tmp_path / 'root'
+
+
+def unchanged_by_address(tmp_path, synthetic_claude):
+    """Every file of the projects, the client registry and the root except the address and its digest."""
+    # The root directory itself changes as its files are replaced.
+    excluded = {tmp_path / 'root', tmp_path / 'root/config.json', tmp_path / 'root/install-manifest.json'}
+    return {path: snapshot for path, snapshot in tree_snapshot(tmp_path / 'root', tmp_path / 'claude', tmp_path / 'codex',
+                                                               synthetic_claude).items() if path not in excluded}
+
+
+def test_address_replaces_only_the_shared_address(artifact, tmp_path, synthetic_claude):
+    root = two_installations(artifact, tmp_path)
+    (root / 'config.json').chmod(0o640)
+    before = unchanged_by_address(tmp_path, synthetic_claude)
+    manifest = json.loads((root / 'install-manifest.json').read_text())
+    changed = invoke(artifact, 'address', '--target', root, '--url', 'https://moved.invalid:8443/', cwd=tmp_path)
+    content = b'{"url": "https://moved.invalid:8443"}\n'
+    recorded = json.loads((root / 'install-manifest.json').read_text())
+    assert (changed.returncode, changed.stdout.splitlines(), (root / 'config.json').read_bytes(),
+            oct((root / 'config.json').stat().st_mode & 0o777), unchanged_by_address(tmp_path, synthetic_claude) == before,
+            recorded == {**manifest, 'files': {**manifest['files'], 'config.json': hashlib.sha256(content).hexdigest()}}) == (
+        0, [json.dumps({'action': 'address', 'root': str(root), 'previous': 'http://localhost:18765',
+                        'url': 'https://moved.invalid:8443'})], content, '0o640', True, True)
+
+
+def test_address_to_the_saved_address_succeeds(artifact, tmp_path):
+    root = two_installations(artifact, tmp_path)
+    repeated = invoke(artifact, 'address', '--target', root, '--url', 'http://localhost:18765', cwd=tmp_path)
+    assert (repeated.returncode, json.loads(repeated.stdout)['previous'], json.loads(repeated.stdout)['url']) == (
+        0, 'http://localhost:18765', 'http://localhost:18765')
+
+
+@pytest.mark.parametrize('url, code', [('ftp://moved.invalid', 'config_url_invalid'),
+                                       ('http://user@moved.invalid', 'config_url_invalid'),
+                                       ('http://moved.invalid/path', 'config_url_invalid')])
+def test_address_refuses_an_invalid_url_and_changes_nothing(artifact, tmp_path, synthetic_claude, url, code):
+    root = two_installations(artifact, tmp_path)
+    before = tree_snapshot(tmp_path / 'root', tmp_path / 'claude', tmp_path / 'codex', synthetic_claude)
+    refused = invoke(artifact, 'address', '--target', root, '--url', url, cwd=tmp_path)
+    assert (refused.returncode, refused.stderr.strip(),
+            tree_snapshot(tmp_path / 'root', tmp_path / 'claude', tmp_path / 'codex', synthetic_claude) == before) == (
+        1, 'channel setup failed: ' + code, True)
+
+
+@pytest.mark.parametrize('existing', [False, True], ids=['no-root', 'root-without-configuration'])
+def test_address_refuses_a_root_without_configuration(artifact, tmp_path, existing):
+    root = tmp_path / 'root'
+    if existing:
+        root.mkdir(mode=0o700)
+    refused = invoke(artifact, 'address', '--target', root, '--url', 'http://moved.invalid', cwd=tmp_path)
+    assert (refused.returncode, refused.stderr.strip(), sorted(tmp_path.iterdir())) == (
+        1, 'channel setup failed: config_missing', [root] if existing else [])
+
+
+def test_address_changes_while_a_session_listens(artifact, tmp_path):
+    root = two_installations(artifact, tmp_path)
+    directory = exchange.session_directory(root / 'state', 'listening')
+    directory.mkdir(parents=True)
+    with exchange.receiver_slot(directory) as held:
+        changed = invoke(artifact, 'address', '--target', root, '--url', 'http://moved.invalid', cwd=tmp_path)
+    assert (held, changed.returncode, json.loads((root / 'config.json').read_text())) == (
+        True, 0, {'url': 'http://moved.invalid'})
+
+
+def test_address_refuses_while_a_channel_command_runs(artifact, tmp_path):
+    root = two_installations(artifact, tmp_path)
+    with lifecycle_lock(root):
+        refused = invoke(artifact, 'address', '--target', root, '--url', 'http://moved.invalid', cwd=tmp_path)
+    assert (refused.returncode, 'Installation in use' in refused.stderr, json.loads((root / 'config.json').read_text())) == (
+        1, True, {'url': 'http://localhost:18765'})
+
+
+def test_address_opens_no_connection(tmp_path, monkeypatch, capsys):
+    root = project_directory(tmp_path / 'root')
+    (root / 'config.json').write_text('{"url": "http://localhost:18765"}\n')
+    def refuse(*arguments):
+        pytest.fail('address must not use the network')
+    monkeypatch.setattr('socket.socket.connect', refuse)
+    monkeypatch.setattr('socket.getaddrinfo', refuse)
+    assert (setup_main(['address', '--target', str(root), '--url', 'http://moved.invalid']),
+            json.loads(capsys.readouterr().out)['url']) == (0, 'http://moved.invalid')
+
+
+def test_last_uninstall_after_an_address_change_removes_the_root(artifact, tmp_path):
+    root = two_installations(artifact, tmp_path)
+    invoke(artifact, 'address', '--target', root, '--url', 'http://moved.invalid', cwd=tmp_path)
+    for client in ('claude', 'codex'):
+        removed = invoke(artifact, 'uninstall', '--target', root, '--project', tmp_path / client, cwd=tmp_path)
+        assert removed.returncode == 0, removed.stderr
+    assert root.exists() is False
+
+
+def test_address_is_accepted_by_a_later_install_with_that_address(artifact, tmp_path):
+    root = two_installations(artifact, tmp_path)
+    invoke(artifact, 'address', '--target', root, '--url', 'http://moved.invalid', cwd=tmp_path)
+    added = invoke(artifact, 'install', *args(tmp_path, 'claude', tmp_path / 'claude'), '--url', 'http://moved.invalid', cwd=tmp_path)
+    assert (added.returncode, json.loads(added.stdout).get('status')) == (0, 'already_installed')
 
 
 def test_saved_address_adds_another_project_after_url_refusal(artifact, tmp_path):

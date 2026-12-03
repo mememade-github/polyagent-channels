@@ -9,7 +9,7 @@ PACKAGES = ('httpx', 'httpcore', 'h11', 'certifi', 'idna', 'anyio', 'typing-exte
             'websockets', 'async-timeout', 'exceptiongroup', 'tomli')
 SOURCES = ('__init__.py', 'cli.py', 'exchange.py', 'client_config.py', 'identity.py', 'membership.py', 'setup.py', 'codex_config.py', 'codex_git.py', 'stdio_tools.py', 'codex_listen.py')
 ENTRY = '''import sys
-if sys.argv[1:2] and sys.argv[1] in ('plan', 'install', 'uninstall'):
+if sys.argv[1:2] and sys.argv[1] in ('plan', 'install', 'uninstall', 'address'):
     from polyagent_channels.setup import main
     sys.exit(main())
 from polyagent_channels.cli import main
