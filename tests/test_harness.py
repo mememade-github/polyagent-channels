@@ -16,8 +16,8 @@ import zipfile
 import pytest
 
 from polyagent_channels import exchange, membership
-from polyagent_channels.setup import (CLAUDE_TOOL_RULE, CODEX_SETTING, NEXT_STEP, SetupError, codex_block, finish_removal,
-                                      hook_binding_status, installed_project, lifecycle_lock, wrapper_content)
+from polyagent_channels.setup import (CLAUDE_TOOL_RULE, CODEX_SETTING, NEXT_STEP, PLAIN_CALLBACK_SECONDS, SetupError, codex_block,
+                                      finish_removal, hook_binding_status, installed_project, lifecycle_lock, wrapper_content)
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE_CLAUDE = """#!/usr/bin/env python3
@@ -84,6 +84,11 @@ def commands(path, event='Stop'):
     return [hook for row in json.loads(path.read_text())['hooks'][event] for hook in row['hooks']]
 
 
+def window_end_callback(root):
+    return {'type': 'command', 'command': shlex.join([str(root / 'bin/channels'), '--client', 'claude', 'hook']),
+            'timeout': PLAIN_CALLBACK_SECONDS}
+
+
 def test_read_only_idempotent_secure_key_and_uninstall(artifact, tmp_path):
     source = tmp_path / 'private/key'
     source.parent.mkdir(mode=0o700)
@@ -123,6 +128,7 @@ def test_install_binds_the_client_with_named_tools_and_no_turn_hold(artifact, tm
         assert (commands(tmp_path / '.claude/settings.local.json') == commands(tmp_path / '.claude/settings.local.json', 'SessionStart') == [expected]
                 and document['permissions']['allow'] == [CLAUDE_TOOL_RULE] and len(registered(synthetic_claude)) == 1
                 and not (tmp_path / '.codex').exists())
+        assert document['hooks']['SessionEnd'] == [{'hooks': [window_end_callback(tmp_path / 'root')]}]
     if client == 'codex':
         assert ((tmp_path / '.codex/config.toml').read_text() == CODEX_SETTING + codex_block(wrapper)
                 and not (tmp_path / '.codex/hooks.json').exists() and not (tmp_path / '.claude').exists())
@@ -218,8 +224,8 @@ def test_install_adopts_identical_callbacks_after_lost_root(artifact, tmp_path, 
     settings = tmp_path / '.claude/settings.local.json'
     expected = {'type': 'command', 'command': shlex.join([str(tmp_path / 'root/bin/channels'), '--client', 'claude', 'hook']),
                 'asyncRewake': True, 'timeout': exchange.RECEPTION_TIMEOUT}
-    assert (installed.returncode, commands(settings, 'SessionStart'), commands(settings),
-            len(registered(synthetic_claude))) == (0, [expected], [expected], 1)
+    assert (installed.returncode, commands(settings, 'SessionStart'), commands(settings), commands(settings, 'SessionEnd'),
+            len(registered(synthetic_claude))) == (0, [expected], [expected], [window_end_callback(tmp_path / 'root')], 1)
 
 
 def test_uninstall_after_adoption_keeps_settings_with_lost_ownership(artifact, tmp_path, synthetic_claude):
@@ -227,7 +233,7 @@ def test_uninstall_after_adoption_keeps_settings_with_lost_ownership(artifact, t
     removed = invoke(artifact, 'uninstall', '--target', tmp_path / 'root', '--project', tmp_path, cwd=tmp_path)
     settings = json.loads((tmp_path / '.claude/settings.local.json').read_text())
     assert (removed.returncode, settings, registered(synthetic_claude), (tmp_path / 'root').exists()) == (
-        0, {'permissions': {'allow': [CLAUDE_TOOL_RULE]}, 'hooks': {'SessionStart': [], 'Stop': []}}, [], False)
+        0, {'permissions': {'allow': [CLAUDE_TOOL_RULE]}, 'hooks': {'SessionStart': [], 'Stop': [], 'SessionEnd': []}}, [], False)
 
 
 def test_install_refuses_missing_wrapper_from_another_root(artifact, tmp_path):
@@ -390,6 +396,42 @@ def test_uninstall_restores_existing_settings_content_and_keeps_user_rule(artifa
     assert invoke(artifact, 'install', *args(tmp_path), cwd=tmp_path).returncode == 0
     assert invoke(artifact, 'uninstall', '--target', tmp_path / 'root', '--project', tmp_path, cwd=tmp_path).returncode == 0
     assert json.loads(settings.read_text()) == original
+
+
+def test_window_end_callback_joins_the_users_own_and_removal_keeps_theirs(artifact, tmp_path):
+    settings = tmp_path / '.claude/settings.local.json'
+    settings.parent.mkdir()
+    users = {'hooks': [{'type': 'command', 'command': 'echo user-end', 'timeout': 3}]}
+    settings.write_text(json.dumps({'hooks': {'SessionEnd': [users]}}))
+    installed = invoke(artifact, 'install', *args(tmp_path), cwd=tmp_path)
+    added = json.loads(settings.read_text())['hooks']['SessionEnd']
+    removed = invoke(artifact, 'uninstall', '--target', tmp_path / 'root', '--project', tmp_path, cwd=tmp_path)
+    assert (installed.returncode, added, removed.returncode, json.loads(settings.read_text())['hooks']['SessionEnd']) == (
+        0, [users, {'hooks': [window_end_callback(tmp_path / 'root')]}], 0, [users])
+
+
+def install_without_the_window_end_callback(artifact, tmp_path):
+    """A Claude install as an earlier client left it: no SessionEnd callback."""
+    assert invoke(artifact, 'install', *args(tmp_path), cwd=tmp_path).returncode == 0
+    settings = tmp_path / '.claude/settings.local.json'
+    document = json.loads(settings.read_text())
+    del document['hooks']['SessionEnd']
+    settings.write_text(json.dumps(document))
+    return settings
+
+
+def test_install_without_the_window_end_callback_is_reported(artifact, tmp_path):
+    install_without_the_window_end_callback(artifact, tmp_path)
+    status = hook_binding_status(tmp_path / 'root', tmp_path, 'claude')
+    assert (status['status'], status['event'], status['reason']) == ('hook_invalid', 'SessionEnd', 'callback_mismatch')
+
+
+def test_older_install_without_the_window_end_callback_is_upgraded(artifact, tmp_path):
+    settings = install_without_the_window_end_callback(artifact, tmp_path)
+    upgraded = invoke(artifact, 'install', *args(tmp_path), cwd=tmp_path)
+    assert (upgraded.returncode, commands(settings, 'SessionEnd'),
+            hook_binding_status(tmp_path / 'root', tmp_path, 'claude')['status']) == (
+        0, [window_end_callback(tmp_path / 'root')], 'installed')
 
 
 def test_uninstall_keeps_a_user_setting_added_after_install(artifact, tmp_path):
@@ -1380,7 +1422,7 @@ def test_uninstall_preflights_both_clients_before_any_write(artifact, tmp_path, 
     assert (result.returncode, [path.read_bytes() for path in paths], 'SessionStart' in result.stderr, len(registered(synthetic_claude))) == (1, before, True, 1)
 
 
-@pytest.mark.parametrize('event', ['Stop', 'SessionStart'])
+@pytest.mark.parametrize('event', ['Stop', 'SessionStart', 'SessionEnd'])
 def test_other_root_conflict_and_uninstall_preservation(artifact, tmp_path, event):
     other = tmp_path / 'other'
     project = project_directory(tmp_path / 'project')

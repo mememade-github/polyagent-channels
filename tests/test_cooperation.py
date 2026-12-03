@@ -829,6 +829,106 @@ def test_watch_receiver_whose_parent_died_announces_closed_though_another_proces
     assert (cli.run_receiver(selected), announced) == (0, [('closed', True)])
 
 
+def presence_handler(received):
+    """A synthetic service that records the session ID and state of each announcement in RECEIVED."""
+    def record(request):
+        payload = json.loads(request.content)
+        received.append((payload['session_id'], payload['state']))
+        return httpx.Response(200, json={})
+    return record
+
+
+@pytest.fixture
+def presence(monkeypatch):
+    received = []
+    use_transport(monkeypatch, httpx.MockTransport(presence_handler(received)))
+    monkeypatch.setattr(cli, 'read_secret', lambda path: 'synthetic-key')
+    return received
+
+
+def end_window(directory, monkeypatch, window, *arguments, session='shared-session'):
+    """Run the SessionEnd callback that WINDOW's Claude process starts for SESSION as the window ends."""
+    monkeypatch.setattr('sys.stdin', io.StringIO(json.dumps({'session_id': session, 'hook_event_name': 'SessionEnd',
+                                                             'reason': 'prompt_input_exit', 'cwd': str(directory)})))
+    return cli.run_hook(window_options(directory, window, *arguments))
+
+
+def test_window_end_announces_closed_and_nothing_else(tmp_path, two_windows, presence, monkeypatch, capsys):
+    close_window(two_windows[0])
+    status = end_window(tmp_path, monkeypatch, two_windows[1])
+    pointers = sorted(pointer.name for pointer in exchange.client_directory(tmp_path).iterdir())
+    assert (status, presence, tuple(capsys.readouterr()), pointers,
+            exchange.session_directory(tmp_path, 'shared-session').exists()) == (
+        0, [('shared-session', 'closed')], ('', ''), sorted(str(window.pid) for window in two_windows), False)
+
+
+def test_window_end_of_a_window_that_never_announced_writes_no_pointer(tmp_path, presence, monkeypatch):
+    window = subprocess.Popen(['sleep', '600'])
+    monkeypatch.setenv('CLAUDE_PID', str(window.pid))
+    status = end_window(tmp_path, monkeypatch, window)
+    close_window(window)
+    assert (status, presence, exchange.client_directory(tmp_path).exists()) == (0, [('shared-session', 'closed')], False)
+
+
+@pytest.mark.parametrize('closing', [0, 1], ids=['earlier', 'later'])
+def test_window_end_announces_nothing_while_another_live_window_holds_the_session(tmp_path, two_windows, presence, monkeypatch, closing):
+    assert (end_window(tmp_path, monkeypatch, two_windows[closing]), presence) == (0, [])
+
+
+@pytest.mark.parametrize('failure', [refuse_with_status, refuse_connection, read_missing_key],
+                         ids=['refused', 'unreachable', 'no-key'])
+def test_failed_window_end_announcement_changes_neither_exit_nor_output(tmp_path, two_windows, presence, monkeypatch, capsys, failure):
+    close_window(two_windows[0])
+    failure(monkeypatch)
+    status = end_window(tmp_path, monkeypatch, two_windows[1], '--key-file', str(tmp_path / 'missing.key'))
+    assert (status, tuple(capsys.readouterr())) == (0, ('', ''))
+
+
+def test_window_end_with_unreadable_state_changes_neither_exit_nor_output(tmp_path, two_windows, presence, monkeypatch, capsys):
+    close_window(two_windows[0])
+    monkeypatch.setattr(cli, 'presence_payload', lambda *arguments: {}['synthetic unreadable record'])
+    status = end_window(tmp_path, monkeypatch, two_windows[1])
+    assert (status, tuple(capsys.readouterr()), presence) == (0, ('', ''), [])
+
+
+def test_window_end_to_a_silent_service_returns_within_its_bound(tmp_path, two_windows, monkeypatch):
+    """The listening socket's backlog accepts the connection, and nothing ever answers the request."""
+    close_window(two_windows[0])
+    monkeypatch.setattr(cli, 'read_secret', lambda path: 'synthetic-key')
+    with socket.create_server(('127.0.0.1', 0)) as silent:
+        started = time.monotonic()
+        status = end_window(tmp_path, monkeypatch, two_windows[1], '--url', 'http://127.0.0.1:' + str(silent.getsockname()[1]))
+        assert (status, time.monotonic() - started < SILENT_SERVICE_LIMIT_SECONDS) == (0, True)
+
+
+def test_clear_unlists_the_earlier_session_and_its_receiver_never_lists_it_again(tmp_path, monkeypatch, capsys):
+    """/clear: SessionEnd for the earlier ID, then the new session's pointer, while the earlier receiver still waits."""
+    presence = []
+    monkeypatch.setattr(cli, 'read_secret', lambda path: 'synthetic-key')
+    window = subprocess.Popen(['sleep', '600'])
+    monkeypatch.setenv('CLAUDE_PID', str(window.pid))
+    cli.remember_client_session(argparse.Namespace(state_dir=str(tmp_path), session_id='session-before-clear'))
+    exchange.open_exchange(tmp_path, 'session-before-clear',
+                           exchange.new_state('session-before-clear', {**TARGET, 'conversation_id': 'main'}, 600))
+    stream = peer_stream([{'id': '1-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'work'}])
+    record = presence_handler(presence)
+    def cleared_meanwhile(request):
+        if request.url.path == '/sessions':
+            return record(request)
+        if not presence or presence[-1][0] != 'cleared':
+            presence.append(('cleared', end_window(tmp_path, monkeypatch, window, session='session-before-clear')))
+            cli.remember_client_session(argparse.Namespace(state_dir=str(tmp_path), session_id='session-after-clear'))
+        return stream.handle_request(request)
+    use_transport(monkeypatch, httpx.MockTransport(cleared_meanwhile))
+    earlier = window_options(tmp_path, window)
+    earlier.session_id = 'session-before-clear'
+    status = cli.watch_cycles(earlier, False, window.pid)
+    close_window(window)
+    topic = exchange.read_state(exchange.owned_state(tmp_path, 'session-before-clear'))
+    assert (status, presence, capsys.readouterr().err, topic['notified']) == (
+        0, [('session-before-clear', 'waiting'), ('session-before-clear', 'closed'), ('cleared', 0)], '', '0-0')
+
+
 def test_receiver_retries_after_service_failure_without_waking(tmp_path, monkeypatch, capsys):
     exchange.open_exchange(tmp_path, 'native-a', exchange.new_state('native-a', {**TARGET, 'conversation_id': 'main'}, 600))
     monkeypatch.setattr(cli, 'read_secret', lambda path: 'synthetic-key')

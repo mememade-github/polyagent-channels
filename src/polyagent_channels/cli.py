@@ -62,6 +62,8 @@ CLOSED_TIMEOUT_SECONDS = 1
 PAGE_SIZE = 100
 MAX_SCANNED_PAGES = 50
 RECIPIENT_FIELDS = ('name', 'session_id', 'state', 'last_seen_ms')
+WINDOW_END_EVENT = 'SessionEnd'
+HOOK_EVENTS = ('SessionStart', 'Stop', WINDOW_END_EVENT)
 
 
 class HookInputRequired(ValueError):
@@ -169,7 +171,8 @@ def add_exchange_commands(commands):
         if name == 'open':
             command.add_argument('--timeout', type=exchange.positive_seconds, default=exchange.RECEPTION_TIMEOUT,
                                  help=f'listening seconds; default %(default)s, maximum {exchange.RECEPTION_TIMEOUT}')
-    commands.add_parser('hook', help='Claude asyncRewake callback; reads the native event JSON on stdin')
+    commands.add_parser('hook', help='Claude asyncRewake callback, and the SessionEnd callback that announces the window '
+                                     'closed; reads the native event JSON on stdin')
 
 
 def publish_payload(options):
@@ -722,11 +725,16 @@ def receiver_owner(options):
 def receiver_wanted(options, owner):
     if not owner_alive(owner):
         return False
-    if options.command == 'hook' and current_client_session(options) not in (None, options.session_id):
+    if session_replaced(options):
         return False
     if options.command == 'hook' and later_process(options, owner) is not None:
         return False
     return not binding_removed(options)
+
+
+def session_replaced(options):
+    """/clear gave this Claude process another session, so a receiver of the earlier one no longer applies."""
+    return options.command == 'hook' and current_client_session(options) not in (None, options.session_id)
 
 
 def later_process(options, owner):
@@ -788,7 +796,10 @@ def record_notified(notices):
 
 
 def rewake_claude(options, notices):
-    """asyncRewake shows stderr to the model and wakes an idle session when the hook exits with code 2."""
+    """asyncRewake shows stderr to the model and wakes an idle session when the hook exits with code 2. A receiver
+    still running for the session that /clear replaced hands nothing off, so it never lists that session again."""
+    if session_replaced(options):
+        return False
     print(notice_text(notices), file=sys.stderr, flush=True)
     record_notified(notices)
     return True
@@ -1092,7 +1103,8 @@ def remember_client_session(options):
 
 
 def run_hook(options):
-    """Claude asyncRewake callback for SessionStart and Stop; it never holds an interactive turn open."""
+    """Claude asyncRewake callback for SessionStart and Stop, and plain SessionEnd callback; it never holds an
+    interactive turn open."""
     options.session_id = None
     try:
         event = read_hook_input()
@@ -1105,12 +1117,14 @@ def run_hook(options):
         print('channel hook failed: invalid session input', file=sys.stderr)
         return 1
     name = event.get('hook_event_name', 'Stop')
-    if name not in ('SessionStart', 'Stop'):
+    if name not in HOOK_EVENTS:
         return 0
     # The event's cwd follows the model's shell; the project stays fixed for the whole session.
     project = os.environ.get('CLAUDE_PROJECT_DIR') or event.get('cwd')
     if isinstance(project, str) and Path(project).is_absolute():
         options.project = Path(project)
+    if name == WINDOW_END_EVENT:
+        return end_window(options)
     try:
         source = event.get('source') if name == 'SessionStart' else None
         # Compaction continues a window; announcing it would take the session from a window opened later.
@@ -1124,6 +1138,15 @@ def run_hook(options):
         with contextlib.suppress(Exception):
             record_hook(options, 'error')
         return 0
+
+
+def end_window(options):
+    """Claude Code runs SessionEnd at every window end, also during a turn and at /clear with the earlier session ID,
+    while the Claude process still lives, and ends the hook about 1.5 s after it starts. It only announces closed:
+    no receiver, no client pointer, no output, and exit 0 whatever the announcement did."""
+    with contextlib.suppress(Exception):  # noqa: BLE001 - presence is advisory and must never disturb the window's end
+        announce_window_closed(options, receiver_owner(options))
+    return 0
 
 
 def run_hook_config_error(options, code):
