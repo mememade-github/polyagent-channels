@@ -104,9 +104,9 @@ def between(content, start, end):
 
 def connection_help(port):
     # A documentation render needs no built artifact and must never read a deployed one.
-    with patch.object(harness, 'artifact_bytes', return_value=b''):
-        content = harness.setup_help('http://service-host:' + port)
     checksum = hashlib.sha256(b'').hexdigest()
+    with patch.object(harness, 'artifact_digest', return_value=checksum):
+        content = harness.setup_help('http://service-host:' + port)
     check = "  printf '%s  harness.pyz\\n' '" + checksum + "' | sha256sum --check - || exit 1"
     content = content.replace(check, '  curl --fail "$SERVICE/harness.sha256" -o harness.sha256 || exit 1\n'
                               '  sha256sum --check harness.sha256 || exit 1')

@@ -1,4 +1,5 @@
 """Serve a single built public client artifact."""
+import functools
 import hashlib
 import os
 import shlex
@@ -8,21 +9,52 @@ from polyagent_channels.identity import MAX_MEMBER_LABEL_BYTES
 from polyagent_channels.stdio_tools import PEER_TRUST
 from pathlib import Path
 
-from starlette.responses import PlainTextResponse, Response
+from starlette.responses import PlainTextResponse, StreamingResponse
 
 
-def artifact_bytes():
-    return Path(os.environ.get('CHANNEL_HARNESS_FILE', '/opt/polyagent-channels/harness.pyz')).read_bytes()
+ARTIFACT_NAME = 'harness.pyz'
+CHUNK_BYTES = 64 * 1024
+
+
+def artifact_path():
+    return Path(os.environ.get('CHANNEL_HARNESS_FILE', '/opt/polyagent-channels/' + ARTIFACT_NAME))
+
+
+def artifact_digest():
+    """Public requests hash the archive again only after its path, size or modification time changed."""
+    path = artifact_path()
+    status = path.stat()
+    return file_digest(path, status.st_size, status.st_mtime_ns)
+
+
+@functools.lru_cache(maxsize=1)
+def file_digest(path, size, modified):
+    with path.open('rb') as artifact:
+        digest = hashlib.file_digest(artifact, 'sha256')
+    return digest.hexdigest()
 
 
 async def download(request):
     try:
-        content = artifact_bytes()
+        return artifact_response(request.url.path)
     except OSError:
         return PlainTextResponse('Harness artifact unavailable', status_code=503)
-    if request.url.path == '/harness.sha256':
-        return PlainTextResponse(hashlib.sha256(content).hexdigest() + '  harness.pyz\n')
-    return Response(content, media_type='application/octet-stream', headers={'Content-Disposition': 'attachment; filename="harness.pyz"'})
+
+
+def artifact_response(path):
+    """Open the archive before answering, so an archive that cannot be read still gets the 503."""
+    if path == '/harness.sha256':
+        return PlainTextResponse(artifact_digest() + '  ' + ARTIFACT_NAME + '\n')
+    artifact = artifact_path().open('rb')
+    size = artifact.seek(0, os.SEEK_END)
+    artifact.seek(0)
+    return StreamingResponse(file_chunks(artifact), media_type='application/octet-stream', headers={
+        'Content-Length': str(size), 'Content-Disposition': f'attachment; filename="{ARTIFACT_NAME}"'})
+
+
+def file_chunks(artifact):
+    with artifact:
+        yield from iter(lambda: artifact.read(CHUNK_BYTES), b'')
 
 
 def setup_help(origin="http://example.com:18765"):
@@ -33,7 +65,7 @@ def setup_help(origin="http://example.com:18765"):
     except ConfigError:
         return None
     try:
-        digest = hashlib.sha256(artifact_bytes()).hexdigest()
+        digest = artifact_digest()
     except OSError:
         return None
     return """Polyagent Channels: first connection
