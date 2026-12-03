@@ -20,4 +20,4 @@ RUN /home/vscode/channels-venv/bin/python scripts/build_harness.py /opt/polyagen
 ENV PATH=/home/vscode/channels-venv/bin:$PATH \
     CHANNEL_KEY_FILE=/workspaces/.env/channel.key
 WORKDIR /workspaces
-CMD ["python", "-m", "uvicorn", "--factory", "polyagent_channels.server:create_app", "--host", "0.0.0.0", "--port", "8080", "--ws-max-size", "1024", "--no-access-log"]
+CMD ["python", "-m", "uvicorn", "--factory", "polyagent_channels.server:create_app", "--host", "0.0.0.0", "--port", "8080", "--ws-max-size", "1024", "--forwarded-allow-ips", "*", "--no-access-log"]
