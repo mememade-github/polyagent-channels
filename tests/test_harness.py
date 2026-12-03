@@ -1440,7 +1440,6 @@ def test_help_uses_request_origin_and_quotes_host_data(monkeypatch, server_modul
     from starlette.requests import Request
     import asyncio
 
-    monkeypatch.setattr(harness, 'artifact_bytes', lambda: b'synthetic-artifact')
     request = Request({'type': 'http', 'scheme': 'https', 'path': '/help', 'root_path': '',
                        'headers': [(b'host', b'channels.example:2345')], 'server': ('localhost', 80)})
     response = asyncio.run(server_module.help_page(request))
@@ -1454,7 +1453,7 @@ def test_help_uses_request_origin_and_quotes_host_data(monkeypatch, server_modul
 def test_help_commands_install_and_save_a_key_in_a_custom_root(artifact, tmp_path, monkeypatch, name):
     from polyagent_channels import harness
 
-    monkeypatch.setattr(harness, 'artifact_bytes', lambda: artifact.read_bytes())
+    monkeypatch.setenv('CHANNEL_HARNESS_FILE', str(artifact))
     text = harness.setup_help('http://localhost:18765')
     lines = text.splitlines()
     block = '\n'.join(lines[lines.index(next(line for line in lines if line.startswith('SERVICE='))):lines.index(') || exit 1') + 1])
@@ -1477,7 +1476,8 @@ def test_help_commands_install_and_save_a_key_in_a_custom_root(artifact, tmp_pat
 def test_help_stops_before_installation_when_name_is_unset(monkeypatch, tmp_path):
     from polyagent_channels import harness
 
-    monkeypatch.setattr(harness, 'artifact_bytes', lambda: b'synthetic-artifact')
+    (tmp_path / 'harness.pyz').write_bytes(b'synthetic-artifact')
+    monkeypatch.setenv('CHANNEL_HARNESS_FILE', str(tmp_path / 'harness.pyz'))
     text = harness.setup_help('http://localhost:18765')
     lines = text.splitlines()
     start = next(index for index, line in enumerate(lines) if line.startswith('SERVICE='))
@@ -1692,9 +1692,7 @@ def test_served_help_installs_selected_client(served_install_block, tmp_path, en
 
 @pytest.fixture
 def served_install_block(artifact, monkeypatch, client):
-    from polyagent_channels import harness
-
-    monkeypatch.setattr(harness, 'artifact_bytes', artifact.read_bytes)
+    monkeypatch.setenv('CHANNEL_HARNESS_FILE', str(artifact))
     content = client.get('/help').text
     block = 'SERVICE=' + content.split('\nSERVICE=', 1)[1].split('\nStop on failure.', 1)[0]
     block = block.replace('curl --fail "$SERVICE/harness" -o harness.pyz',

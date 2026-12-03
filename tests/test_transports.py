@@ -1,4 +1,6 @@
 import asyncio
+import functools
+import hashlib
 import importlib
 import json
 import os
@@ -72,6 +74,32 @@ def test_websocket_requires_authentication(client):
 def test_help_is_public(client, server_module):
     response = client.get('/help')
     assert (response.status_code, response.text) == (200, server_module.setup_help('http://testserver'))
+
+
+def test_unchanged_harness_is_hashed_once_and_a_replaced_one_again(client, tmp_path):
+    artifact = tmp_path / 'harness.pyz'
+    first = client.get('/harness.sha256').text
+    artifact.chmod(0)  # a request that opened the file again would fail
+    unchanged = (client.get('/harness.sha256').text, client.get('/help').status_code)
+    artifact.chmod(0o600)
+    artifact.write_bytes(b'replaced-artifact')
+    replaced = client.get('/harness')
+    replaced_digest = client.get('/harness.sha256').text
+    built_line = hashlib.sha256(b'synthetic-built-artifact').hexdigest() + '  harness.pyz\n'
+    replaced_line = hashlib.sha256(b'replaced-artifact').hexdigest() + '  harness.pyz\n'
+    assert (first, unchanged, replaced_digest, replaced.content, replaced.headers['content-disposition']) == (
+        built_line, (first, 200), replaced_line, b'replaced-artifact', 'attachment; filename="harness.pyz"')
+
+
+def replace_with_directory(path):
+    path.unlink()
+    path.mkdir()
+
+
+@pytest.mark.parametrize('withdraw', [Path.unlink, functools.partial(Path.chmod, mode=0), replace_with_directory])
+def test_unavailable_harness_is_unavailable(client, tmp_path, withdraw):
+    withdraw(tmp_path / 'harness.pyz')
+    assert [client.get(path).status_code for path in ('/harness', '/harness.sha256', '/help')] == [503, 503, 503]
 
 
 def test_health_checks_storage(client):
