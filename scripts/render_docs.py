@@ -183,7 +183,7 @@ def created_key_permissions(path):
 
 
 def subscription_timeout():
-    source = inspect.getsource(server.subscribe)
+    source = inspect.getsource(server.follow_channel)
     calls = [node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Call)]
     receive = next(call for call in calls if isinstance(call.func, ast.Name) and call.func.id == 'receive')
     return ast.literal_eval(receive.args[2])

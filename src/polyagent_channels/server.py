@@ -11,7 +11,7 @@ from redis.exceptions import RedisError
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse, PlainTextResponse
 from starlette.routing import Mount, Route, WebSocketRoute
-from starlette.websockets import WebSocketDisconnect
+from starlette.websockets import WebSocketDisconnect, WebSocketState
 
 from polyagent_channels.harness import download, setup_help
 from polyagent_channels.stdio_tools import ANNOUNCEMENT_NOTICE, PEER_TRUST
@@ -47,6 +47,7 @@ from polyagent_channels.persistence import (
 )
 
 MAX_BODY = MAX_TEXT + 65536
+CLIENT_DATA_REFUSED = 'Subscribers send no data'
 logger = logging.getLogger(__name__)
 HELP = f"""Polyagent Channels protocol reference
 GET /help, /help/reference, /health, /harness and /harness.sha256 are public.
@@ -80,7 +81,9 @@ Reads exclude the cursor; 0-0 requests retained history.
 GET /channels/{{channel}}/cursor returns the latest stream cursor (or 0-0) and
 Redis time_ms. It does not read messages or prove peer presence.
 WS /channels/{{channel}}/subscribe accepts cursor and conversation_id. Save message
-and heartbeat cursors, then reconnect from the saved cursor.
+and heartbeat cursors, then reconnect from the saved cursor. A subscriber sends
+no data: a data frame ends the subscription, with an error and close 1008, or
+with close 1009 alone when it exceeds the service's frame size limit.
 MCP Streamable HTTP: /mcp exposes publish and receive with the fields and
 defaults above.
 POST /mcp requires Content-Length; oversize checks precede authentication.
@@ -296,6 +299,23 @@ async def sessions(request):
 
 async def subscribe(websocket):
     await websocket.accept()
+    async with anyio.create_task_group() as tasks:
+        subscription = tasks.cancel_scope
+        tasks.start_soon(end_on_client_frame, websocket, subscription)
+        await follow_channel(websocket)
+        subscription.cancel()
+    # Only a data frame leaves both sides open: a close from either side, or a failed send, has already ended it.
+    if websocket.client_state == websocket.application_state == WebSocketState.CONNECTED:
+        await end_subscription(websocket, CLIENT_DATA_REFUSED, 1008)
+
+
+async def end_on_client_frame(websocket, subscription):
+    """A subscriber sends nothing; frames left unread would wait in the server's queue, so the first one ends it."""
+    await websocket.receive()
+    subscription.cancel()
+
+
+async def follow_channel(websocket):
     try:
         channel = websocket.path_params['channel']
         cursor = websocket.query_params.get('cursor', READ_CURSOR)

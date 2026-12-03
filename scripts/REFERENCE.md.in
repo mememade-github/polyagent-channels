@@ -612,7 +612,8 @@ session that expires {{persistence.REMEMBERED_SESSION_DAYS}} days after the sess
 independent of `CHANNEL_RETENTION_DAYS`; `GET /sessions` lists `{{persistence.AWAY_STATE}}` rows from
 it. These records are outside the byte cap.
 
-**Disconnects.** A subscription notices a disconnect on its next send. An idle
+**Disconnects.** A subscription ends when its client closes the connection. A
+connection lost without a close is noticed on the next send. An idle
 read normally waits up to {{subscribe.timeout}} seconds before a heartbeat, but storage work,
 scheduling or transport failure can delay that send.
 

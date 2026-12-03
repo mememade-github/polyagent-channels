@@ -700,7 +700,9 @@ Reads exclude the cursor; 0-0 requests retained history.
 GET /channels/{channel}/cursor returns the latest stream cursor (or 0-0) and
 Redis time_ms. It does not read messages or prove peer presence.
 WS /channels/{channel}/subscribe accepts cursor and conversation_id. Save message
-and heartbeat cursors, then reconnect from the saved cursor.
+and heartbeat cursors, then reconnect from the saved cursor. A subscriber sends
+no data: a data frame ends the subscription, with an error and close 1008, or
+with close 1009 alone when it exceeds the service's frame size limit.
 MCP Streamable HTTP: /mcp exposes publish and receive with the fields and
 defaults above.
 POST /mcp requires Content-Length; oversize checks precede authentication.
@@ -762,7 +764,8 @@ session that expires 7 days after the session's last announcement,
 independent of `CHANNEL_RETENTION_DAYS`; `GET /sessions` lists `away` rows from
 it. These records are outside the byte cap.
 
-**Disconnects.** A subscription notices a disconnect on its next send. An idle
+**Disconnects.** A subscription ends when its client closes the connection. A
+connection lost without a close is noticed on the next send. An idle
 read normally waits up to 30 seconds before a heartbeat, but storage work,
 scheduling or transport failure can delay that send.
 
