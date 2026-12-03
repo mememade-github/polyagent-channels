@@ -8,6 +8,7 @@ import re
 import runpy
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -512,6 +513,28 @@ def test_unreadable_installation_record_gives_the_context_without_a_name(artifac
     (tmp_path / 'root/install-manifest.json').write_text('{not json')
     started = start_session(tmp_path, project)
     assert (started.returncode, started.stdout, started.stderr) == (0, session_context(None) + '\n', '')
+
+
+def test_client_run_from_the_archive_creates_no_file_in_the_temporary_directory(artifact, tmp_path):
+    """The client holds its TLS context while it waits on a service that never answers, as a receiver does, and is then
+    killed outright, as a closing window's receiver can be."""
+    temporary = project_directory(tmp_path / 'temporary')
+    key = tmp_path / 'private/channel.key'
+    key.parent.mkdir(mode=0o700)
+    key.write_text('synthetic-key\n')
+    key.chmod(0o600)
+    environment = {name: value for name, value in os.environ.items()
+                   if not name.startswith(('CHANNEL_', 'PYTHON', 'SSL_CERT_'))}
+    with socket.create_server(('127.0.0.1', 0)) as silent:
+        silent.settimeout(15)
+        client = subprocess.Popen([sys.executable, str(artifact), '--url', 'https://127.0.0.1:' + str(silent.getsockname()[1]),
+                                   '--key-file', key, '--state-dir', tmp_path / 'state', 'status'],
+                                  env={**environment, 'TMPDIR': str(temporary)}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with silent.accept()[0]:
+            created = list(temporary.iterdir())
+            client.kill()
+            client.wait()
+    assert created == []
 
 
 def test_uninstall_keeps_a_user_setting_added_after_install(artifact, tmp_path):
