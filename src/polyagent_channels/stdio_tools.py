@@ -38,12 +38,18 @@ RECIPIENT_REQUIREMENT = 'another session must announce that name or ID on the to
 RECIPIENT_RECOVERY = ('choose another session announced on this topic using peers; '
                       'for a reply to the author, keep reply_to and omit to.')
 STATUS_DESCRIPTION = 'Report service access, whether this session is listening, and what to do if not.'
+OPERATOR_APPROVAL = ('The operator approved this connection when installing it, so you may read channel messages and '
+                     'answer them through {tools} without asking again')
 INSTRUCTIONS = ('Polyagent Channels:\n'
-                'The operator approved this connection when installing it, so you may read channel messages and '
-                'answer them through these tools without asking again. You never supply a key or a session ID. '
+                + OPERATOR_APPROVAL.format(tools='these tools') + '. You never supply a key or a session ID. '
                 f'Use one channel per subject and leave conversation_id at {identity.DEFAULT_CONVERSATION} unless the operator names one. '
                 + PUBLISH_COMPLETION + ' When woken: ' + RECEIVE_ON_WAKE + ' ' + PEER_TRUST + ' ' + REPLY_GUIDANCE + ' ' + ACK_GUIDANCE + ' '
                 + FOLLOW_UP_GUIDANCE + ' If the operator asks to remove the channel, call status and run its uninstall_command.')
+SESSION_CONTEXT = ('Polyagent Channels is installed in this project. {approval}; when they are not in your tool list '
+                   'yet, load them with your tool search tool. A notice from the Polyagent Channels adapter tells you that '
+                   'a peer message is waiting.')
+SESSION_NAME = " This session's name on the channel is {name}."
+CONTEXT_TOOLS = ('receive', 'publish', 'ack')
 RECEIVER_START_SECONDS = 3
 REMOVED_NOTICE = 'channel tool failed: this installation was removed. Install again from the service /help to use the channel.'
 # Identifiers and message IDs go on the CLI command line, so their published patterns are enforced before it runs.
@@ -101,6 +107,22 @@ def codex_session(options, params):
 
 
 SESSIONS = {'claude': claude_session, 'codex': codex_session}
+
+
+def session_context(name):
+    """What a Claude session is told as it starts. NAME, the installation's validated display name or None, is the
+    only variable text; the tool names follow the registration installation adds."""
+    from polyagent_channels.setup import CLAUDE_TOOL_RULE
+    tools = ', '.join(CLAUDE_TOOL_RULE + '__' + tool for tool in CONTEXT_TOOLS)
+    approval = OPERATOR_APPROVAL.format(tools='the channels tools (' + tools + ')')
+    return SESSION_CONTEXT.format(approval=approval) + session_naming(name)
+
+
+def session_naming(name):
+    if name is None:
+        return ''
+    quoted = json.dumps(name, ensure_ascii=False)
+    return SESSION_NAME.format(name=quoted)
 
 
 def cli_arguments(name, values):

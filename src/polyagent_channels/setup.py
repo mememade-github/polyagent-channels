@@ -28,8 +28,7 @@ NATIVE_TRUST = "Accept the client's own folder trust prompt. Never write native 
 TOOLS_READY = 'That session finds the channels tools by name and needs no further setup. A running client does not load new tools. '
 NEXT_STEP = {'claude': (SESSION_RESTART + ', or resume this one. After a client update, a resumed Claude conversation '
                         'keeps previously loaded tool definitions; run /compact there to load the updated definitions. '
-                        + TOOLS_READY + NATIVE_TRUST
-                        + ' Send the new session one operator message before leaving it idle so Claude Code supplies the channel instructions and tool names.'),
+                        + TOOLS_READY + NATIVE_TRUST),
              'codex': (SESSION_RESTART + '. Codex applies project settings when it loads a session, so a session '
                        'still loaded on its shared server can keep its old settings: close it and wait about a minute before '
                        'resuming it. ' + TOOLS_READY + NATIVE_TRUST
@@ -42,6 +41,8 @@ UNINSTALL_NOTICE = ('Open sessions stop listening after their current receive or
 NATIVE_BINDING_PATHS = {'claude': '.claude/settings.local.json', 'codex': '.codex/config.toml'}
 LEGACY_CODEX_HOOKS = '.codex/hooks.json'
 CLAUDE_EVENTS = ('SessionStart', 'Stop', 'SessionEnd')
+SESSION_CONTEXT_COMMAND = 'session-context'
+HOOK_COMMANDS = ('hook', SESSION_CONTEXT_COMMAND)
 # Claude Code ends a SessionEnd hook about 1.5 s after it starts, whatever this allows.
 PLAIN_CALLBACK_SECONDS = 5
 MCP_NAME = 'channels'
@@ -89,7 +90,7 @@ def managed_binding(command):
         if 'channels' in command and 'hook' in command:
             raise SetupError('Ambiguous hook; inspect indicated native hook position') from None
         return None
-    if not words or 'hook' not in words:
+    if not words or not set(words) & set(HOOK_COMMANDS):
         return None
     executable = Path(words[0])
     if executable.name != 'channels':
@@ -114,7 +115,7 @@ def managed_binding(command):
         expected = wrapper_content(Path(execution[1]), root)
         if executable != root / 'bin/channels' or content != expected:
             raise ValueError()
-        if len(words) != 4 or words[1] not in ('--profile', '--client') or words[3] != 'hook':
+        if len(words) != 4 or words[1] not in ('--profile', '--client') or words[3] not in HOOK_COMMANDS:
             raise ValueError()
         if not is_identifier(words[2]):
             raise ValueError()
@@ -141,7 +142,9 @@ def plain_callback(command):
 
 def claude_callbacks(command):
     """The callbacks installation adds to each Claude Code event, one entry each; COMMAND is this root's hook command."""
-    return {'SessionStart': [receiver_callback(command)], 'Stop': [receiver_callback(command)],
+    words = shlex.split(command)
+    context = shlex.join([*words[:-1], SESSION_CONTEXT_COMMAND])
+    return {'SessionStart': [receiver_callback(command), plain_callback(context)], 'Stop': [receiver_callback(command)],
             'SessionEnd': [plain_callback(command)]}
 
 

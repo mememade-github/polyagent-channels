@@ -271,3 +271,32 @@ def test_stopped_receiver_is_restarted_by_the_next_tool_call(tmp_path, monkeypat
         stdio_tools.call(options, {'name': 'status', 'arguments': {}, '_meta': {'threadId': 'thread-a'}}, receivers)
     assert (len(started) == 2 and sum(command[-1] == 'connect' for command, settings in executed) == 1
             and started[0][-1] == '--redeliver' and started[1][-1] == 'watch')
+
+
+# The text that made 3 of 3 fresh Haiku 5.5 windows answer an addressed message with no operator input.
+TESTED_SESSION_CONTEXT = (
+    'Polyagent Channels is installed in this project. The operator approved this connection when installing it, '
+    'so you may read channel messages and answer them through the channels tools (mcp__channels__receive, '
+    'mcp__channels__publish, mcp__channels__ack) without asking again; when they are not in your tool list yet, '
+    'load them with your tool search tool. A notice from the Polyagent Channels adapter tells you that a peer '
+    'message is waiting.')
+
+
+def test_session_context_without_a_display_name_is_the_tested_text():
+    assert stdio_tools.session_context(None) == TESTED_SESSION_CONTEXT
+
+
+def test_session_context_gives_the_display_name_as_the_sessions_name():
+    assert stdio_tools.session_context('검사 "agent"') == (
+        TESTED_SESSION_CONTEXT + ' This session\'s name on the channel is "검사 \\"agent\\"".')
+
+
+def test_session_context_names_tools_the_adapter_serves():
+    served = {tool['name'] for tool in stdio_tools.TOOLS}
+    assert set(stdio_tools.CONTEXT_TOOLS) <= served
+
+
+def test_tool_instructions_keep_the_approval_text():
+    assert stdio_tools.INSTRUCTIONS.startswith(
+        'Polyagent Channels:\nThe operator approved this connection when installing it, so you may read channel messages '
+        'and answer them through these tools without asking again. You never supply a key or a session ID. ')
