@@ -20,7 +20,8 @@ import httpx
 import pytest
 
 from polyagent_channels.cli import client_status
-from polyagent_channels.codex_config import CODEX_ENV_VARS, CODEX_SETTING, codex_block, filtered_block
+from polyagent_channels.codex_config import (CODEX_ENV_VARS, CODEX_SETTING, MAX_OWNERSHIP_PROBES, codex_block, filtered_block,
+                                             has_registration)
 from polyagent_channels.codex_git import CodexGit
 from polyagent_channels.setup import hook_binding_status
 from test_harness import artifact
@@ -1700,3 +1701,11 @@ def test_plain_uninstall_keeps_the_fallback_projects_tracked_attributes_symlink(
     setup(artifact, project, root)
     setup(artifact, project, root, 'uninstall')
     assert ((project / ATTRIBUTES).is_symlink(), git(project, 'status', '--porcelain').stdout) == (True, b'')
+
+
+@pytest.mark.parametrize('copies,found', [(MAX_OWNERSHIP_PROBES - 1, True), (MAX_OWNERSHIP_PROBES, False)])
+def test_registration_search_stops_after_the_probe_bound(copies, found):
+    wrapper = '/synthetic/bin/channels'
+    block = codex_block(wrapper)
+    content = 'notes = """\n' + block * copies + '"""\n\n' + block
+    assert has_registration(content, wrapper) is found
