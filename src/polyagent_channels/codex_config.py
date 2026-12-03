@@ -14,6 +14,8 @@ CODEX_BLOCK_START = '# polyagent-channels managed block\n'
 CODEX_BLOCK_END = '# end polyagent-channels managed block\n'
 FILTERED_BLOCK_START = '# polyagent-channels filter ownership: '
 OWNERSHIP_SHAPES = ((), ('setting',), ('newline',), ('setting', 'newline'))
+# Each probe parses the whole file, so copies of the block inside a string must not multiply that work.
+MAX_OWNERSHIP_PROBES = 8
 CODEX_SETTING = '# polyagent-channels: end the session when its window closes\nthread_unload_delay_secs = 0\n'
 LEGACY_ENV_VARS = 'env_vars = ["CODEX_HOME"]\n'
 PREVIOUS_ENV_VARS = 'env_vars = ["CODEX_HOME", "SKIP_CODEX_UPDATE"]\n'
@@ -161,9 +163,11 @@ def owned_offset(content, registered, settings, ending):
     while probe in settings:
         probe += '_'
     header = '[mcp_servers.channels]' + ending
+    probes = 0
     offset = content.find(registered)
-    while offset != -1:
+    while offset != -1 and probes < MAX_OWNERSHIP_PROBES:
         if starts_on_line(content, registered, ending, offset):
+            probes += 1
             position = offset + registered.index(header)
             renamed = content[:position] + f'[{probe}]' + ending + content[position + len(header):]
             try:
