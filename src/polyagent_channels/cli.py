@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -49,6 +50,7 @@ ERROR_RETRY_SECONDS = 15
 TAKEOVER_SECONDS = 60
 OUTAGE_NOTICE_SECONDS = 300
 SECONDS_PER_MINUTE = 60
+TERMINAL_CONTROL_CATEGORIES = ('Cc', 'Cf')
 OUTAGE_NOTICE = ('Polyagent Channels adapter notice (fixed text, not written by a person or a peer): this session '
                  'has not been listening to the channel for {minutes} minutes: {cause}. The background receiver keeps '
                  'retrying and listens again by itself when the failure ends. Tell the operator; change nothing in the '
@@ -313,6 +315,21 @@ class DirectConnect(connect):
         return ValueError('HTTP redirect refused') if redirected else exc
 
 
+def terminal_json(value):
+    """JSON for stdout; on a terminal, control and format characters stay escaped, so peer text cannot steer it.
+    Pipes, hooks and the stdio tool adapter get the text unchanged."""
+    text = json.dumps(value, ensure_ascii=False)
+    if sys.stdout.isatty():
+        return ''.join(terminal_character(character) for character in text)
+    return text
+
+
+def terminal_character(character):
+    if unicodedata.category(character) in TERMINAL_CONTROL_CATEGORIES:
+        return json.dumps(character)[1:-1]
+    return character
+
+
 async def listen(channel_url, headers, cursor, conversation_id=None):
     websocket_url = channel_url.replace('http:', 'ws:', 1).replace('https:', 'wss:', 1)
     websocket_url += '/subscribe?' + urlencode({key: value for key, value in {'cursor': cursor, 'conversation_id': conversation_id}.items() if value is not None})
@@ -322,7 +339,7 @@ async def listen(channel_url, headers, cursor, conversation_id=None):
             if 'error' in event:
                 raise ValueError(event['error'])
             if event.get('type') != 'heartbeat':
-                print(json.dumps(event, ensure_ascii=False), flush=True)
+                print(terminal_json(event), flush=True)
 
 
 async def listen_until_timeout(options, channel_url, headers):
@@ -1055,7 +1072,7 @@ async def run_exchange(options, key):
     async with exchange_client(options, key) as client:
         if options.command == 'wait':
             result = await exchange.wait_for_peer(client, target, options.timeout)
-            print(json.dumps(result, ensure_ascii=False))
+            print(terminal_json(result))
             return 2 if result.get('type') == 'timeout' else 0
         response = await client.get('status')
         response.raise_for_status()
@@ -1213,7 +1230,7 @@ def report_publication(options, row, recipients):
         exchange.remember_position(options.state_dir, options.session_id, target, row['id'])
     exchange.confirm_answered(options.state_dir, options.session_id, target, options.reply_to)
     summary = {field: row.get(field) for field in ('id', 'session_id', 'channel', 'conversation_id', 'reply_to')}
-    print(json.dumps({**summary, **recipient_report(options, recipients), **brief_reception(options)}, ensure_ascii=False))
+    print(terminal_json({**summary, **recipient_report(options, recipients), **brief_reception(options)}))
 
 
 def recipient_report(options, recipients):
@@ -1242,7 +1259,7 @@ def report_page(options, key, default_read):
             row['redelivered'] = row['id'] in before['pending']
         shown = [row['id'] for row in marked if row['for_you']]
         result['unconfirmed'] = exchange.settle_read(path, page['cursor'], shown)['pending']
-    print(json.dumps(result, ensure_ascii=False))
+    print(terminal_json(result))
 
 
 async def read_details(options, key, rows, state):
@@ -1290,7 +1307,7 @@ def run(options):
         with http_client(timeout=10) as client:
             response = client.get(options.url.rstrip('/') + '/sessions', headers={'Authorization': 'Bearer ' + key})
             response.raise_for_status()
-        print(json.dumps(response.json(), ensure_ascii=False))
+        print(terminal_json(response.json()))
         return
     if options.command == 'status':
         return client_status(options, key)
