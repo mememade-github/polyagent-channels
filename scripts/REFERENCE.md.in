@@ -119,9 +119,13 @@ directory permissions on the path to the socket stop unrelated host accounts;
 before 20.10.9 the directory modes let unrelated host accounts traverse to the
 socket.
 
-Plaintext HTTP exposes the Bearer header. {{client_config.TRANSPORT_TRUST}} To restrict access, save `CHANNEL_BIND=127.0.0.1` before the first start to allow only the Docker
-host itself, excluding other containers on that host, or use HTTPS through a
-proxy or a VPN. A proxy that runs in a container on the same host needs the port
+Plaintext HTTP exposes the Bearer header. {{client_config.TRANSPORT_TRUST}} To restrict access, save `CHANNEL_BIND=127.0.0.1` before the first start to publish the port on
+the Docker host's loopback address only, or use HTTPS through a proxy or a VPN.
+Which containers that bind keeps out depends on the engine: on Linux Engine a
+container on a bridge network is refused, through the bridge gateway address and
+through `host-gateway`, while a container on the host network reaches the port;
+on Docker Desktop containers reach it through `host.docker.internal`.
+A proxy that runs in a container on the same host needs the port
 bound to a host address containers reach, such as the default bridge's gateway
 address on Linux Engine (`docker network inspect bridge`). An HTTPS
 proxy must pass the client's `Host` header and set
