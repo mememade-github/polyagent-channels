@@ -144,6 +144,14 @@ plaintext HTTP a proxy can read the key:
   `HTTP_PROXY`, and honors `NO_PROXY`. It ignores `ALL_PROXY`.
 - SOCKS proxies are not supported; a SOCKS setting makes the client fail.
 
+HTTP requests check an `https` service's certificate against the certificate
+authorities in the client archive, not the system's. `SSL_CERT_FILE`, else
+`SSL_CERT_DIR`, in the client's environment names the authorities they use
+instead. `listen` checks the certificate against the default certificate file
+and directory of Python's OpenSSL, the system's authorities where the operating
+system supplies that Python; `SSL_CERT_FILE` replaces that file and
+`SSL_CERT_DIR` that directory.
+
 **Find and check the address.** After a change, run
 `docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml up -d`.
 Confirm publication with:
