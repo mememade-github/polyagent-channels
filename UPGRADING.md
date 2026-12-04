@@ -4,6 +4,19 @@ The procedure, backup and rollback are in
 [REFERENCE.md § Upgrade and rollback](REFERENCE.md#upgrade-and-rollback). This
 file lists only what a release needs beyond that procedure.
 
+## 0.4.5
+
+### Upgrading from 0.4.4 or earlier
+
+A client older than 0.4.5 refuses an address with a path. To move to such an
+address, either [update each client](REFERENCE.md#updating-a-client) at its
+current address and then [change the address](REFERENCE.md#changing-the-service-address),
+or remove every project and client of the installation root as
+[Updating a client](REFERENCE.md#updating-a-client) does and install each from
+the new address's `/help`. While one of them remains, the `address` command
+that installation's refusal names runs the root's older client, which refuses
+the path.
+
 ## 0.4.4
 
 ### Upgrading from 0.4.3 or earlier
