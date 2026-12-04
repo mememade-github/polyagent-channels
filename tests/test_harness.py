@@ -1481,6 +1481,34 @@ def test_help_uses_request_origin_and_quotes_host_data(monkeypatch, server_modul
             harness.setup_help('http://host\nwhoami')) == (True, True, None)
 
 
+@pytest.mark.parametrize('prefixes, printed', [
+    ([b'/channels/'], 'SERVICE=https://channels.example/channels'), ([b'/svc/a'], 'SERVICE=https://channels.example/svc/a'),
+    ([b'.example.org'], 'SERVICE=https://channels.example/.example.org')])
+def test_help_prints_the_forwarded_prefix_as_the_path(server_module, prefixes, printed):
+    status, services, body = forwarded_help(server_module, prefixes)
+    assert (status, services) == (200, [printed])
+
+
+@pytest.mark.parametrize('prefixes', [
+    [b':81'], [b'/a', b'/b'], [b'/a,/b'], [b'/a//b'], [b'/a%2F'], [b'/@evil.example'], [b'//evil.example'],
+    [b'?\t#'], [b'/\t?'], [b'?'], [b'#'], [b'/a?q'], [b'/a b'], [b'/a\x7f']])
+def test_help_refuses_a_prefix_that_makes_no_service_address(server_module, prefixes):
+    status, services, body = forwarded_help(server_module, prefixes)
+    assert (status, services, 'X-Forwarded-Prefix' in body) == (400, [], True)
+
+
+def forwarded_help(server_module, prefixes):
+    from starlette.requests import Request
+    import asyncio
+
+    headers = [(b'host', b'channels.example')] + [(b'x-forwarded-prefix', prefix) for prefix in prefixes]
+    request = Request({'type': 'http', 'scheme': 'https', 'path': '/help', 'root_path': '', 'query_string': b'',
+                       'headers': headers, 'server': ('localhost', 80)})
+    response = asyncio.run(server_module.help_page(request))
+    body = response.body.decode()
+    return response.status_code, [line for line in body.splitlines() if line.startswith('SERVICE=')], body
+
+
 @pytest.mark.parametrize('name', ['myrepo-claude', '-reviewer'])
 def test_help_commands_install_and_save_a_key_in_a_custom_root(artifact, tmp_path, monkeypatch, name):
     from polyagent_channels import harness

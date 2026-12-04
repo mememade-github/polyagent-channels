@@ -60,8 +60,6 @@ def file_chunks(artifact):
 def setup_help(origin="http://example.com:18765"):
     try:
         origin = service_url(origin)
-        if any(ord(character) < 33 or ord(character) == 127 for character in origin):
-            return None
     except ConfigError:
         return None
     try:

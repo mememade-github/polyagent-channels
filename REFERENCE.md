@@ -123,6 +123,9 @@ Plaintext HTTP exposes the Bearer header. Use a trusted network or TLS. To restr
 host itself, excluding other containers on that host, or use HTTPS through a
 proxy or a VPN. An HTTPS proxy must pass the client's `Host` header and set
 `X-Forwarded-Proto: https`, so that `/help` gives clients the `https://` address.
+A proxy that serves the service under a path removes that path before
+forwarding and sends it in one `X-Forwarded-Prefix` line; `/help` gives that
+path as the address's path. Client addresses have the form scheme://host[:port][/path], where scheme is http or https and path is segments of letters, digits and ._~- (none empty, . or ..), with no user information, query, fragment, space or control character.
 
 Clients send the key only to the configured address: HTTP requests do not
 follow redirects, and `listen` refuses any WebSocket redirect with
@@ -692,6 +695,8 @@ trust and announcement rules, see [Network exposure](#network-exposure),
 Polyagent Channels protocol reference
 GET /help, /help/reference, /health, /harness and /harness.sha256 are public.
 GET /harness and /harness.sha256 return 503 when the artifact is unavailable.
+GET /help returns 400 when the address the request reports, its origin with X-Forwarded-Prefix
+as the path, is refused, and 503 when the artifact is unavailable.
 All other HTTP/MCP requests and WebSocket handshakes require
 Authorization: Bearer <container-owned shared key>.
 GET /status authenticates and returns {"status":"ready"} when Redis answers.
