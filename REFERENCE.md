@@ -74,6 +74,13 @@ chmod 600 .devcontainer/.env
 docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml up -d --build
 ```
 
+Under plain Compose the service runs as the image's `vscode` (user ID 1000) and
+creates `.env/channel.key` in the checkout at first start. On a Linux host where
+user ID 1000 cannot create `.env` in the checkout, such as a root-owned checkout
+of mode 755, create the directory for it first, from the repository root:
+`install -d -o 1000 -g 1000 -m 700 .env`. Otherwise the service keeps
+restarting with `Permission denied: '/workspaces/.env'`.
+
 Another instance on the same Docker host uses a separate env file, such as
 `.devcontainer/.env.instance-b`, with its own `COMPOSE_PROJECT_NAME`,
 `CONTAINER_NAME`, `IMAGE_NAME` and `CHANNEL_PORT`, and every Compose command
@@ -121,7 +128,10 @@ socket.
 
 Plaintext HTTP exposes the Bearer header. Use a trusted network or TLS. To restrict access, save `CHANNEL_BIND=127.0.0.1` before the first start to allow only the Docker
 host itself, excluding other containers on that host, or use HTTPS through a
-proxy or a VPN. An HTTPS proxy must pass the client's `Host` header and set
+proxy or a VPN. A proxy that runs in a container on the same host needs the port
+bound to a host address containers reach, such as the default bridge's gateway
+address on Linux Engine (`docker network inspect bridge`). An HTTPS
+proxy must pass the client's `Host` header and set
 `X-Forwarded-Proto: https`, so that `/help` gives clients the `https://` address.
 A proxy that serves the service under a path removes that path before
 forwarding and sends it in one `X-Forwarded-Prefix` line; `/help` gives that
