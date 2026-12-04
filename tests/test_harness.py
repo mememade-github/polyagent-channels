@@ -275,7 +275,7 @@ def test_address_to_the_saved_address_succeeds(artifact, tmp_path):
 
 @pytest.mark.parametrize('url, code', [('ftp://moved.invalid', 'config_url_invalid'),
                                        ('http://user@moved.invalid', 'config_url_invalid'),
-                                       ('http://moved.invalid/path', 'config_url_invalid')])
+                                       ('http://moved.invalid/a//b', 'config_url_invalid')])
 def test_address_refuses_an_invalid_url_and_changes_nothing(artifact, tmp_path, synthetic_claude, url, code):
     root = two_installations(artifact, tmp_path)
     before = tree_snapshot(tmp_path / 'root', tmp_path / 'claude', tmp_path / 'codex', synthetic_claude)
@@ -283,6 +283,38 @@ def test_address_refuses_an_invalid_url_and_changes_nothing(artifact, tmp_path, 
     assert (refused.returncode, refused.stderr.strip(),
             tree_snapshot(tmp_path / 'root', tmp_path / 'claude', tmp_path / 'codex', synthetic_claude) == before) == (
         1, 'channel setup failed: ' + code, True)
+
+
+def test_address_records_a_path_without_its_trailing_slash(artifact, tmp_path):
+    root = two_installations(artifact, tmp_path)
+    changed = invoke(artifact, 'address', '--target', root, '--url', 'https://moved.invalid:8443/svc/a/', cwd=tmp_path)
+    assert (changed.returncode, json.loads(changed.stdout)['url'], (root / 'config.json').read_bytes()) == (
+        0, 'https://moved.invalid:8443/svc/a', b'{"url": "https://moved.invalid:8443/svc/a"}\n')
+
+
+@pytest.mark.parametrize('url, accepted', [
+    ('http://host/channels', 'http://host/channels'), ('https://host:8443/svc/a/', 'https://host:8443/svc/a'),
+    ('http://host/A-z0.9_~', 'http://host/A-z0.9_~'), ('http://host/.well', 'http://host/.well'),
+    ('http://host/..x', 'http://host/..x'), ('http://host/', 'http://host'), ('http://host$(id)', 'http://host$(id)'),
+    ('HTTP://host:8080/channels', 'HTTP://host:8080/channels')])
+def test_service_url_accepts_a_path_of_unreserved_segments(url, accepted):
+    from polyagent_channels.client_config import service_url
+
+    assert service_url(url) == accepted
+
+
+@pytest.mark.parametrize('url', [
+    'http://host/a//b', 'http://host//', 'http://host/a//', 'http://host/./a', 'http://host/a/..', 'http://host/..',
+    'http://host/a%2Fb', 'http://host/a\\b', 'http://host/a\tb', 'http://host/a\nb', 'http://host/a b',
+    'http://host/a?x=1', 'http://host/a?', 'http://host/a#b', 'http://user@host/a', 'http://host/a@b', 'http://host/a;b',
+    'http://host:8080?', 'http://host:8080#', 'http://host:8080/?', 'http://host/?', 'http://host/#', 'http://ho\tst',
+    'http://ho\tst/channels', '\thttps://host', '\thttps://host/channels', ' http://host', 'http://host ', 'http://host\t',
+    'http://host:80\t80', 'http://host\n', 'http://host\x7f', 'http://host/a\x7f'])
+def test_service_url_refuses_any_other_address(url):
+    from polyagent_channels.client_config import ConfigURLError, service_url
+
+    with pytest.raises(ConfigURLError):
+        service_url(url)
 
 
 @pytest.mark.parametrize('existing', [False, True], ids=['no-root', 'root-without-configuration'])
