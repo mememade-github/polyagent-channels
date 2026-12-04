@@ -1,12 +1,19 @@
 """URL-only shared configuration and conventional shared-key paths."""
 import json
 import os
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
 DEFAULT_ROOT = '.local/share/polyagent-channels'
 TRANSPORT_TRUST = 'Use a trusted network or TLS.'
 SESSION_RESTART = 'Start a new session in this project'
+# Segments of unreserved characters, none empty, '.' or '..', and an optional trailing slash, so a proxy and the
+# client read the same path.
+SERVICE_PATH = re.compile(r'(/(?!\.\.?(?:/|$))[A-Za-z0-9._~-]+)*/?')
+# urlsplit strips outer controls and spaces, drops tabs and line breaks and reads ? and # as delimiters,
+# so the address is judged as written.
+UNSPLIT_CHARACTERS = re.compile('[?#\x00-\x20\x7f]')
 
 
 def default_root():
@@ -42,7 +49,9 @@ def service_url(value):
     try:
         parsed = urlsplit(value)
         port = parsed.port
-        if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in ('', '/'):
+        if (parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username or parsed.password
+                or UNSPLIT_CHARACTERS.search(value)
+                or not SERVICE_PATH.fullmatch(parsed.path)):
             raise ConfigURLError()
     except (ValueError, TypeError):
         raise ConfigURLError() from None
