@@ -116,6 +116,9 @@ Plaintext HTTP exposes the Bearer header. {{client_config.TRANSPORT_TRUST}} To r
 host itself, excluding other containers on that host, or use HTTPS through a
 proxy or a VPN. An HTTPS proxy must pass the client's `Host` header and set
 `X-Forwarded-Proto: https`, so that `/help` gives clients the `https://` address.
+A proxy that serves the service under a path removes that path before
+forwarding and sends it in one `X-Forwarded-Prefix` line; `/help` gives that
+path as the address's path. Client addresses have the form {{client_config.SERVICE_URL_FORM}}.
 
 Clients send the key only to the configured address: HTTP requests do not
 follow redirects, and `listen` refuses any WebSocket redirect with

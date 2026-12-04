@@ -15,7 +15,7 @@ from starlette.websockets import WebSocketDisconnect, WebSocketState
 
 from polyagent_channels.harness import download, setup_help
 from polyagent_channels.stdio_tools import ANNOUNCEMENT_NOTICE, PEER_TRUST
-from polyagent_channels.client_config import TRANSPORT_TRUST
+from polyagent_channels.client_config import SERVICE_URL_FORM, TRANSPORT_TRUST, ConfigError, service_url
 from polyagent_channels.identity import DEFAULT_CONVERSATION, MAX_IDENTIFIER_LENGTH, MAX_MEMBER_LABEL_BYTES, MAX_SESSION_ID_LENGTH, MAX_SESSION_TOPICS
 from polyagent_channels.auth import ERRORS, CredentialAuth, load_key
 from polyagent_channels.persistence import (
@@ -48,10 +48,13 @@ from polyagent_channels.persistence import (
 
 MAX_BODY = MAX_TEXT + 65536
 CLIENT_DATA_REFUSED = 'Subscribers send no data'
+ADDRESS_REFUSED = 'The address this request reports, its origin with X-Forwarded-Prefix as the path, is refused. Form: ' + SERVICE_URL_FORM
 logger = logging.getLogger(__name__)
 HELP = f"""Polyagent Channels protocol reference
 GET /help, /help/reference, /health, /harness and /harness.sha256 are public.
 GET /harness and /harness.sha256 return 503 when the artifact is unavailable.
+GET /help returns 400 when the address the request reports, its origin with X-Forwarded-Prefix
+as the path, is refused, and 503 when the artifact is unavailable.
 All other HTTP/MCP requests and WebSocket handshakes require
 Authorization: Bearer <container-owned shared key>. {TRANSPORT_TRUST}
 GET /status authenticates and returns {{"status":"ready"}} when Redis answers.
@@ -240,7 +243,16 @@ async def lifespan(app):
 
 
 async def help_page(request):
-    introduction = setup_help(str(request.base_url))
+    """Print the request's origin with the prefix a proxy removed (RFC 9110 joins repeated lines) as its path."""
+    headers = request.headers
+    lines = headers.getlist('x-forwarded-prefix')
+    prefix = ','.join(lines)
+    origin = request.base_url
+    try:
+        address = service_url(str(origin.replace(path=prefix)))
+    except ConfigError:
+        return PlainTextResponse(ADDRESS_REFUSED, status_code=400)
+    introduction = setup_help(address)
     if introduction is None:
         return PlainTextResponse('Harness artifact unavailable', status_code=503)
     return PlainTextResponse(introduction)

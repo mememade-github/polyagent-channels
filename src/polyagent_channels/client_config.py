@@ -8,7 +8,9 @@ from urllib.parse import urlsplit
 DEFAULT_ROOT = '.local/share/polyagent-channels'
 TRANSPORT_TRUST = 'Use a trusted network or TLS.'
 SESSION_RESTART = 'Start a new session in this project'
-# Segments of unreserved characters, none empty, '.' or '..', and an optional trailing slash, so a proxy and the
+SERVICE_URL_FORM = ('scheme://host[:port][/path], where scheme is http or https and path is segments of letters, '
+                    'digits and ._~- (none empty, . or ..), with no user information, query, fragment, space or control character')
+# The path of SERVICE_URL_FORM and an optional trailing slash; unreserved characters only, so a proxy and the
 # client read the same path.
 SERVICE_PATH = re.compile(r'(/(?!\.\.?(?:/|$))[A-Za-z0-9._~-]+)*/?')
 # urlsplit strips outer controls and spaces, drops tabs and line breaks and reads ? and # as delimiters,
