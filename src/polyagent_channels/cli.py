@@ -330,23 +330,34 @@ def terminal_character(character):
     return character
 
 
-async def listen(channel_url, headers, cursor, conversation_id=None):
+async def listen(channel_url, headers, cursor, conversation_id=None, seconds=None):
+    """Follow for SECONDS once the subscription is open, or until stopped when None.
+    The follow time starts only then: websockets raises TimeoutError when the connection does not open,
+    and that is a failure, not the end of the follow time."""
     websocket_url = channel_url.replace('http:', 'ws:', 1).replace('https:', 'wss:', 1)
     websocket_url += '/subscribe?' + urlencode({key: value for key, value in {'cursor': cursor, 'conversation_id': conversation_id}.items() if value is not None})
     async with DirectConnect(websocket_url, additional_headers=headers, max_size=16 * 1024 * 1024) as websocket:
-        async for payload in websocket:
-            event = json.loads(payload)
-            if 'error' in event:
-                raise ValueError(event['error'])
-            if event.get('type') != 'heartbeat':
-                print(terminal_json(event), flush=True)
+        await follow(websocket, seconds)
+
+
+async def follow(websocket, seconds):
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(print_events(websocket), seconds)
+
+
+async def print_events(websocket):
+    async for payload in websocket:
+        event = json.loads(payload)
+        if 'error' in event:
+            raise ValueError(event['error'])
+        if event.get('type') != 'heartbeat':
+            print(terminal_json(event), flush=True)
 
 
 async def listen_until_timeout(options, channel_url, headers):
     if options.timeout < 0:
         raise ValueError('timeout must be nonnegative')
-    with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
-        await asyncio.wait_for(listen(channel_url, headers, options.cursor, options.conversation_id), options.timeout or None)
+    await listen(channel_url, headers, options.cursor, options.conversation_id, options.timeout or None)
 
 
 def read_secret(path):
