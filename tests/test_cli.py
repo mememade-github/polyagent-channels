@@ -301,9 +301,57 @@ def test_listener_rejects_negative_timeout():
         asyncio.run(cli.listen_until_timeout(SimpleNamespace(timeout=-1), 'http://localhost', {}))
 
 
+class StalledOpening:
+    """websockets raises TimeoutError when the opening handshake does not finish within its opening timeout."""
+
+    async def __aenter__(self):
+        raise TimeoutError('timed out during opening handshake')
+
+    async def __aexit__(self, *exception):
+        pass
+
+
+class SilentSubscription:
+    """An open subscription on which no frame arrives."""
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exception):
+        pass
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        await asyncio.Event().wait()
+
+
+@pytest.mark.parametrize('timeout', ['0', '30'])
+def test_listener_fails_when_its_connection_does_not_open(monkeypatch, capsys, tmp_path, timeout):
+    key = tmp_path / 'keys/channel.key'
+    key.parent.mkdir(mode=0o700)
+    key.write_text('synthetic-key')
+    key.chmod(0o600)
+    monkeypatch.setattr(cli, 'DirectConnect', lambda *parameters, **settings: StalledOpening())
+    monkeypatch.setattr('sys.argv', ['channels', '--key-file', str(key), '--url', 'http://127.0.0.1:9',
+                                     'listen', 'general', '--timeout', timeout])
+    with pytest.raises(SystemExit) as stopped:
+        cli.main()
+    assert (stopped.value.code, capsys.readouterr().err) == (
+        1, 'channel client failed: check key permissions, input, state and service\n')
+
+
 def test_listener_bounded_timeout_exits_normally(monkeypatch):
-    monkeypatch.setattr(cli, 'listen', AsyncMock(side_effect=TimeoutError))
-    assert asyncio.run(cli.listen_until_timeout(SimpleNamespace(timeout=1, cursor='0-0', conversation_id=None), 'http://localhost', {})) is None
+    monkeypatch.setattr(cli, 'DirectConnect', lambda *parameters, **settings: SilentSubscription())
+    assert asyncio.run(cli.listen_until_timeout(SimpleNamespace(timeout=0.05, cursor='0-0', conversation_id=None), 'http://localhost', {})) is None
+
+
+def test_listener_without_timeout_keeps_following(monkeypatch):
+    monkeypatch.setattr(cli, 'DirectConnect', lambda *parameters, **settings: SilentSubscription())
+    listening = cli.listen_until_timeout(SimpleNamespace(timeout=0, cursor='0-0', conversation_id=None), 'http://localhost', {})
+    with pytest.raises(TimeoutError):
+        asyncio.run(asyncio.wait_for(listening, 0.2))
 
 
 def test_publish_posts_the_message(monkeypatch):
