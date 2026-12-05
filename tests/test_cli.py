@@ -437,6 +437,12 @@ def connection_client(tmp_path, monkeypatch, capsys):
     presence = []
     on_snapshot = []
     on_read = []
+    on_wait = []
+    waited = [0]
+    real_monotonic = time.monotonic
+    monkeypatch.setattr(cli.time, 'monotonic', lambda: real_monotonic() + waited[0])
+    def scan(cursor, limit):
+        return [row for row in messages if int(row['id'].split('-')[0]) > int(cursor.split('-')[0])][:limit]
     def handler(request):
         requests.append(request)
         assert request.headers['Authorization'] == 'Bearer synthetic-connection-key'
@@ -458,8 +464,14 @@ def connection_client(tmp_path, monkeypatch, capsys):
         cursor = request.url.params['cursor']
         conversation = request.url.params.get('conversation_id')
         # Like the service, the limit counts scanned records and the conversation filter applies afterwards.
-        scanned = [row for row in messages
-                   if int(row['id'].split('-')[0]) > int(cursor.split('-')[0])][:int(request.url.params.get('limit', 100))]
+        limit = int(request.url.params.get('limit', 100))
+        scanned = scan(cursor, limit)
+        timeout = int(request.url.params.get('timeout', 0))
+        if not scanned and timeout:
+            # Like the service, a wait ends at its timeout or when any record arrives; each on_wait entry adds
+            # records and returns the seconds they took to arrive.
+            waited[0] += on_wait.pop(0)() if on_wait else timeout
+            scanned = scan(cursor, limit)
         result = [row for row in scanned if conversation is None or row['conversation_id'] == conversation]
         if on_read:  # records that arrive while one read is in progress
             on_read.pop(0)()
@@ -476,7 +488,7 @@ def connection_client(tmp_path, monkeypatch, capsys):
         return json.loads(capsys.readouterr().out)
     return SimpleNamespace(invoke=invoke, requests=requests, messages=messages, presence=presence,
                            directory=tmp_path / 'state', key=key, on_snapshot=on_snapshot, on_read=on_read,
-                           binding=binding, root=tmp_path)
+                           on_wait=on_wait, waited=waited, binding=binding, root=tmp_path)
 
 
 @pytest.fixture
@@ -1249,6 +1261,51 @@ def test_receive_bounded_by_pages_reports_more(connection_client, monkeypatch):
     monkeypatch.setattr(cli, 'MAX_SCANNED_PAGES', 3)
     pin_cursor_behind_a_long_backlog(connection_client)
     assert connection_client.invoke('receive', '--timeout', '0')['more'] is True
+
+
+def arrival(session, seconds, session_id, conversation_id, text):
+    """A record that arrives the given seconds into a waiting read."""
+    def arrive():
+        number = int(session.messages[-1]['id'].split('-')[0]) + 1
+        session.messages.append({'id': f'{number}-0', 'session_id': session_id, 'conversation_id': conversation_id, 'text': text})
+        return seconds
+    return arrive
+
+
+def test_waiting_read_waits_its_timeout_past_own_rows_already_after_its_position(connection_client):
+    session = connection_client
+    session.invoke('connect')
+    session.invoke('publish', '--text', 'own task')
+    received = session.invoke('receive', '--timeout', '20')
+    assert (received['messages'], session.waited[0]) == ([], 20)
+
+
+@pytest.mark.parametrize('session_id, conversation_id', [('native-self', 'main'), ('current-peer', 'other')])
+def test_waiting_read_waits_its_timeout_past_rows_it_does_not_show_that_arrive_meanwhile(connection_client, session_id,
+                                                                                       conversation_id):
+    session = connection_client
+    session.invoke('connect')
+    session.on_wait.append(arrival(session, 5, session_id, conversation_id, 'not shown'))
+    received = session.invoke('receive', '--timeout', '20')
+    assert (received['messages'], session.waited[0]) == ([], 20)
+
+
+def test_waiting_read_returns_a_shown_row_that_arrives_after_one_it_does_not_show(connection_client):
+    session = connection_client
+    session.invoke('connect')
+    session.on_wait.extend([arrival(session, 3, 'native-self', 'main', 'own task'),
+                            arrival(session, 3, 'current-peer', 'main', 'question')])
+    received = session.invoke('receive', '--timeout', '20')
+    assert ([row['text'] for row in received['messages']], session.waited[0]) == (['question'], 6)
+
+
+def test_receive_without_timeout_returns_at_once_past_own_rows(connection_client):
+    session = connection_client
+    session.invoke('connect')
+    session.invoke('publish', '--text', 'own task')
+    reads_before = message_reads(session)
+    received = session.invoke('receive', '--timeout', '0')
+    assert (received['messages'], message_reads(session) - reads_before, session.waited[0]) == ([], 1, 0)
 
 
 @pytest.mark.parametrize('status, error', [(401, 'unauthorized401'), (503, 'HTTP 503')])

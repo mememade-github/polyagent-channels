@@ -1245,7 +1245,13 @@ def report_page(options, key, default_read):
     tracked = default_read and options.conversation_id is not None
     path = exchange.owned_state(options.state_dir, options.session_id, topic_of(options)) if tracked else None
     before = exchange.saved_state(path) if path is not None else None
+    deadline = time.monotonic() + options.timeout
     page = read_shown_rows(options, key, before, default_read)
+    # The service ends a wait at any new record, also one this read does not show, so a read that showed nothing
+    # reads on from its end for the whole seconds left, rounded up so that it never ends before its timeout.
+    while not page['messages'] and not page['more'] and (left := math.ceil(deadline - time.monotonic())) > 0:
+        page = read_shown_rows(argparse.Namespace(**{**vars(options), 'cursor': page['cursor'], 'timeout': left}),
+                               key, before, default_read)
     rows = page['messages']
     marked, evicted = asyncio.run(read_details(options, key, rows, before)) if options.session_id else (rows, [])
     result = {**page, 'messages': marked, 'notice': DELIVERY_NOTE, **brief_reception(options)}
