@@ -119,7 +119,8 @@ def registered(project, root):
 
 @pytest.mark.parametrize('tracked', [False, True])
 @pytest.mark.parametrize('environment', ['env_vars = ["CODEX_HOME"]\n',
-                                        'env_vars = ["CODEX_HOME", "SKIP_CODEX_UPDATE"]\n'])
+                                        'env_vars = ["CODEX_HOME", "SKIP_CODEX_UPDATE"]\n',
+                                        'env_vars = ["CODEX_HOME", "SKIP_CODEX_UPDATE", "CHANNEL_KEY_FILE", "CHANNEL_STATE_DIR"]\n'])
 def test_reinstall_updates_owned_old_codex_block_with_current_archive(artifact, tmp_path, tracked, environment):
     project = tmp_path / 'project'
     base = BASE.replace(b'\n', b'\r\n')
@@ -147,7 +148,9 @@ def test_reinstall_updates_owned_old_codex_block_with_current_archive(artifact, 
     server = tomllib.loads(updated.decode())['mcp_servers']['channels']
     setup(root / 'harness.pyz', project, root, 'uninstall')
     assert (status, updated, server.get('env_vars'), path.read_bytes()) == (
-        'installed', current, ['CODEX_HOME', 'SKIP_CODEX_UPDATE', 'CHANNEL_KEY_FILE', 'CHANNEL_STATE_DIR'], base)
+        'installed', current, ['CODEX_HOME', 'SKIP_CODEX_UPDATE', 'CHANNEL_KEY_FILE', 'CHANNEL_STATE_DIR', 'HTTP_PROXY',
+                               'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'WS_PROXY', 'WSS_PROXY', 'http_proxy',
+                               'https_proxy', 'all_proxy', 'no_proxy', 'ws_proxy', 'wss_proxy'], base)
 
 
 def test_reinstall_repairs_mixed_endings_with_released_plain_block(artifact, tmp_path):

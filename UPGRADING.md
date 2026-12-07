@@ -14,6 +14,16 @@ If `listen` reached your service only because the system holds its certificate
 authority, set `SSL_CERT_FILE` to a file holding that authority in the
 client's environment, then [update each client](REFERENCE.md#updating-a-client).
 
+[Update each Codex client](REFERENCE.md#updating-a-client) whose environment
+sets a proxy. Until then Codex passes its tools and receiver none of the proxy
+variables, so they contact the service directly.
+
+### Rolling back to 0.4.7
+
+Before installing a 0.4.7 client in a Codex project, remove the 0.4.8 client
+there with its [removal command](REFERENCE.md#uninstall) plus
+`--client codex`. The 0.4.7 installer refuses the 0.4.8 registration.
+
 ## 0.4.5
 
 ### Upgrading from 0.4.4 or earlier
