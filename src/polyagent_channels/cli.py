@@ -356,7 +356,7 @@ async def opened(stack, subscription):
 
 
 async def follow(websocket, seconds):
-    with contextlib.suppress(TimeoutError):
+    with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
         await asyncio.wait_for(print_events(websocket), seconds)
 
 
