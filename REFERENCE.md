@@ -1145,6 +1145,25 @@ To check HTTP, WebSocket and MCP against a dedicated service, set `CHANNEL_URL`
 and `CHANNEL_KEY_FILE`, then run `PYTHONPATH=src PYTHONDONTWRITEBYTECODE=1 /tmp/channels-test-venv/bin/python tests/smoke.py` in the test container.
 For the resulting synthetic messages, see [Disk use](#disk-use).
 
+To run the client on the lowest Python that [Client installation](#client-installation)
+names, run the commands below in the test container with the same `CHANNEL_URL`
+and `CHANNEL_KEY_FILE`, replacing `<lowest-python>` with an interpreter of that
+version. Every line ends with status 0: `wait` ends with status 2 when its
+`--timeout` passes without a peer message, which its line checks. The last line
+probes `mcp` with one request ([CLI](#cli)).
+
+```bash
+cd "$(mktemp -d)" && git init -q
+curl --fail "$CHANNEL_URL/harness" -o harness.pyz
+curl --fail "$CHANNEL_URL/harness.sha256" -o harness.sha256
+sha256sum --check harness.sha256
+<lowest-python> harness.pyz install --url "$CHANNEL_URL" --client codex --project "$PWD" --name=lowest-python
+CHANNELS=${CHANNEL_ROOT:-$HOME/.local/share/polyagent-channels}/bin/channels
+"$CHANNELS" --session-id lowest-python wait lowest-python --timeout 2; test $? -eq 2
+"$CHANNELS" listen lowest-python --timeout 2
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | "$CHANNELS" --client codex mcp
+```
+
 To check durability on that dedicated instance, publish, run `docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml restart` and read from `0-0`.
 
 To check real agent cooperation, use two permitted clients with separate session
