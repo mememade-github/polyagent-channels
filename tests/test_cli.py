@@ -342,6 +342,17 @@ def test_listener_fails_when_its_connection_does_not_open(monkeypatch, capsys, t
         1, 'channel client failed: check key permissions, input, state and service\n')
 
 
+@pytest.mark.parametrize('scheme, context', [('https', cli.tls_context), ('http', lambda: None)])
+def test_listener_checks_certificates_with_the_client_context(monkeypatch, scheme, context):
+    opened = []
+    def subscription(*parameters, **settings):
+        opened.append(settings)
+        return SilentSubscription()
+    monkeypatch.setattr(cli, 'DirectConnect', subscription)
+    asyncio.run(cli.listen(scheme + '://localhost/channels/general', {}, '0-0', seconds=0.01))
+    assert opened[0].get('ssl') is context()
+
+
 def test_listener_bounded_timeout_exits_normally(monkeypatch):
     monkeypatch.setattr(cli, 'DirectConnect', lambda *parameters, **settings: SilentSubscription())
     assert asyncio.run(cli.listen_until_timeout(SimpleNamespace(timeout=0.05, cursor='0-0', conversation_id=None), 'http://localhost', {})) is None

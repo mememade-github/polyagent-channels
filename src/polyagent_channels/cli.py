@@ -336,7 +336,9 @@ async def listen(channel_url, headers, cursor, conversation_id=None, seconds=Non
     and that is a failure, not the end of the follow time."""
     websocket_url = channel_url.replace('http:', 'ws:', 1).replace('https:', 'wss:', 1)
     websocket_url += '/subscribe?' + urlencode({key: value for key, value in {'cursor': cursor, 'conversation_id': conversation_id}.items() if value is not None})
-    async with DirectConnect(websocket_url, additional_headers=headers, max_size=16 * 1024 * 1024) as websocket:
+    # websockets refuses a TLS context for a ws address.
+    tls = {'ssl': tls_context()} if websocket_url.startswith('wss:') else {}
+    async with DirectConnect(websocket_url, additional_headers=headers, max_size=16 * 1024 * 1024, **tls) as websocket:
         await follow(websocket, seconds)
 
 

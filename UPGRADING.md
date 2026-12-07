@@ -4,6 +4,16 @@ The procedure, backup and rollback are in
 [REFERENCE.md § Upgrade and rollback](REFERENCE.md#upgrade-and-rollback). This
 file lists only what a release needs beyond that procedure.
 
+## 0.4.8
+
+### Upgrading from 0.4.7 or earlier
+
+From 0.4.8, `listen` checks an `https` service's certificate against the
+same authorities as every other command ([Network exposure](REFERENCE.md#network-exposure)).
+If `listen` reached your service only because the system holds its certificate
+authority, set `SSL_CERT_FILE` to a file holding that authority in the
+client's environment, then [update each client](REFERENCE.md#updating-a-client).
+
 ## 0.4.5
 
 ### Upgrading from 0.4.4 or earlier
