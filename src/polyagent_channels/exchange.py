@@ -24,6 +24,11 @@ except ImportError:  # Python 3.10, which the client installer still supports
 RECEPTION_TIMEOUT = 604800
 POLL_TIMEOUT = 60
 WATCH_POLL = 30
+# The cycle's bound counts from its start, the service's wait from the arrival of each read, which can come many
+# seconds late when many receivers start together. So this allowance is not the answer's travel time but the point
+# at which a service that does not answer is given up: a cycle ends at most 60 s after its start, below the presence
+# lease of a waiting receiver (cli.LIVE_LEASE_SECONDS, 90) and the request timeout of cli.exchange_client (70).
+ANSWER_GRACE_SECONDS = 30
 SLOT_RETRY_SECONDS = 1
 STATE_MAX_BYTES = 16384
 STATE_FIELDS = {'session_id', 'channel', 'conversation_id', 'cursor', 'notified', 'delivered', 'deadline', 'errors', 'pending'}
@@ -588,13 +593,16 @@ async def next_notice(client, path, reader, duration):
 
 
 async def watch_topics(client, paths, reader, duration=WATCH_POLL):
-    """Wait on every open topic at once so a quiet topic never delays another; return all topics now due."""
+    """Wait on every open topic at once so a quiet topic never delays another; return all topics now due.
+    Reads stop starting at the deadline; the answers of reads in flight may arrive up to ANSWER_GRACE_SECONDS later,
+    so an idle cycle ends with the service's answers rather than cancelled requests."""
     deadline = time.monotonic() + duration
+    answers_due = deadline + ANSWER_GRACE_SECONDS
     tasks = {asyncio.create_task(watch_topic(client, path, reader, deadline)) for path in paths}
     all_tasks = set(tasks)
     try:
         while tasks:
-            remaining = max(0, deadline - time.monotonic()) if duration else None
+            remaining = max(0, answers_due - time.monotonic()) if duration else None
             done, tasks = await asyncio.wait(tasks, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
             notices = [notice for notice in [task.result() for task in done] if notice]
             if notices or not done:

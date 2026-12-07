@@ -397,6 +397,40 @@ def test_repeated_quiet_pages_do_not_extend_the_watch_cycle(tmp_path):
     assert (notices, .09 <= elapsed < .5) == ([], True)
 
 
+def test_an_idle_cycle_ends_with_the_answer_to_its_last_read(tmp_path):
+    """The answer to a read arrives after the cycle's deadline and within the allowance, so the read is not cancelled."""
+    path = opened(tmp_path)
+    answered = []
+
+    async def handler(request):
+        await asyncio.sleep(.3)
+        answered.append(request.url.params['timeout'])
+        return httpx.Response(200, json={'messages': [], 'cursor': request.url.params['cursor']})
+
+    async def run():
+        async with httpx.AsyncClient(base_url='http://synthetic/', transport=httpx.MockTransport(handler)) as client:
+            return await exchange.watch_topics(client, [path], {'session_id': 'native-a', 'name': None}, .1)
+
+    assert (asyncio.run(run()), answered) == ([], ['1'])
+
+
+def test_a_service_that_does_not_answer_is_still_given_up(tmp_path, monkeypatch):
+    path = opened(tmp_path)
+    monkeypatch.setattr(exchange, 'ANSWER_GRACE_SECONDS', .2)
+
+    async def handler(request):
+        await asyncio.Event().wait()
+
+    async def run():
+        async with httpx.AsyncClient(base_url='http://synthetic/', transport=httpx.MockTransport(handler)) as client:
+            started = time.monotonic()
+            notices = await exchange.watch_topics(client, [path], {'session_id': 'native-a', 'name': None}, .1)
+            return notices, time.monotonic() - started
+
+    notices, elapsed = asyncio.run(run())
+    assert (notices, .29 <= elapsed < 1) == ([], True)
+
+
 def test_two_topics_due_at_once_are_both_returned_and_neither_recorded(tmp_path):
     paths = []
     for name in ('first', 'second'):

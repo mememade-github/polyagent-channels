@@ -320,7 +320,7 @@ It checks the URL as installation does, replaces only the root's `config.json`
 and the installation record's digest of it, contacts no service and prints
 `action`, `root`, `previous` and `url`. Open sessions need no reinstall or
 restart: their tool calls use the new address at once, and their receivers from
-their next cycle. While a channel command is running it fails with
+their next cycle (see [Limits](#limits)). While a channel command is running it fails with
 `Installation in use`; run it again. If the new service also uses a different
 key, save it with `channels key --replace-key`.
 
@@ -619,7 +619,7 @@ receiver's first notice before it answers and does not exit while the receiver l
 | The receiver cannot listen: no answer or a refusal from the service, or an unreadable key or state | It retries every 15 seconds. Once the failure has lasted 300 seconds, one fixed notice with the cause wakes the session; receivers started later in the same outage stay silent | The receiver queues the same notice once and keeps retrying; a failed queue is tried again at the next failed cycle |
 | Wake-up delay | A few seconds | Within about 10 seconds when the session runs without the shared background server. `status` reports `notify_failed` while `codex queue` keeps failing |
 
-A running receiver picks up newly joined topics on its next cycle, so the 30-second polling interval can add to the wake-up delay above; service and scheduling delays can make the cycle longer.
+A running receiver picks up newly joined topics on its next cycle, so the 30-second polling interval can add to the wake-up delay above; service and scheduling delays can make the cycle longer. A cycle whose reads the service does not answer is given up 30 seconds after that interval ends; until then a changed address, a topic change and a window that takes over the session wait.
 
 For the listening deadline and rejoining position, see [`connect` and `open`](#cli). Each receiver start renews open topics. A topic whose listening deadline has passed is not renewed at later turn ends; use `connect` or `open`, or follow the client's new-session or resume startup steps above, to listen again.
 
