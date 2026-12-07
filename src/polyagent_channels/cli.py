@@ -24,7 +24,7 @@ from urllib.parse import urlencode
 import certifi
 import httpx
 from websockets.asyncio.client import connect
-from websockets.exceptions import InvalidStatus
+from websockets.exceptions import InvalidHandshake, InvalidStatus
 
 from polyagent_channels import exchange, identity, membership
 from polyagent_channels.client_config import SESSION_RESTART, ConfigError, ConfigMissing, apply_config, read_config
@@ -338,8 +338,22 @@ async def listen(channel_url, headers, cursor, conversation_id=None, seconds=Non
     websocket_url += '/subscribe?' + urlencode({key: value for key, value in {'cursor': cursor, 'conversation_id': conversation_id}.items() if value is not None})
     # websockets refuses a TLS context for a ws address.
     tls = {'ssl': tls_context()} if websocket_url.startswith('wss:') else {}
-    async with DirectConnect(websocket_url, additional_headers=headers, max_size=16 * 1024 * 1024, **tls) as websocket:
+    async with contextlib.AsyncExitStack() as stack:
+        websocket = await opened(stack, DirectConnect(websocket_url, additional_headers=headers,
+                                                      max_size=16 * 1024 * 1024, **tls))
         await follow(websocket, seconds)
+
+
+async def opened(stack, subscription):
+    """A subscription that does not open fails as an HTTP request to the service fails: refused with its status by the
+    service, otherwise unreachable, also when no valid answer arrives or a proxy fails. Failures after it opened keep
+    their own handling."""
+    try:
+        return await stack.enter_async_context(subscription)
+    except InvalidStatus as refusal:
+        raise service_error(refusal.response) from None
+    except (OSError, asyncio.TimeoutError, InvalidHandshake) as failure:
+        raise httpx.ConnectError('subscription did not open') from failure
 
 
 async def follow(websocket, seconds):
@@ -955,12 +969,23 @@ def note_outage(options, failure):
 
 
 def outage_cause(options, failure):
+    if certificate_not_trusted(failure):
+        return 'the certificate of the channel service at ' + options.url + ' is not trusted'
     if isinstance(failure, httpx.HTTPStatusError):
         return ('refused by the channel service at ' + options.url + ' with HTTP status '
                 + str(failure.response.status_code))
     if isinstance(failure, httpx.HTTPError):
         return 'no answer from the channel service at ' + options.url
     return 'the receiver cannot read its key or state'
+
+
+def certificate_not_trusted(failure):
+    """Whether certificate verification failed anywhere in FAILURE's cause or context chain."""
+    chain = []
+    while failure is not None and all(failure is not link for link in chain):
+        chain.append(failure)
+        failure = failure.__cause__ or failure.__context__
+    return any(isinstance(link, ssl.SSLCertVerificationError) for link in chain)
 
 
 def outage_due(outage):
@@ -1412,8 +1437,9 @@ def main():
     except httpx.HTTPStatusError as error:
         print('channel client failed: ' + ('unauthorized401' if error.response.status_code == 401 else 'HTTP ' + str(error.response.status_code)), file=sys.stderr)
         sys.exit(1)
-    except httpx.TransportError:
-        print('channel client failed: service_unreachable url=' + options.url, file=sys.stderr)
+    except httpx.TransportError as error:
+        cause = ' cause=certificate_not_trusted' if certificate_not_trusted(error) else ''
+        print('channel client failed: service_unreachable url=' + options.url + cause, file=sys.stderr)
         sys.exit(1)
     except ValueError as error:
         safe = str(error)

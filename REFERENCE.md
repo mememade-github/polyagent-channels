@@ -154,7 +154,10 @@ plaintext HTTP a proxy can read the key:
 Every command, `listen` included, checks an `https` service's certificate
 against the certificate authorities in the client archive, not the system's.
 `SSL_CERT_FILE`, else `SSL_CERT_DIR`, in the client's environment names the
-authorities it uses instead.
+authorities it uses instead. A command that does not trust the certificate
+fails with `service_unreachable url=<address> cause=certificate_not_trusted`,
+and a receiver gives the untrusted certificate as its outage cause: set
+`SSL_CERT_FILE` to a file holding the authority that signed the certificate.
 
 **Find and check the address.** After a change, run
 `docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml up -d`.
@@ -685,7 +688,9 @@ for direct use.
 `status` reports service access separately from reception. Its `url` field shows
 the configured service address. If the service cannot be reached, the command
 prints `service_unreachable url=<address>` to stderr instead of returning status
-JSON, so the address is visible even when the service is down.
+JSON, so the address is visible even when the service is down. A trailing
+`cause=certificate_not_trusted` means the client does not trust the service's
+certificate; [Network exposure](#network-exposure) says what to set.
 
 Follow the returned `next_action`:
 

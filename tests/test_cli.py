@@ -25,6 +25,10 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
+from websockets.datastructures import Headers
+from websockets.exceptions import InvalidStatus
+from websockets.http11 import Response
+
 from polyagent_channels import cli, exchange, membership, setup, stdio_tools
 from polyagent_channels.client_config import apply_config
 
@@ -327,19 +331,90 @@ class SilentSubscription:
         await asyncio.Event().wait()
 
 
-@pytest.mark.parametrize('timeout', ['0', '30'])
-def test_listener_fails_when_its_connection_does_not_open(monkeypatch, capsys, tmp_path, timeout):
+class RefusedOpening:
+    """websockets raises InvalidStatus when the opening handshake is answered with another status than 101."""
+
+    def __init__(self, status):
+        self.status = status
+
+    async def __aenter__(self):
+        raise InvalidStatus(Response(self.status, 'synthetic refusal', Headers()))
+
+    async def __aexit__(self, *exception):
+        pass
+
+
+def failed_command(monkeypatch, capsys, tmp_path, url, *command):
+    """Run the CLI with a synthetic key and return its exit status and stderr."""
     key = tmp_path / 'keys/channel.key'
     key.parent.mkdir(mode=0o700)
     key.write_text('synthetic-key')
     key.chmod(0o600)
-    monkeypatch.setattr(cli, 'DirectConnect', lambda *parameters, **settings: StalledOpening())
-    monkeypatch.setattr('sys.argv', ['channels', '--key-file', str(key), '--url', 'http://127.0.0.1:9',
-                                     'listen', 'general', '--timeout', timeout])
+    monkeypatch.setattr('sys.argv', ['channels', '--key-file', str(key), '--url', url, *command])
     with pytest.raises(SystemExit) as stopped:
         cli.main()
-    assert (stopped.value.code, capsys.readouterr().err) == (
-        1, 'channel client failed: check key permissions, input, state and service\n')
+    return stopped.value.code, capsys.readouterr().err
+
+
+@pytest.mark.parametrize('timeout', ['0', '30'])
+def test_listener_fails_when_its_connection_does_not_open(monkeypatch, capsys, tmp_path, timeout):
+    monkeypatch.setattr(cli, 'DirectConnect', lambda *parameters, **settings: StalledOpening())
+    assert failed_command(monkeypatch, capsys, tmp_path, 'http://127.0.0.1:9', 'listen', 'general', '--timeout', timeout) == (
+        1, 'channel client failed: service_unreachable url=http://127.0.0.1:9\n')
+
+
+@pytest.mark.parametrize('status, line', [(401, 'unauthorized401'), (502, 'HTTP 502')])
+def test_listener_reports_a_refused_opening_as_other_commands_do(monkeypatch, capsys, tmp_path, status, line):
+    monkeypatch.setattr(cli, 'DirectConnect', lambda *parameters, **settings: RefusedOpening(status))
+    assert failed_command(monkeypatch, capsys, tmp_path, 'http://127.0.0.1:9', 'listen', 'general') == (
+        1, 'channel client failed: ' + line + '\n')
+
+
+def closed_port():
+    with socket.create_server(('127.0.0.1', 0)) as listener:
+        return listener.getsockname()[1]
+
+
+def answering_server(answer):
+    """A listener on 127.0.0.1 that reads each request, sends ANSWER (possibly nothing) and closes the connection."""
+    listener = socket.create_server(('127.0.0.1', 0))
+    def serve():
+        with contextlib.suppress(OSError):
+            while True:
+                connection = listener.accept()[0]
+                with connection:
+                    connection.recv(65536)
+                    connection.sendall(answer)
+    threading.Thread(target=serve, daemon=True).start()
+    return listener
+
+
+ALL_COMMANDS = [['status'], ['publish', 'general', '--text', 'synthetic'], ['receive', 'general', '--timeout', '0'],
+                ['listen', 'general']]
+
+
+@pytest.mark.parametrize('command', ALL_COMMANDS)
+def test_an_endpoint_that_closes_without_an_answer_is_unreachable(monkeypatch, capsys, tmp_path, command):
+    with answering_server(b'') as listener:
+        url = 'http://127.0.0.1:' + str(listener.getsockname()[1])
+        result = failed_command(monkeypatch, capsys, tmp_path, url, '--session-id', 'synthetic-session', *command)
+    assert result == (1, 'channel client failed: service_unreachable url=' + url + '\n')
+
+
+@pytest.mark.parametrize('command', ALL_COMMANDS)
+def test_a_proxy_that_refuses_the_connection_is_unreachable(monkeypatch, capsys, tmp_path, command):
+    with answering_server(b'HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n') as listener:
+        monkeypatch.setenv('HTTPS_PROXY', 'http://127.0.0.1:' + str(listener.getsockname()[1]))
+        result = failed_command(monkeypatch, capsys, tmp_path, 'https://synthetic.invalid', '--session-id',
+                                'synthetic-session', *command)
+    assert result == (1, 'channel client failed: service_unreachable url=https://synthetic.invalid\n')
+
+
+@pytest.mark.parametrize('command', [['status'], ['listen', 'general']])
+def test_a_closed_port_names_no_certificate(monkeypatch, capsys, tmp_path, command):
+    url = 'http://127.0.0.1:' + str(closed_port())
+    assert failed_command(monkeypatch, capsys, tmp_path, url, *command) == (
+        1, 'channel client failed: service_unreachable url=' + url + '\n')
 
 
 @pytest.mark.parametrize('scheme, context', [('https', cli.tls_context), ('http', lambda: None)])
@@ -1941,6 +2016,14 @@ def test_self_signed_server_is_refused(tmp_path, fresh_tls_context):
     with (self_signed_server(tmp_path) as listener, cli.http_client(timeout=5) as client,
           pytest.raises(httpx.ConnectError, match='CERTIFICATE_VERIFY_FAILED')):
         client.get('https://127.0.0.1:' + str(listener.getsockname()[1]) + '/status')
+
+
+@pytest.mark.parametrize('command', [['status'], ['listen', 'general']])
+def test_an_untrusted_certificate_is_named_as_the_cause(monkeypatch, capsys, tmp_path, fresh_tls_context, command):
+    with self_signed_server(tmp_path) as listener:
+        url = 'https://127.0.0.1:' + str(listener.getsockname()[1])
+        result = failed_command(monkeypatch, capsys, tmp_path, url, *command)
+    assert result == (1, 'channel client failed: service_unreachable url=' + url + ' cause=certificate_not_trusted\n')
 
 
 def test_session_context_opens_no_connection(monkeypatch, capsys):

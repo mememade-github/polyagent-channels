@@ -6,6 +6,7 @@ import json
 import os
 import signal
 import socket
+import ssl
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -1001,6 +1002,13 @@ def test_receiver_started_by_hand_reports_once_per_outage_and_keeps_retries(tmp_
 
 
 NO_ANSWER = httpx.ConnectError('synthetic-sensitive-detail')
+
+
+def untrusted_certificate():
+    """httpx reports a failed certificate check as a ConnectError raised from the ssl error."""
+    failure = httpx.ConnectError('synthetic-sensitive-detail')
+    failure.__cause__ = ssl.SSLCertVerificationError('synthetic-sensitive-detail')
+    return failure
 NOTICE_CYCLES = cli.OUTAGE_NOTICE_SECONDS // cli.ERROR_RETRY_SECONDS + 1
 
 
@@ -1047,7 +1055,8 @@ def test_hook_receiver_tells_its_session_once_when_it_cannot_listen(outage, caps
 @pytest.mark.parametrize('failure, cause', [
     (httpx.HTTPStatusError('synthetic', request=httpx.Request('GET', 'http://synthetic-service'), response=httpx.Response(503)),
      'refused by the channel service at http://synthetic-service with HTTP status 503'),
-    (ValueError('key_missing: synthetic-path'), 'the receiver cannot read its key or state')])
+    (ValueError('key_missing: synthetic-path'), 'the receiver cannot read its key or state'),
+    (untrusted_certificate(), 'the certificate of the channel service at http://synthetic-service is not trusted')])
 def test_outage_notice_names_the_cause(outage, capsys, failure, cause):
     assert (outage('hook', [failure] * NOTICE_CYCLES)[0], capsys.readouterr().err.strip()) == (2, told(cause))
 
