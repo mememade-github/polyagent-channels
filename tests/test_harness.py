@@ -685,7 +685,7 @@ def test_client_run_from_the_archive_creates_no_file_in_the_temporary_directory(
     key.write_text('synthetic-key\n')
     key.chmod(0o600)
     environment = {name: value for name, value in os.environ.items()
-                   if not name.startswith(('CHANNEL_', 'PYTHON', 'SSL_CERT_'))}
+                   if not name.startswith(('CHANNEL_', 'PYTHON'))}
     with socket.create_server(('127.0.0.1', 0)) as silent:
         silent.settimeout(15)
         client = subprocess.Popen([sys.executable, str(artifact), '--url', 'https://127.0.0.1:' + str(silent.getsockname()[1]),

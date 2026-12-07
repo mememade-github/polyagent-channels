@@ -214,10 +214,9 @@ def channel_address(options):
 
 @functools.cache
 def tls_context():
-    """One context per process, with httpx's certificates and settings. Run from the client archive, httpx's default
-    has certifi extract its bundle to a temporary file, so the bundle text is loaded from memory instead."""
-    if os.environ.get('SSL_CERT_FILE') or os.environ.get('SSL_CERT_DIR'):
-        return httpx.create_ssl_context()
+    """One context per process, trusting only the public authorities in the client archive, with httpx's settings.
+    Run from the client archive, httpx's default has certifi extract its bundle to a temporary file, so the bundle
+    text is loaded from memory instead."""
     return ssl.create_default_context(cadata=certifi.contents())
 
 

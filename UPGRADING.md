@@ -8,11 +8,13 @@ file lists only what a release needs beyond that procedure.
 
 ### Upgrading from 0.4.7 or earlier
 
-From 0.4.8, `listen` checks an `https` service's certificate against the
-same authorities as every other command ([Network exposure](REFERENCE.md#network-exposure)).
-If `listen` reached your service only because the system holds its certificate
-authority, set `SSL_CERT_FILE` to a file holding that authority in the
-client's environment, then [update each client](REFERENCE.md#updating-a-client).
+If an installation set `SSL_CERT_FILE` or `SSL_CERT_DIR` for the client, or its
+`listen` passed only because the system store held the service's certificate
+authority: from 0.4.8 neither affects the check of the service's certificate. Every command checks the
+certificate against the public authorities in the client archive only
+([Network exposure](REFERENCE.md#network-exposure)), so such a service needs a
+valid certificate from a public authority, or the clients use its direct
+`http` address on a trusted network.
 
 [Update each Codex client](REFERENCE.md#updating-a-client) whose environment
 sets a proxy. Until then Codex passes its tools and receiver none of the proxy

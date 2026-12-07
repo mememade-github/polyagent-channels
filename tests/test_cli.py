@@ -5,7 +5,6 @@ import io
 import ipaddress
 import json
 import shlex
-import shutil
 import socket
 import ssl
 import time
@@ -1919,39 +1918,9 @@ def test_publish_tool_recipient_guidance_matches_announced_topic_peer(connection
             session.messages[-1]['session_id'], session.messages[-1]['text']) == (True, 'peer', 'native-self', 'hello')
 
 
-# Builds clients after the CA file read by the first one is gone, as a receiver does once the file that the client
-# archive's certifi extracted to the temporary folder is removed. The unsent scheme fails each request before any
-# connection, after its client was built.
-CA_FILE_REMOVAL = """
-import os
-from types import SimpleNamespace
-from polyagent_channels import cli
-options = SimpleNamespace(url='unsent://synthetic', channel='general')
-cli.exchange_client(options, 'synthetic-key')
-bundle = os.environ['SSL_CERT_FILE']
-os.remove(bundle)
-cli.exchange_client(options, 'synthetic-key')
-cli.service_cursor(options, 'synthetic-key')
-"""
-
-
-def test_clients_construct_after_the_ca_file_is_removed(monkeypatch, tmp_path):
-    installed = certifi.where()
-    bundle = tmp_path / 'cacert.pem'
-    shutil.copyfile(installed, bundle)
-    monkeypatch.setenv('SSL_CERT_FILE', str(bundle))
-    monkeypatch.setenv('PYTHONDONTWRITEBYTECODE', '1')
-    result = subprocess.run([sys.executable, '-c', CA_FILE_REMOVAL], capture_output=True, text=True, timeout=15)
-    errors = result.stderr
-    failure = errors.splitlines()[-1]
-    assert failure.startswith('httpx.UnsupportedProtocol')
-
-
 @pytest.fixture
-def fresh_tls_context(monkeypatch):
-    """A process without CA settings in its environment, before its first client."""
-    for name in ('SSL_CERT_FILE', 'SSL_CERT_DIR'):
-        monkeypatch.delenv(name, raising=False)
+def fresh_tls_context():
+    """A process before its first client."""
     cli.tls_context.cache_clear()
     yield
     cli.tls_context.cache_clear()
@@ -1967,6 +1936,9 @@ def refuse_bundle_file():
 
 
 def test_tls_context_loads_httpx_certificates_from_memory(monkeypatch, fresh_tls_context):
+    # httpx's default context follows these variables; the expectation is its context without them.
+    for name in ('SSL_CERT_FILE', 'SSL_CERT_DIR'):
+        monkeypatch.delenv(name, raising=False)
     expected = tls_settings(httpx.create_ssl_context())
     monkeypatch.setattr(certifi, 'where', refuse_bundle_file)
     assert tls_settings(cli.tls_context()) == expected
@@ -1974,20 +1946,6 @@ def test_tls_context_loads_httpx_certificates_from_memory(monkeypatch, fresh_tls
 
 def test_one_tls_context_serves_the_whole_process(fresh_tls_context):
     assert cli.tls_context() is cli.tls_context()
-
-
-def refuse_bundle_text():
-    pytest.fail('a configured CA location replaces the bundle')
-
-
-@pytest.mark.parametrize('variable', ['SSL_CERT_FILE', 'SSL_CERT_DIR'])
-def test_tls_context_follows_a_configured_ca_location_as_httpx_does(monkeypatch, tmp_path, fresh_tls_context, variable):
-    first = certifi.contents().split('-----END CERTIFICATE-----')[0] + '-----END CERTIFICATE-----\n'
-    (tmp_path / 'ca.pem').write_text(first)
-    monkeypatch.setenv(variable, str(tmp_path / 'ca.pem' if variable == 'SSL_CERT_FILE' else tmp_path))
-    expected = tls_settings(httpx.create_ssl_context())
-    monkeypatch.setattr(certifi, 'contents', refuse_bundle_text)
-    assert tls_settings(cli.tls_context()) == expected
 
 
 def self_signed_server(directory):
@@ -2024,6 +1982,29 @@ def test_an_untrusted_certificate_is_named_as_the_cause(monkeypatch, capsys, tmp
         url = 'https://127.0.0.1:' + str(listener.getsockname()[1])
         result = failed_command(monkeypatch, capsys, tmp_path, url, *command)
     assert result == (1, 'channel client failed: service_unreachable url=' + url + ' cause=certificate_not_trusted\n')
+
+
+@pytest.mark.parametrize('variable', ['SSL_CERT_FILE', 'SSL_CERT_DIR'])
+@pytest.mark.parametrize('command', [['status'], ['listen', 'general']])
+def test_no_environment_setting_trusts_another_authority(monkeypatch, capsys, tmp_path, fresh_tls_context, variable,
+                                                         command):
+    """The self-signed certificate is its own authority; naming it in the environment changes nothing."""
+    with self_signed_server(tmp_path) as listener:
+        authority = tmp_path / 'authority'
+        authority.mkdir()
+        authority.joinpath('server.pem').write_bytes((tmp_path / 'server.pem').read_bytes())
+        subprocess.run(['openssl', 'rehash', str(authority)], check=True, capture_output=True)
+        monkeypatch.setenv(variable, str(authority / 'server.pem' if variable == 'SSL_CERT_FILE' else authority))
+        url = 'https://127.0.0.1:' + str(listener.getsockname()[1])
+        result = failed_command(monkeypatch, capsys, tmp_path, url, *command)
+    assert result == (1, 'channel client failed: service_unreachable url=' + url + ' cause=certificate_not_trusted\n')
+
+
+@pytest.mark.parametrize('variable', ['SSL_CERT_FILE', 'SSL_CERT_DIR'])
+def test_a_missing_authority_location_keeps_the_archive_authorities(monkeypatch, tmp_path, fresh_tls_context, variable):
+    monkeypatch.setenv(variable, str(tmp_path / 'missing'))
+    expected = tls_settings(ssl.create_default_context(cadata=certifi.contents()))
+    assert tls_settings(cli.tls_context()) == expected
 
 
 def test_session_context_opens_no_connection(monkeypatch, capsys):

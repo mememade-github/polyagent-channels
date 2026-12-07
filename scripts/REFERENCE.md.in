@@ -144,13 +144,17 @@ plaintext HTTP a proxy can read the key:
   `HTTP_PROXY`, and honors `NO_PROXY`. It ignores `ALL_PROXY`.
 - SOCKS proxies are not supported; a SOCKS setting makes the client fail.
 
-Every command, `listen` included, checks an `https` service's certificate
-against the certificate authorities in the client archive, not the system's.
-`SSL_CERT_FILE`, else `SSL_CERT_DIR`, in the client's environment names the
-authorities it uses instead. A command that does not trust the certificate
-fails with `service_unreachable url=<address> cause=certificate_not_trusted`,
-and a receiver gives the untrusted certificate as its outage cause: set
-`SSL_CERT_FILE` to a file holding the authority that signed the certificate.
+Every command, `listen` included, and every receiver checks an `https`
+service's certificate against the public certificate authorities in the client
+archive only; no setting, system store or environment variable changes that
+list. A certificate it refuses (from an authority outside that list, expired,
+or issued for another name) makes a command fail with
+`service_unreachable url=<address> cause=certificate_not_trusted`, and a
+receiver gives the untrusted certificate as its outage cause. The remedy is on
+the service's side: a valid certificate from a public authority for the
+address's name, or the direct `http` address on a trusted network. The same
+cause, with the service's address, can also come from a forward proxy reached
+over TLS; see [Known limits](PROJECT.md#known-limits).
 
 **Find and check the address.** After a change, run
 `docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml up -d`.
@@ -605,7 +609,7 @@ the configured service address. If the service cannot be reached, the command
 prints `service_unreachable url=<address>` to stderr instead of returning status
 JSON, so the address is visible even when the service is down. A trailing
 `cause=certificate_not_trusted` means the client does not trust the service's
-certificate; [Network exposure](#network-exposure) says what to set.
+certificate; [Network exposure](#network-exposure) says what it covers and the remedy.
 
 Follow the returned `next_action`:
 
