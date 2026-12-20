@@ -50,6 +50,7 @@ UNINSTALL_NOTICE = ('Open sessions stop listening after their current receive or
                     'unconfirmed: reinstalling and resuming that session continues them.')
 NATIVE_BINDING_PATHS = {'claude': '.claude/settings.local.json', 'codex': '.codex/config.toml',
                         'agy': agy_config.MCP_PATH}
+ROOT_FILE_MODES = {'config.json': 0o600, 'harness.pyz': 0o600, 'bin/channels': 0o700}
 LEGACY_CODEX_HOOKS = '.codex/hooks.json'
 CLAUDE_EVENTS = ('SessionStart', 'Stop', 'SessionEnd')
 SESSION_CONTEXT_COMMAND = 'session-context'
@@ -545,25 +546,34 @@ def invalid_binding(record, mismatch):
 def hook_binding_status(root, project, client):
     """Inspect this project/client's installation record and native binding without changing either."""
     record = binding_record(root, project, client)
-    path = Path(record['path'])
-    result = {**record, 'status': 'hook_missing', 'reason': 'project_client_not_installed'}
     try:
-        canonical_path(path)
-        bindings = recorded_bindings(manifest_data(root), project, client)
-        if not bindings:
-            return result
-        if [{key: item.get(key) for key in record} for item in bindings] != [record]:
-            return {**result, 'status': 'hook_invalid', 'reason': 'manifest_binding_mismatch'}
-        if not path.is_file():
-            return {**result, 'reason': 'binding_file_missing'}
-        mismatch = BINDING_MISMATCH[client](path, root)
-        if mismatch:
-            return invalid_binding(record, mismatch)
-        if managed_wrapper_root(root / 'bin/channels') != str(root):
-            return {**result, 'status': 'hook_invalid', 'reason': 'wrapper_mismatch'}
+        manifest = manifest_data(root)
+        bindings = recorded_bindings(manifest, project, client)
+        return inspect_binding(root, record, bindings)
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        return {**result, 'status': 'hook_invalid', 'reason': 'binding_unreadable_or_invalid'}
+        return {**record, 'status': 'hook_invalid', 'reason': 'binding_unreadable_or_invalid'}
+
+
+def inspect_binding(root, record, bindings):
+    path = canonical_path(record['path'])
+    result = {**record, 'status': 'hook_missing', 'reason': 'project_client_not_installed'}
+    if not bindings:
+        return result
+    if len(bindings) != 1 or not binding_record_matches(bindings[0], record):
+        return {**result, 'status': 'hook_invalid', 'reason': 'manifest_binding_mismatch'}
+    if not path.is_file():
+        return {**result, 'reason': 'binding_file_missing'}
+    check = BINDING_MISMATCH[record['client']]
+    mismatch = check(path, root)
+    if mismatch:
+        return invalid_binding(record, mismatch)
+    if managed_wrapper_root(root / 'bin/channels') != str(root):
+        return {**result, 'status': 'hook_invalid', 'reason': 'wrapper_mismatch'}
     return {**result, 'status': 'installed', 'reason': None}
+
+
+def binding_record_matches(recorded, expected):
+    return {key: recorded.get(key) for key in expected} == expected
 
 
 def execute(options):
@@ -690,47 +700,90 @@ def protected_key(path):
 def installation_matches(options, root, project):
     """Reuse an unchanged installation without interrupting shared CLI users."""
     try:
-        source = canonical_path(sys.argv[0])
-        if source.suffix != '.pyz' or not archive_owned(source):
-            return False
-        wrapper = root / 'bin/channels'
-        files = {'harness.pyz': (source.read_bytes(), 0o600),
-                 'config.json': (config_content(service_url(options.url)), 0o600),
-                 'bin/channels': (wrapper_content(Path(os.path.abspath(sys.executable)), root), 0o700)}
-        for name, (body, mode) in files.items():
-            path = canonical_path(root / name)
-            if not path.is_file() or path.read_bytes() != body or stat.S_IMODE(path.stat().st_mode) != mode:
-                return False
-        if hook_binding_status(root, project, options.client)['status'] != 'installed':
-            return False
-        if options.client == 'codex':
-            binding = native_binding(project, options.client)
-            if codex_config(binding, wrapper)[0] != binding.read_bytes():
-                return False
-        if options.client == 'claude' and claude_tool_registration(project, wrapper) != 'owned':
-            return False
-        manifest = manifest_data(root)
-        if manifest['files'] != {name: digest(body) for name, (body, _) in files.items()}:
-            return False
-        client = options.client
-        recorded = next(iter(recorded_bindings(manifest, project, client)), None)
-        if recorded is None:
-            return False
-        if client == 'agy' and not agy_config.record_matches(recorded, wrapper):
-            return False
-        name = options.name
-        if name is not None and recorded.get('name') != name:
-            return False
-        key = canonical_path(root / '.env/channel.key')
-        if stat.S_IMODE(key.parent.stat().st_mode) != 0o700:
-            return False
-        if options.key_file and (not key.is_file() or protected_key(key) != protected_key(options.key_file)):
-            return False
-        if key.exists():
-            protected_key(key)
-        return True
-    except (OSError, ValueError, TypeError, KeyError):
+        return installation_state_matches(options, root, project)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return False
+
+
+def installation_state_matches(options, root, project):
+    manifest = manifest_data(root)
+    if not root_installation_matches(root, options.url, manifest):
+        return False
+    client = options.client
+    record = binding_record(root, project, client)
+    bindings = recorded_bindings(manifest, project, client)
+    inspection = inspect_binding(root, record, bindings)
+    if inspection['status'] != 'installed':
+        return False
+    binding = bindings[0]
+    if options.name is not None and binding.get('name') != options.name:
+        return False
+    matches = CLIENT_INSTALLATION_MATCHERS[client]
+    return matches(binding, root / 'bin/channels') and key_matches(root, options.key_file)
+
+
+def claude_installation_matches(binding, wrapper):
+    project = Path(binding['project'])
+    return claude_tool_registration(project, wrapper) == 'owned'
+
+
+def codex_installation_matches(binding, wrapper):
+    path = Path(binding['path'])
+    updated, _ = codex_config(path, wrapper)
+    return updated == path.read_bytes()
+
+
+CLIENT_INSTALLATION_MATCHERS = {
+    'claude': claude_installation_matches,
+    'codex': codex_installation_matches,
+    'agy': agy_config.record_matches,
+}
+
+
+def key_matches(root, key_file):
+    key = canonical_path(root / '.env/channel.key')
+    directory = key.parent
+    details = directory.stat()
+    if stat.S_IMODE(details.st_mode) != 0o700:
+        return False
+    if key_file:
+        return key.is_file() and protected_key(key) == protected_key(key_file)
+    if key.exists():
+        protected_key(key)
+    return True
+
+
+def root_installation_matches(root, url, manifest):
+    source = canonical_path(sys.argv[0])
+    if source.suffix != '.pyz' or not archive_owned(source):
+        return False
+    files = expected_root_files(source, root, url)
+    if manifest['files'] != {name: digest(body) for name, body in files.items()}:
+        return False
+    return all(root_file_matches(root / name, body, ROOT_FILE_MODES[name]) for name, body in files.items())
+
+
+def expected_root_files(source, root, url):
+    executable = sys.executable
+    interpreter = Path(os.path.abspath(executable))
+    return {
+        'config.json': config_content(service_url(url)),
+        'bin/channels': wrapper_content(interpreter, root),
+        'harness.pyz': source.read_bytes(),
+    }
+
+
+def root_file_matches(path, body, mode):
+    canonical = canonical_path(path)
+    details = canonical.stat()
+    file_mode = details.st_mode
+    if not stat.S_ISREG(file_mode):
+        return False
+    if stat.S_IMODE(file_mode) != mode:
+        return False
+    if details.st_size != len(body):
+        return False
+    return canonical.read_bytes() == body
 
 
 def install(options, root, project, git_binding=None, program=None, filter_notice=''):
@@ -850,9 +903,8 @@ def install_files(root, manifest, files, key_bytes):
     key.parent.chmod(0o700)
     if key_bytes is not None and not key.exists():
         atomic_write(key, key_bytes, 0o600)
-    modes = {'bin/channels': 0o700}
     for name, body in files.items():
-        atomic_write(root / name, body, modes.get(name, 0o600))
+        atomic_write(root / name, body, ROOT_FILE_MODES[name])
         manifest['files'][name] = digest(body)
 
 
