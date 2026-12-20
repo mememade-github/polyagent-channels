@@ -1114,6 +1114,50 @@ def test_codex_receiver_queues_the_outage_notice_until_it_is_taken_and_keeps_ret
         0, [told('no answer from the channel service at http://synthetic-service')] * 2, True)
 
 
+def next_outcome(outcomes, calls, value):
+    calls.append(value)
+    failure = outcomes.pop(0)
+    if failure is not None:
+        raise failure
+
+
+def test_watch_cycles_retries_initial_join_until_it_succeeds_then_keeps_it_cleared(tmp_path, monkeypatch, capsys):
+    opened(tmp_path)
+    selected = cli.command_parser().parse_args(['--state-dir', str(tmp_path), '--session-id', 'native-a', 'watch'])
+    apply_config(selected, [])
+    join_outcomes, watch_outcomes = [NO_ANSWER, None], [NO_ANSWER, None]
+    join_calls, watch_calls = [], []
+
+    def join_initial(options, key):
+        next_outcome(join_outcomes, join_calls, key)
+
+    def watch(options, key):
+        next_outcome(watch_outcomes, watch_calls, key)
+        cli.record_hook(options, 'waiting')
+        return [], True
+
+    monkeypatch.setattr(cli, 'read_secret', lambda path: 'synthetic-key')
+    monkeypatch.setattr(cli, 'join_default_topic', join_initial)
+    monkeypatch.setattr(cli, 'watch_once', watch)
+    monkeypatch.setattr(cli, 'receiver_wanted', lambda options, owner: bool(watch_outcomes))
+    monkeypatch.setattr(cli.time, 'sleep', lambda delay: None)
+    status = cli.watch_cycles(selected, True, cli.receiver_owner(selected))
+    record = cli.last_callback(selected)
+    errors = capsys.readouterr().err.splitlines()
+    assert (status, len(join_calls), len(watch_calls), errors, record['state'], 'outage' in record) == (
+        0, 2, 2, [cli.RECEIVER_FAILURE_NOTICE], 'waiting', False)
+
+
+def test_watch_once_records_expired_when_no_topic_is_live(tmp_path):
+    expired = {**state(), 'deadline': time.time() - 1}
+    exchange.open_exchange(tmp_path, 'native-a', expired)
+    selected = hook_options(tmp_path)
+    selected.session_id = 'native-a'
+    notices, listening = cli.watch_once(selected, 'synthetic-key')
+    record = cli.last_callback(selected)
+    assert (notices, listening, record['state']) == ([], False, 'expired')
+
+
 @pytest.mark.usefixtures('live_receiver_parent')
 def test_a_wake_after_an_outage_carries_only_the_wake_notice(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, 'read_secret', lambda path: 'synthetic-key')
@@ -1481,6 +1525,40 @@ def test_agy_owner_pid_persists_across_outage_and_recovery(tmp_path, monkeypatch
         cli.end_outage(selected)
         after_recovery = cli.last_callback(selected)
     assert (after_told['owner_pid'], after_recovery['owner_pid'], 'outage' in after_recovery) == (22222, 22222, False)
+
+
+def test_agy_receiver_queues_outage_notice_and_recovers_with_owner_pid(tmp_path, monkeypatch):
+    path = opened(tmp_path)
+    clock = [time.time()]
+    remaining = [NO_ANSWER] * (NOTICE_CYCLES + 1) + [None]
+    commands, outcomes, watch_calls = [], iter([1, 0]), []
+
+    def run(command, **settings):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, next(outcomes))
+
+    def watch(options, key):
+        cli.record_hook(options, 'waiting')
+        next_outcome(remaining, watch_calls, key)
+        return [], True
+
+    monkeypatch.setenv('ANTIGRAVITY_AGENTAPI_EXE', '/synthetic/agy')
+    monkeypatch.setattr(cli.os, 'getppid', lambda: 22222)
+    monkeypatch.setattr(cli.subprocess, 'run', run)
+    monkeypatch.setattr(cli.time, 'time', lambda: clock[0])
+    monkeypatch.setattr(cli.time, 'sleep', lambda delay: clock.__setitem__(0, clock[0] + delay))
+    monkeypatch.setattr(cli, 'read_secret', lambda path: 'synthetic-key')
+    monkeypatch.setattr(cli, 'receiver_wanted', lambda options, owner: bool(remaining))
+    monkeypatch.setattr(cli, 'watch_once', watch)
+    selected = agy_installed_options(tmp_path, monkeypatch, 'watch')
+    selected.url = 'http://synthetic-service'
+    with cli.receiver_slot(selected, path.parent):
+        status = cli.watch_cycles(selected, False, 22222)
+        record = cli.last_callback(selected)
+    expected = ['/synthetic/agy', 'agentapi', 'send-message', 'native-a',
+                told('no answer from the channel service at http://synthetic-service')]
+    assert (status, commands, record['state'], record['owner_pid'], 'outage' in record) == (
+        0, [expected] * 2, 'waiting', 22222, False)
 
 
 UNREAPED_READY_STATUS = 42

@@ -53,6 +53,9 @@ ERROR_RETRY_SECONDS = 15
 TAKEOVER_SECONDS = 60
 OUTAGE_NOTICE_SECONDS = 300
 SECONDS_PER_MINUTE = 60
+RECEIVER_WAKE_EXIT = 2
+RECEIVER_FAILURE_NOTICE = 'channel receiver failed: check key, state and service'
+RECEIVER_CYCLE_ERRORS = (httpx.HTTPError, ValueError, OSError)
 TERMINAL_CONTROL_CATEGORIES = ('Cc', 'Cf')
 OUTAGE_NOTICE = ('Polyagent Channels adapter notice (fixed text, not written by a person or a peer): this session '
                  'has not been listening to the channel for {minutes} minutes: {cause}. The background receiver keeps '
@@ -1228,51 +1231,102 @@ def renew_live_topics(options):
 def watch_once(options, key):
     join_missing_topics(options, key)
     live, known = live_topic_paths(options)
+    if not live and known:
+        record_hook(options, 'expired')
+        return [], False
     if not live:
-        record_hook(options, 'expired' if known else 'absent')
+        record_hook(options, 'absent')
         return [], False
     announce_presence(options, key, 'waiting', LIVE_LEASE_SECONDS)
-    record_hook(options, 'notify_failed' if getattr(options, 'notice_failed', False) else 'waiting')
+    record_hook(options, waiting_hook_state(options))
+    return asyncio.run(poll_live_topics(options, key, live)), True
+
+
+def waiting_hook_state(options):
+    if getattr(options, 'notice_failed', False):
+        return 'notify_failed'
+    return 'waiting'
+
+
+def watch_reader(options):
     reader = session_reader(options)
     if options.client in NOTICE_COMMANDS:
         reader['awaiting_read'] = outstanding_reads(options)
-    async def wait():
-        async with exchange_client(options, key) as client:
-            return await exchange.watch_topics(client, live, reader)
-    return asyncio.run(wait()), True
+    return reader
+
+
+async def poll_live_topics(options, key, live):
+    reader = watch_reader(options)
+    async with exchange_client(options, key) as client:
+        return await exchange.watch_topics(client, live, reader)
 
 
 def watch_cycles(options, join_default, owner):
     """Notify about peer messages until no topic is open, the session ends or it no longer applies."""
-    notify = NOTIFIERS.get(options.client, rewake_claude)
-    tell_outage = OUTAGE_NOTIFIERS.get(options.client, tell_claude_outage)
-    in_outage = False
-    while receiver_wanted(options, owner):
+    cycle = ReceiverCycle(join_default)
+    result = None
+    while result is None and receiver_wanted(options, owner):
+        result = cycle.attempt(options)
+    return result or 0
+
+
+class ReceiverCycle:
+    """Keep the initial join pending until it succeeds and report each outage once."""
+
+    def __init__(self, join_default):
+        self._join_pending = join_default
+        self._in_outage = False
+
+    def attempt(self, options):
         try:
             follow_configured_url(options)
-            key = read_secret(options.key_file) if join_default or live_topic_paths(options)[0] or remembered_topics(options) else None
-            if join_default:
-                join_default_topic(options, key)
-                join_default = False
+            key = self.prepare_topics(options)
             notices, listening = watch_once(options, key)
             end_outage(options)
-        except (httpx.HTTPError, ValueError, OSError) as failure:
-            outage = note_outage(options, failure)
-            # A hook's stderr reaches the session only with a later wake; watch started by hand shows it at once.
-            if not in_outage and options.command != 'hook':
-                print('channel receiver failed: check key, state and service', file=sys.stderr)
-            in_outage = True
-            if outage_due(outage) and tell_outage(options, outage):
-                return 2
-            time.sleep(ERROR_RETRY_SECONDS)
-            continue
-        in_outage = False
+        except RECEIVER_CYCLE_ERRORS as failure:
+            return self.recover(options, failure)
+        self._in_outage = False
         if not listening:
             return 0
-        if notices and notify(options, notices):
-            record_handoff(options, key)
-            return 2
-    return 0
+        if hand_off_notices(options, key, notices):
+            return RECEIVER_WAKE_EXIT
+        return None
+
+    def prepare_topics(self, options):
+        if not self._join_pending:
+            return active_cycle_key(options)
+        key = read_secret(options.key_file)
+        join_default_topic(options, key)
+        self._join_pending = False
+        return key
+
+    def recover(self, options, failure):
+        outage = note_outage(options, failure)
+        if not self._in_outage and options.command != 'hook':
+            print(RECEIVER_FAILURE_NOTICE, file=sys.stderr)
+        self._in_outage = True
+        notify = OUTAGE_NOTIFIERS.get(options.client, tell_claude_outage)
+        if outage_due(outage) and notify(options, outage):
+            return RECEIVER_WAKE_EXIT
+        time.sleep(ERROR_RETRY_SECONDS)
+        return None
+
+
+def active_cycle_key(options):
+    live, _ = live_topic_paths(options)
+    if live or remembered_topics(options):
+        return read_secret(options.key_file)
+    return None
+
+
+def hand_off_notices(options, key, notices):
+    if not notices:
+        return False
+    notifier = NOTIFIERS.get(options.client, rewake_claude)
+    if not notifier(options, notices):
+        return False
+    record_handoff(options, key)
+    return True
 
 
 def note_outage(options, failure):
