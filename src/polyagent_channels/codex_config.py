@@ -69,43 +69,104 @@ def codex_config(path, wrapper):
 
 def add_registration(content, path, wrapper, *, filtered=False):
     settings = parsed_toml(content, path)
-    block = codex_block(wrapper)
     match = owned_registration(content, wrapper, settings)
-    registered = match is not None
-    servers = settings.get('mcp_servers', {})
-    if not isinstance(servers, dict) or (not registered and 'channels' in servers):
-        server = servers.get('channels') if isinstance(servers, dict) else None
-        hint = missing_root_hint(server.get('command')) if isinstance(server, dict) else ''
-        raise SetupError('Another Codex channels server is configured in ' + str(path) + '; inspect it' + hint)
+    validate_registration_preflight(settings, match, path)
+    if filtered and match is not None and not is_filtered_block(match[1]):
+        content = without_registration(content, match)
+        match = None
+    if match is not None:
+        updated, created = update_owned_registration(content, match, wrapper, settings)
+        validate_registered_toml(updated, path, wrapper)
+        return updated, created
+    created = insertion_created(content, settings)
+    block = codex_block(wrapper)
+    if filtered:
+        block = filtered_block(block, created)
+    updated = insert_registration(content, block, created)
+    validate_registered_toml(updated, path, wrapper)
+    return updated, created
+
+
+def validate_registration_preflight(settings, match, path):
+    validate_channels_server(settings, match, path)
     delay = settings.get('thread_unload_delay_secs')
     if delay is not None and not is_immediate_unload(delay):
         raise SetupError('thread_unload_delay_secs in ' + str(path) + ' would keep a closed window running; set it to 0 or remove it')
-    if filtered and match is not None and not is_filtered_block(match[1]):
-        content = without_registration(content, match)
-        registered = False
-    ending = '\r\n' if '\r\n' in content and '\n' not in content.replace('\r\n', '') else '\n'
-    if registered:
-        _, _, ownership, ending = match
-        if delay is None and 'setting' not in ownership:
-            ownership = (*ownership, 'setting')
-        content = replace_registration(content, match, block, ownership=ownership)
-    created = [name for name, added in (('setting', delay is None),
-                                        ('newline', not registered and bool(content) and not content.endswith('\n'))) if added]
-    updated = (CODEX_SETTING.replace('\n', ending) if delay is None else '') + content
-    if not registered:
-        separator = '\n' if 'newline' in created else ''
-        registered_block = filtered_block(block, created) if filtered else block
-        updated += (separator + registered_block).replace('\n', ending)
+
+
+def validate_channels_server(settings, match, path):
+    servers = settings.get('mcp_servers', {})
+    if isinstance(servers, dict) and (match is not None or 'channels' not in servers):
+        return
+    hint = channels_command_hint(servers)
+    raise SetupError('Another Codex channels server is configured in ' + str(path) + '; inspect it' + hint)
+
+
+def channels_command_hint(servers):
+    if not isinstance(servers, dict):
+        return ''
+    server = servers.get('channels')
+    if not isinstance(server, dict):
+        return ''
+    return missing_root_hint(server.get('command'))
+
+
+def update_owned_registration(content, match, wrapper, settings):
+    _, _, ownership, ending = match
+    block = codex_block(wrapper)
+    if 'thread_unload_delay_secs' in settings:
+        return replace_registration(content, match, block, ownership=ownership), []
+    if 'setting' not in ownership:
+        ownership = (*ownership, 'setting')
+    updated = replace_registration(content, match, block, ownership=ownership)
+    return CODEX_SETTING.replace('\n', ending) + updated, ['setting']
+
+
+def insertion_created(content, settings):
+    created = []
+    if 'thread_unload_delay_secs' not in settings:
+        created.append('setting')
+    if content and not content.endswith('\n'):
+        created.append('newline')
+    return created
+
+
+def insert_registration(content, block, created):
+    ending = line_ending(content)
+    updated = content
+    if 'setting' in created:
+        updated = CODEX_SETTING.replace('\n', ending) + updated
+    if 'newline' in created:
+        block = '\n' + block
+    return updated + block.replace('\n', ending)
+
+
+def line_ending(content):
+    if '\r\n' in content and '\n' not in content.replace('\r\n', ''):
+        return '\r\n'
+    return '\n'
+
+
+def validate_registered_toml(updated, path, wrapper):
     try:
         result = tomllib.loads(updated)
     except tomllib.TOMLDecodeError:
         raise SetupError(f'Cannot extend mcp_servers in {path}; define MCP servers using regular tables '
                          'such as [mcp_servers.NAME]') from None
-    result_servers = result.get('mcp_servers', {})
-    server = result_servers.get('channels')
-    if not is_immediate_unload(result.get('thread_unload_delay_secs')) or not isinstance(server, dict) or server.get('command') != str(wrapper):
+    if not registered_toml_matches(result, wrapper):
         raise SetupError('Could not add the channels server to ' + str(path) + '; inspect it')
-    return updated, created
+
+
+def registered_toml_matches(result, wrapper):
+    if not is_immediate_unload(result.get('thread_unload_delay_secs')):
+        return False
+    servers = result.get('mcp_servers')
+    if not isinstance(servers, dict):
+        return False
+    server = servers.get('channels')
+    if not isinstance(server, dict):
+        return False
+    return server.get('command') == str(wrapper)
 
 
 def codex_config_removed(path, wrapper, created):
@@ -293,14 +354,11 @@ def filtered_config(path, wrapper, created):
     body = path.read_bytes()
     content = body.decode('utf-8')
     match = owned_registration(content, wrapper, created=created)
+    if match is not None and is_filtered_block(match[1]):
+        settings = parsed_toml(content, path)
+        updated, _ = update_owned_registration(content, match, wrapper, settings)
+        return updated.encode('utf-8')
     if match is not None:
-        if is_filtered_block(match[1]):
-            block = codex_block(wrapper)
-            if 'thread_unload_delay_secs' in parsed_toml(content, path):
-                return replace_registration(content, match, block).encode('utf-8')
-            _, _, ownership, ending = match
-            repaired = replace_registration(content, match, block, ownership=(*ownership, 'setting'))
-            return (CODEX_SETTING.replace('\n', ending) + repaired).encode('utf-8')
         content = without_registration(content, match)
     updated, _ = add_registration(content, path, wrapper, filtered=True)
     return updated.encode('utf-8')
