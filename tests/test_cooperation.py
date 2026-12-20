@@ -1872,27 +1872,43 @@ def retry_codex_queue(directory, monkeypatch, notices, during_sleep):
     selected = hook_options(directory, '--client', 'codex')
     selected.session_id = 'thread-under-test'
     selected.notice_failed = True
+    cli.outstanding_reads(selected)
     result = cli.queue_notice(selected, notices)
     return selected, result, calls, sleeps
 
 
-def test_confirmed_topic_during_retry_sleep_skips_retry_and_wakes_on_later_message(tmp_path, monkeypatch):
-    first, = due_notices(tmp_path, 'first')
-    marked = spy_mark_notified(monkeypatch)
+def confirm_during_retry(directory, monkeypatch):
+    first, = due_notices(directory, 'first')
     selected, result, calls, sleeps = retry_codex_queue(
-        tmp_path, monkeypatch, [first], lambda: confirm_topic(first['path'], '7-0'))
-    had_awaiting_read = hasattr(selected, 'awaiting_read')
+        directory, monkeypatch, [first], lambda: confirm_topic(first['path'], '7-0'))
+    return first, selected, result, calls, sleeps
+
+
+async def next_arrival(path, rows, reader):
+    async with client_for(rows) as client:
+        return await exchange.next_notice(client, path, reader, 0)
+
+
+def tracked_topics(options):
+    tracker = options.awaiting_read
+    return set(tracker.positions)
+
+
+def test_confirmed_topic_during_retry_sleep_skips_retry(tmp_path, monkeypatch):
+    marked = spy_mark_notified(monkeypatch)
+    _, selected, result, calls, sleeps = confirm_during_retry(tmp_path, monkeypatch)
+    tracked = tracked_topics(selected)
+    assert (result, len(calls), sleeps, selected.notice_failed, marked, tracked) == (
+        False, 1, [cli.ERROR_RETRY_SECONDS], False, [], set())
+
+
+def test_confirmed_topic_during_retry_sleep_wakes_on_later_message(tmp_path, monkeypatch):
+    first, selected, *_ = confirm_during_retry(tmp_path, monkeypatch)
     awaiting = cli.outstanding_reads(selected)
     reader = {**cli.session_reader(selected), 'awaiting_read': awaiting}
     rows = [{'id': '8-0', 'session_id': 'peer', 'conversation_id': 'first', 'text': 'later'}]
-
-    async def next_arrival():
-        async with client_for(rows) as client:
-            return await exchange.next_notice(client, first['path'], reader, 0)
-
-    later = asyncio.run(next_arrival())
-    assert (result, len(calls), sleeps, selected.notice_failed, marked, had_awaiting_read, later['through']) == (
-        False, 1, [cli.ERROR_RETRY_SECONDS], False, [], False, '8-0')
+    later = asyncio.run(next_arrival(first['path'], rows, reader))
+    assert later == {**first, 'through': '8-0'}
 
 
 def test_multi_topic_retry_names_and_records_only_the_remaining_unread_topic(tmp_path, monkeypatch):
@@ -1900,8 +1916,7 @@ def test_multi_topic_retry_names_and_records_only_the_remaining_unread_topic(tmp
     marked = spy_mark_notified(monkeypatch)
     selected, result, calls, sleeps = retry_codex_queue(
         tmp_path, monkeypatch, [first, second], lambda: confirm_topic(first['path'], '7-0'))
-    tracker = selected.awaiting_read
-    tracked = set(tracker.positions)
+    tracked = tracked_topics(selected)
     saved = exchange.read_state(second['path'])
     expected_calls = [
         cli.notice_text([first, second]),
@@ -1938,9 +1953,10 @@ def test_closed_topic_during_retry_sleep_skips_retry_without_error(tmp_path, mon
     target = {**TARGET, 'conversation_id': 'first'}
     selected, result, calls, sleeps = retry_codex_queue(
         tmp_path, monkeypatch, [first], lambda: exchange.close_exchange(tmp_path, 'thread-under-test', target))
-    assert (result, len(calls), sleeps, first['path'].exists(), marked, hasattr(selected, 'awaiting_read'),
+    tracked = tracked_topics(selected)
+    assert (result, len(calls), sleeps, first['path'].exists(), marked, tracked,
             selected.notice_failed) == (
-        False, 1, [cli.ERROR_RETRY_SECONDS], False, [], False, False)
+        False, 1, [cli.ERROR_RETRY_SECONDS], False, [], set(), False)
 
 
 def test_corrupted_topic_during_retry_sleep_raises_instead_of_settling(tmp_path, monkeypatch):
