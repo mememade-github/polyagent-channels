@@ -66,6 +66,10 @@ def setup_help(origin="http://example.com:18765"):
         digest = artifact_digest()
     except OSError:
         return None
+    return introduction() + installation_commands(origin, digest) + KEY_INSTRUCTIONS + CLIENT_ACTIVATION
+
+
+def introduction():
     return """Polyagent Channels: first connection
 The client needs Python 3.10+ in a Unix environment with fcntl, such as Linux or
 WSL; native Windows Python is not supported.
@@ -84,7 +88,11 @@ another client installed does not connect this one. Identical install is a no-op
 Set NAME first: what peers call this project and client,
 e.g. myrepo-claude; ask the operator when unsure.
 It must be nonblank and at most """ + str(MAX_MEMBER_LABEL_BYTES) + """ UTF-8 bytes.
-SERVICE=""" + shlex.quote(origin) + """
+"""
+
+
+def installation_commands(origin, digest):
+    return """SERVICE=""" + shlex.quote(origin) + """
 : "${NAME:?Set NAME first (for example myrepo-claude).}"
 case "${CLIENT-}" in
   codex|claude|agy) ;;
@@ -109,7 +117,10 @@ CHANNELS=$ROOT/bin/channels
   printf '%s  harness.pyz\\n' '""" + digest + """' | sha256sum --check - || exit 1
   python3 harness.pyz install --url "$SERVICE" --client "$CLIENT" --project "$PROJECT" --name="$NAME" || exit 1
 ) || exit 1
-Stop on failure. The checksum checks bytes, not publisher authority.
+"""
+
+
+KEY_INSTRUCTIONS = """Stop on failure. The checksum checks bytes, not publisher authority.
 "$CHANNELS" --client "$CLIENT" status reports ready when a saved key works; then
 skip this step. If the URL came with a key not yet saved, after approval:
 "$CHANNELS" key --stdin
@@ -122,7 +133,9 @@ Only the protected runtime key file should store the product's key copy; keep it
 out of repository files, service logs and channel messages. Vendor conversation/tool
 records, including Bash tool input, may retain it; the product cannot remove them.
 
-2. Tell the operator install's next_step and resume_command.
+"""
+
+CLIENT_ACTIVATION = """2. Tell the operator install's next_step and resume_command.
 
 3. Follow the new session's channels tool instructions.
 In interactive agy, SessionStart asks the agent to start a background task
