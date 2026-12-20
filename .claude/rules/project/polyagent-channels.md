@@ -17,19 +17,29 @@ Governance for any coding agent working in this repository. Claude Code loads th
 
 ## Context
 
-- Code and Compose definitions are the origin of behavior facts. The dependency order is executable definitions → shared run-time text → consuming run-time surfaces → operator documentation → entry-point documents. A summary never supplies evidence for its origin; links are navigation, not derivation.
-- `scripts/render_docs.py` derives the marked `reference` region in REFERENCE.md (configuration and command defaults, client procedures, agent policy, reception, protocol, storage limits and upgrade commands) and the `name` region in UPGRADING.md from package definitions and Compose defaults. `scripts/REFERENCE.md.in` holds the operator prose and substitutions for the first region; edit it instead of the rendered body. Regenerate from the repository root with `PYTHONPATH=src PYTHONDONTWRITEBYTECODE=1 python scripts/render_docs.py` in the test environment from [Verification](../../../REFERENCE.md#verification). `tests/test_documents.py` compares the committed documents with that output. Other documents link to these readable facts; source links beside them supply provenance.
-- The renderer also derives the [Shared paths table](../../../DEVCONTAINER-BASE.md#shared-paths) from `SHARED_PATHS` in [scripts/update_devcontainer_base.py](../../../scripts/update_devcontainer_base.py). Edit the mapping to change the row guidance.
-- Run-time owners: `harness.py` owns the executable first-connection and client-update procedure; `stdio_tools.py` owns agent instructions and tool descriptions; `cli.py` owns command option help and diagnostic actions; `setup.py` owns installation's client-specific next step and removal notice. `agy_config.py` owns the Antigravity project entries, their ownership checks and receiver command. `server.py` owns the HTTP, WebSocket and MCP protocol reference. Shared validation limits and defaults come from the code that enforces them. CLI notices and hints consume the policy text in `stdio_tools.py`; client surfaces consume the shared root, restart and transport guidance in `client_config.py`, and `/help` directs the operator to installation's result. Keep only what the reader needs at that moment; required repetition is imported or generated from its owner.
-- [REFERENCE.md](../../../REFERENCE.md) owns operator configuration, client lifecycle details, topic membership, reception mechanics, storage, recovery and verification. Within it, link to the owning section rather than repeat a fact. It links to the run-time owners for installation, agent response policy, tool schemas, diagnostics and protocol details.
-- [.devcontainer/.env.example](../../../.devcontainer/.env.example) is an override form, not another defaults reference; deployed defaults belong to [docker-compose.yml](../../../.devcontainer/docker-compose.yml), and explanations belong to REFERENCE.md. Python fallback defaults apply only outside Compose; do not present them as independent deployment defaults.
-- [UPGRADING.md](../../../UPGRADING.md) owns only release-specific actions beyond REFERENCE.md's upgrade procedure. [PROJECT.md](../../../PROJECT.md) owns known limitations and links to the version in [pyproject.toml](../../../pyproject.toml) and the operational owners. [README.md](../../../README.md) owns product scope, prerequisites, discovery and attribution; it links to those owners for procedures and limits.
-- This guide owns development rules: Core principles own the general knowledge and verification rules, Development owns scope and reporting, and the supplied code guide owns code rules. Repeated guide items link to their owning item; Specific guide conflicts owns only the named exceptions. Apply [Knowledge SoT/DAG](#core-principles) to every carrier, including this guide.
-- Layout: Python package in `src/polyagent_channels/`, tests in `tests/`, container files in `.devcontainer/`, installer build in `scripts/build_harness.py`.
-- The repository carries upstream shared governance, agent roles, skills, hooks and mirrors. This file owns the product-specific development guide.
-- For the container context in AGENTS.md, see the [DevContainer settings](../../../DEVCONTAINER-BASE.md#devcontainer-settings) for entrypoint-driven setup, `core.filemode` repair and mounts, [Compose definition](../../../DEVCONTAINER-BASE.md#compose-definition) for DNS, and [Base environment inputs](../../../DEVCONTAINER-BASE.md#base-environment-inputs) for optional nvm project Node, system Node and timezone.
-- The advisory gate summary in AGENTS.md describes the push gate; its REFERENCE §Hooks is the upstream section linked from [DevContainer lifecycle](../../../REFERENCE.md#devcontainer-lifecycle). See the Claude [pre-push](../../../.claude/hooks/pre-push-gate.sh) gate and its Codex [pre-push](../../../.codex/hooks/pre-push-gate.sh) counterpart.
-- Test commands and the opt-in real-Redis suite are in [REFERENCE.md § Verification](../../../REFERENCE.md#verification).
+- Code and Compose originate behavior facts from executable definitions through shared run-time text, consuming surfaces, operator docs and entry-point docs. Summaries never supply evidence for their origin. Links serve for navigation only.
+- `scripts/render_docs.py` derives `REFERENCE.md` (`reference`, using `scripts/REFERENCE.md.in`) and `UPGRADING.md` (`name`) from package and Compose defaults. It derives [Shared paths](../../../DEVCONTAINER-BASE.md#shared-paths) in `DEVCONTAINER-BASE.md` from `SHARED_PATHS` in `scripts/update_devcontainer_base.py` only. Edit those sources and regenerate from root with `PYTHONPATH=src PYTHONDONTWRITEBYTECODE=1 python scripts/render_docs.py` in the Verification environment. `tests/test_documents.py` checks committed files. Other docs link rendered facts, and source links give provenance.
+- Enforcing code owns shared validation limits and defaults. Keep only what readers need now, importing or generating required repetition.
+
+| Owner | Responsibility |
+| --- | --- |
+| `harness.py` | First-connection and update procedure. `/help` points to the install result. |
+| `stdio_tools.py` | Agent instructions and tool descriptions. CLI notices and hints use its policy. |
+| `cli.py` | Option help and diagnostic actions. |
+| `setup.py` | Client next step and removal notice. |
+| `agy_config.py` | Antigravity entries, ownership checks and receiver command. |
+| `server.py` | HTTP, WebSocket and MCP protocol. |
+| `client_config.py` | Shared root, restart and transport guidance for client surfaces. |
+| `REFERENCE.md` | Configuration, lifecycle, membership, reception, storage, recovery and verification. Link internally to owning sections and to run-time owners. |
+| `.devcontainer/.env.example` | Override form only. Deployed defaults live in `.devcontainer/docker-compose.yml` and explanations in `REFERENCE.md`. Python fallbacks apply outside Compose only and are never deployment defaults. |
+| `UPGRADING.md` | Release-specific actions beyond `REFERENCE.md` only. |
+| `PROJECT.md` | Known limits, [change guide](../../../PROJECT.md#change-guide), and links to `pyproject.toml` for version, operational owners, [map/AGENTS.md](../../../map/AGENTS.md) and [map/CONTEXT.md](../../../map/CONTEXT.md). |
+| `README.md` | Scope, prerequisites, discovery and attribution, linking owners for procedures and limits. |
+| This guide | Product rules. Repeated items link to their owner. Specific guide conflicts owns named exceptions only. Apply [Knowledge SoT/DAG](#core-principles) everywhere, including here. |
+
+- Upstream files hold shared governance, roles, skills, hooks and mirrors. For container setup in `AGENTS.md`, see [DEVCONTAINER-BASE.md](../../../DEVCONTAINER-BASE.md) (settings, Compose and base inputs).
+- The advisory gate in `AGENTS.md` describes the push gate. Its upstream `REFERENCE §Hooks` citation links from [DevContainer lifecycle](../../../REFERENCE.md#devcontainer-lifecycle). See the [Claude](../../../.claude/hooks/pre-push-gate.sh) and [Codex](../../../.codex/hooks/pre-push-gate.sh) push gates.
+- Test commands and the opt-in real-Redis suite live in [REFERENCE.md § Verification](../../../REFERENCE.md#verification), with tests under `tests/`.
 
 ## Development
 
