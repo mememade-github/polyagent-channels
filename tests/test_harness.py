@@ -2,6 +2,7 @@
 import argparse
 import concurrent.futures
 import fcntl
+from functools import partial
 import hashlib
 import json
 import os
@@ -320,6 +321,380 @@ def test_agy_ownership_survives_changed_tool_list_and_hook_timeout(artifact, tmp
     updated = invoke(artifact, action, *arguments, cwd=tmp_path)
     removed = invoke(artifact, 'uninstall', *arguments, cwd=tmp_path)
     assert (installed, updated.returncode, removed.returncode, (tmp_path / '.agents').exists()) == (0, 0, 0, False)
+
+
+def read_json_file(path):
+    content = path.read_text()
+    return json.loads(content)
+
+
+def read_file_bytes(path):
+    return path.read_bytes()
+
+
+def read_directory_bytes(directory):
+    entries = sorted(directory.iterdir())
+    return {entry.name: read_file_bytes(entry) for entry in entries}
+
+
+def output_status(result):
+    text = result.stdout
+    payload = json.loads(text)
+    return payload.get('status')
+
+
+def path_exists(path):
+    return path.exists()
+
+
+def agy_manifest_record(tmp_path):
+    manifest = read_json_file(tmp_path / 'root/install-manifest.json')
+    return [item for item in manifest['hooks'] if item['client'] == 'agy'][0]
+
+
+def write_agy_manifest_record(tmp_path, record):
+    path = tmp_path / 'root/install-manifest.json'
+    manifest = read_json_file(path)
+    others = [item for item in manifest['hooks'] if item['client'] != 'agy']
+    manifest['hooks'] = others + [record]
+    serialized = json.dumps(manifest, indent=2) + '\n'
+    path.write_text(serialized)
+
+
+def seed_agy_directory(tmp_path, files):
+    directory = tmp_path / '.agents'
+    directory.mkdir(exist_ok=True)
+    for name, content in files.items():
+        (directory / name).write_text(content)
+    return directory
+
+
+def read_agy_directory(tmp_path):
+    directory = tmp_path / '.agents'
+    if not directory.exists():
+        return None
+    entries = sorted(directory.iterdir())
+    return {entry.name: read_json_file(entry) for entry in entries}
+
+
+def checkpoint_write(write, after_file, seen, path, *arguments, **settings):
+    if path.name == 'install-manifest.json' and seen['written']:
+        raise OSError('synthetic checkpoint failure')
+    result = write(path, *arguments, **settings)
+    if path.name == after_file:
+        seen['written'] = True
+    return result
+
+
+def interrupt_agy_after_write(artifact, tmp_path, monkeypatch, after_file):
+    write = setup.atomic_write
+    seen = {'written': False}
+    monkeypatch.setattr(setup, 'atomic_write', partial(checkpoint_write, write, after_file, seen))
+    monkeypatch.setattr(sys, 'argv', [str(artifact)])
+    arguments = list(map(str, args(tmp_path, 'agy')))
+    code = setup_main(['install', *arguments])
+    monkeypatch.setattr(setup, 'atomic_write', write)
+    return code, arguments
+
+
+def failing_write(write, target_file, path, *arguments, **settings):
+    if path.name == target_file:
+        raise OSError('synthetic write failure')
+    return write(path, *arguments, **settings)
+
+
+def fail_agy_file_write(artifact, tmp_path, monkeypatch, target_file):
+    write = setup.atomic_write
+    monkeypatch.setattr(setup, 'atomic_write', partial(failing_write, write, target_file))
+    monkeypatch.setattr(sys, 'argv', [str(artifact)])
+    arguments = list(map(str, args(tmp_path, 'agy')))
+    code = setup_main(['install', *arguments])
+    monkeypatch.setattr(setup, 'atomic_write', write)
+    return code, arguments
+
+
+def install_agy_variant(artifact, tmp_path, monkeypatch, timeout, tools):
+    arguments = list(map(str, args(tmp_path, 'agy')))
+    monkeypatch.setattr(sys, 'argv', [str(artifact)])
+    monkeypatch.setattr(agy_config, 'HOOK_TIMEOUT', timeout)
+    monkeypatch.setattr(agy_config, 'TOOLS', tools)
+    return setup_main(['install', *arguments]), arguments
+
+
+def test_agy_retry_after_mcp_write_interruption_completes_and_uninstalls_cleanly(artifact, tmp_path, monkeypatch):
+    failed, arguments = interrupt_agy_after_write(artifact, tmp_path, monkeypatch, 'mcp_config.json')
+    retried = invoke(artifact, 'install', *arguments, cwd=tmp_path)
+    record = agy_manifest_record(tmp_path)
+    repeated = invoke(artifact, 'install', *arguments, cwd=tmp_path)
+    removed = invoke(artifact, 'uninstall', *arguments, cwd=tmp_path)
+    assert (failed, retried.returncode, output_status(retried),
+            'agy_pending' in record, 'agy_pending_created' in record, record['created'],
+            output_status(repeated), removed.returncode,
+            path_exists(tmp_path / '.agents'), path_exists(tmp_path / 'root')) == (
+        1, 0, None, False, False, ['directory', 'file', 'hooks_file', 'mcpServers'],
+        'already_installed', 0, False, False)
+
+
+def test_agy_direct_uninstall_after_mcp_write_interruption_removes_created_files(artifact, tmp_path, monkeypatch):
+    failed, arguments = interrupt_agy_after_write(artifact, tmp_path, monkeypatch, 'mcp_config.json')
+    removed = invoke(artifact, 'uninstall', *arguments, cwd=tmp_path)
+    assert (failed, removed.returncode, path_exists(tmp_path / '.agents'), path_exists(tmp_path / 'root')) == (
+        1, 0, False, False)
+
+
+@pytest.mark.parametrize('initial, expected', [
+    ({}, {}),
+    ({'mcp_config.json': '{}'}, {'mcp_config.json': {}}),
+    ({'mcp_config.json': '{"mcpServers": {}}'}, {'mcp_config.json': {'mcpServers': {}}}),
+    ({'mcp_config.json': '{"keep": 1}'}, {'mcp_config.json': {'keep': 1}}),
+    ({'mcp_config.json': '{"mcpServers": {"other": {"command": "other"}}}', 'hooks.json': '{"existing": {}}'},
+     {'mcp_config.json': {'mcpServers': {'other': {'command': 'other'}}}, 'hooks.json': {'existing': {}}}),
+    ({'hooks.json': '{}'}, {'hooks.json': {}}),
+])
+@pytest.mark.parametrize('action', ['retry', 'uninstall'])
+def test_agy_interruption_after_mcp_write_preserves_preexisting_state(
+        artifact, tmp_path, monkeypatch, initial, expected, action):
+    seed_agy_directory(tmp_path, initial)
+    failed, arguments = interrupt_agy_after_write(artifact, tmp_path, monkeypatch, 'mcp_config.json')
+    retried = 0
+    if action == 'retry':
+        retried = invoke(artifact, 'install', *arguments, cwd=tmp_path).returncode
+    removed = invoke(artifact, 'uninstall', *arguments, cwd=tmp_path)
+    assert (failed, retried, removed.returncode, read_agy_directory(tmp_path), path_exists(tmp_path / 'root')) == (
+        1, 0, 0, expected, False)
+
+
+def test_agy_retry_after_hooks_write_interruption_completes_and_uninstalls_cleanly(artifact, tmp_path, monkeypatch):
+    failed, arguments = interrupt_agy_after_write(artifact, tmp_path, monkeypatch, 'hooks.json')
+    retried = invoke(artifact, 'install', *arguments, cwd=tmp_path)
+    record = agy_manifest_record(tmp_path)
+    removed = invoke(artifact, 'uninstall', *arguments, cwd=tmp_path)
+    assert (failed, retried.returncode, 'agy_pending' in record, 'agy_pending_created' in record,
+            record['created'], removed.returncode, path_exists(tmp_path / '.agents'), path_exists(tmp_path / 'root')) == (
+        1, 0, False, False, ['directory', 'file', 'hooks_file', 'mcpServers'], 0, False, False)
+
+
+def test_agy_direct_uninstall_after_hooks_write_interruption_removes_created_files(artifact, tmp_path, monkeypatch):
+    failed, arguments = interrupt_agy_after_write(artifact, tmp_path, monkeypatch, 'hooks.json')
+    removed = invoke(artifact, 'uninstall', *arguments, cwd=tmp_path)
+    assert (failed, removed.returncode, path_exists(tmp_path / '.agents'), path_exists(tmp_path / 'root')) == (
+        1, 0, False, False)
+
+
+@pytest.mark.parametrize('initial, expected', [
+    ({}, {}),
+    ({'hooks.json': '{}'}, {'hooks.json': {}}),
+    ({'hooks.json': '{"existing": {}}'}, {'hooks.json': {'existing': {}}}),
+    ({'mcp_config.json': '{}'}, {'mcp_config.json': {}}),
+    ({'mcp_config.json': '{"mcpServers": {}}'}, {'mcp_config.json': {'mcpServers': {}}}),
+])
+@pytest.mark.parametrize('action', ['retry', 'uninstall'])
+def test_agy_interruption_after_hooks_write_preserves_preexisting_state(
+        artifact, tmp_path, monkeypatch, initial, expected, action):
+    seed_agy_directory(tmp_path, initial)
+    failed, arguments = interrupt_agy_after_write(artifact, tmp_path, monkeypatch, 'hooks.json')
+    retried = 0
+    if action == 'retry':
+        retried = invoke(artifact, 'install', *arguments, cwd=tmp_path).returncode
+    removed = invoke(artifact, 'uninstall', *arguments, cwd=tmp_path)
+    assert (failed, retried, removed.returncode, read_agy_directory(tmp_path), path_exists(tmp_path / 'root')) == (
+        1, 0, 0, expected, False)
+
+
+@pytest.mark.parametrize('after_file, modified_file', [
+    ('mcp_config.json', 'mcp_config.json'),
+    ('mcp_config.json', 'hooks.json'),
+    ('hooks.json', 'hooks.json'),
+])
+@pytest.mark.parametrize('action', ['install', 'uninstall'])
+def test_agy_changed_entry_after_interruption_blocks_retry_and_removal(
+        artifact, tmp_path, monkeypatch, after_file, modified_file, action):
+    failed, arguments = interrupt_agy_after_write(artifact, tmp_path, monkeypatch, after_file)
+    directory = tmp_path / '.agents'
+    target = directory / modified_file
+    original = target.read_text()
+    modified = original.replace('bin/channels', 'bin/changed')
+    target.write_text(modified)
+    before = read_directory_bytes(directory)
+    result = invoke(artifact, action, *arguments, cwd=tmp_path)
+    after = read_directory_bytes(directory)
+    reported = f'.agents/{modified_file}' in result.stderr
+    assert (failed, result.returncode, reported, after) == (1, 1, True, before)
+
+
+@pytest.mark.parametrize('content, expected', [
+    ('{}', {'mcp_config.json': {}}),
+    ('{"mcpServers": {}}', {'mcp_config.json': {'mcpServers': {}}}),
+])
+@pytest.mark.parametrize('action', ['retry', 'uninstall'])
+def test_agy_pending_creation_intent_requires_verified_matching_entry(
+        artifact, tmp_path, monkeypatch, content, expected, action):
+    failed, arguments = fail_agy_file_write(artifact, tmp_path, monkeypatch, 'mcp_config.json')
+    (tmp_path / '.agents/mcp_config.json').write_text(content)
+    retried = 0
+    if action == 'retry':
+        retried = invoke(artifact, 'install', *arguments, cwd=tmp_path).returncode
+    removed = invoke(artifact, 'uninstall', *arguments, cwd=tmp_path)
+    assert (failed, retried, removed.returncode, read_agy_directory(tmp_path), path_exists(tmp_path / 'root')) == (
+        1, 0, 0, expected, False)
+
+
+def test_agy_fresh_upgrade_preserves_preexisting_empty_mcp_file(artifact, tmp_path, monkeypatch):
+    seed_agy_directory(tmp_path, {'mcp_config.json': '{}'})
+    installed, arguments = install_agy_variant(artifact, tmp_path, monkeypatch, 9, [{'name': 'status'}])
+    upgraded = invoke(artifact, 'install', *arguments, cwd=tmp_path)
+    record = agy_manifest_record(tmp_path)
+    repeated = invoke(artifact, 'install', *arguments, cwd=tmp_path)
+    removed = invoke(artifact, 'uninstall', *arguments, cwd=tmp_path)
+    assert (installed, upgraded.returncode, output_status(upgraded),
+            'agy_pending' in record, 'agy_pending_created' in record, record['created'],
+            output_status(repeated), removed.returncode, read_agy_directory(tmp_path)) == (
+        0, 0, None, False, False, ['hooks_file', 'mcpServers'], 'already_installed', 0, {'mcp_config.json': {}})
+
+
+@pytest.mark.parametrize('after_file', ['mcp_config.json', 'hooks.json'])
+@pytest.mark.parametrize('initial, expected', [
+    (None, None),
+    ({'mcp_config.json': '{}'}, {'mcp_config.json': {}}),
+    ({'mcp_config.json': '{"mcpServers": {}}'}, {'mcp_config.json': {'mcpServers': {}}}),
+])
+@pytest.mark.parametrize('action', ['retry', 'uninstall'])
+def test_agy_interrupted_upgrade_recovers(
+        artifact, tmp_path, monkeypatch, after_file, initial, expected, action):
+    if initial is not None:
+        seed_agy_directory(tmp_path, initial)
+    original_timeout = agy_config.HOOK_TIMEOUT
+    original_tools = agy_config.TOOLS
+    installed, _ = install_agy_variant(artifact, tmp_path, monkeypatch, 9, [{'name': 'status'}])
+    monkeypatch.setattr(agy_config, 'HOOK_TIMEOUT', original_timeout)
+    monkeypatch.setattr(agy_config, 'TOOLS', original_tools)
+    failed, arguments = interrupt_agy_after_write(artifact, tmp_path, monkeypatch, after_file)
+    retry_outcome = (0, None, False)
+    if action == 'retry':
+        retried = invoke(artifact, 'install', *arguments, cwd=tmp_path)
+        record = agy_manifest_record(tmp_path)
+        retry_outcome = (retried.returncode, output_status(retried), 'agy_pending' in record)
+    removed = invoke(artifact, 'uninstall', *arguments, cwd=tmp_path)
+    assert (installed, failed, retry_outcome, removed.returncode,
+            read_agy_directory(tmp_path), path_exists(tmp_path / 'root')) == (
+        0, 1, (0, None, False), 0, expected, False)
+
+
+@pytest.mark.parametrize('content, expected', [
+    ('{}', {'mcp_config.json': {}}),
+    ('{"mcpServers": {}}', {'mcp_config.json': {'mcpServers': {}}}),
+])
+@pytest.mark.parametrize('action', ['retry', 'uninstall'])
+def test_agy_removed_mcp_entry_after_interruption_disables_pending_file_claim(
+        artifact, tmp_path, monkeypatch, content, expected, action):
+    failed, arguments = interrupt_agy_after_write(artifact, tmp_path, monkeypatch, 'mcp_config.json')
+    (tmp_path / '.agents/mcp_config.json').write_text(content)
+    retried = 0
+    if action == 'retry':
+        retried = invoke(artifact, 'install', *arguments, cwd=tmp_path).returncode
+    removed = invoke(artifact, 'uninstall', *arguments, cwd=tmp_path)
+    assert (failed, retried, removed.returncode, read_agy_directory(tmp_path), path_exists(tmp_path / 'root')) == (
+        1, 0, 0, expected, False)
+
+
+@pytest.mark.parametrize('first_after', ['hooks.json', 'mcp_config.json'])
+def test_agy_chained_interrupted_upgrades_keep_written_entries_owned(artifact, tmp_path, monkeypatch, first_after):
+    original_timeout = agy_config.HOOK_TIMEOUT
+    original_tools = agy_config.TOOLS
+    installed, _ = install_agy_variant(artifact, tmp_path, monkeypatch, 9, [{'name': 'status'}])
+    monkeypatch.setattr(agy_config, 'HOOK_TIMEOUT', 11)
+    first_fail, _ = interrupt_agy_after_write(artifact, tmp_path, monkeypatch, first_after)
+    monkeypatch.setattr(agy_config, 'HOOK_TIMEOUT', original_timeout)
+    monkeypatch.setattr(agy_config, 'TOOLS', original_tools)
+    second_fail, arguments = fail_agy_file_write(artifact, tmp_path, monkeypatch, 'hooks.json')
+    removed = invoke(artifact, 'uninstall', *arguments, cwd=tmp_path)
+    assert (installed, first_fail, second_fail, removed.returncode,
+            path_exists(tmp_path / '.agents'), path_exists(tmp_path / 'root')) == (0, 1, 1, 0, False, False)
+
+
+def test_agy_interrupted_upgrade_after_deleted_mcp_file_recovers_created_file(artifact, tmp_path, monkeypatch):
+    seed_agy_directory(tmp_path, {'mcp_config.json': '{"mcpServers": {}}'})
+    original_timeout = agy_config.HOOK_TIMEOUT
+    original_tools = agy_config.TOOLS
+    installed, _ = install_agy_variant(artifact, tmp_path, monkeypatch, 9, [{'name': 'status'}])
+    (tmp_path / '.agents/mcp_config.json').unlink()
+    monkeypatch.setattr(agy_config, 'HOOK_TIMEOUT', original_timeout)
+    monkeypatch.setattr(agy_config, 'TOOLS', original_tools)
+    failed, arguments = interrupt_agy_after_write(artifact, tmp_path, monkeypatch, 'mcp_config.json')
+    removed = invoke(artifact, 'uninstall', *arguments, cwd=tmp_path)
+    assert (installed, failed, removed.returncode, read_agy_directory(tmp_path), path_exists(tmp_path / 'root')) == (
+        0, 1, 0, {}, False)
+
+
+@pytest.mark.parametrize('after_file, expected_remaining, expected_retry_created', [
+    ('mcp_config.json', {'mcp_config.json': {'mcpServers': {}}}, ['directory', 'hooks_file']),
+    ('hooks.json', {'hooks.json': {}}, ['file', 'mcpServers']),
+])
+@pytest.mark.parametrize('action', ['retry', 'uninstall'])
+def test_agy_legacy_interrupted_manifest_without_creation_evidence_is_conservative(
+        artifact, tmp_path, monkeypatch, after_file, expected_remaining, expected_retry_created, action):
+    failed, arguments = interrupt_agy_after_write(artifact, tmp_path, monkeypatch, after_file)
+    record = agy_manifest_record(tmp_path)
+    record.pop('agy_pending_created', None)
+    write_agy_manifest_record(tmp_path, record)
+    retry_outcome = (0, None, False, expected_retry_created)
+    if action == 'retry':
+        retried = invoke(artifact, 'install', *arguments, cwd=tmp_path)
+        updated = agy_manifest_record(tmp_path)
+        retry_outcome = (retried.returncode, output_status(retried),
+                         'agy_pending' in updated, updated['created'])
+    removed = invoke(artifact, 'uninstall', *arguments, cwd=tmp_path)
+    assert (failed, retry_outcome, removed.returncode,
+            read_agy_directory(tmp_path), path_exists(tmp_path / 'root')) == (
+        1, (0, None, False, expected_retry_created), 0, expected_remaining, False)
+
+
+def test_agy_pending_created_without_agy_pending_is_not_trusted(artifact, tmp_path):
+    seed_agy_directory(tmp_path, {'mcp_config.json': '{}'})
+    arguments = list(map(str, args(tmp_path, 'agy')))
+    installed = invoke(artifact, 'install', *arguments, cwd=tmp_path)
+    record = agy_manifest_record(tmp_path)
+    record['agy_pending_created'] = ['directory', 'file']
+    write_agy_manifest_record(tmp_path, record)
+    retried = invoke(artifact, 'install', *arguments, cwd=tmp_path)
+    updated = agy_manifest_record(tmp_path)
+    removed = invoke(artifact, 'uninstall', *arguments, cwd=tmp_path)
+    assert (installed.returncode,
+            retried.returncode, output_status(retried),
+            'agy_pending_created' in updated, updated['created'],
+            removed.returncode, read_agy_directory(tmp_path)) == (
+        0, 0, None, False, ['hooks_file', 'mcpServers'], 0, {'mcp_config.json': {}})
+
+
+def test_agy_malformed_pending_created_type_is_ignored_conservatively(artifact, tmp_path, monkeypatch):
+    failed, arguments = interrupt_agy_after_write(artifact, tmp_path, monkeypatch, 'mcp_config.json')
+    record = agy_manifest_record(tmp_path)
+    record['agy_pending_created'] = 'file'
+    write_agy_manifest_record(tmp_path, record)
+    removed = invoke(artifact, 'uninstall', *arguments, cwd=tmp_path)
+    assert (failed, removed.returncode, read_agy_directory(tmp_path)) == (
+        1, 0, {'mcp_config.json': {'mcpServers': {}}})
+
+
+def test_agy_malformed_pending_mapping_refuses_changes(artifact, tmp_path, monkeypatch):
+    failed, arguments = interrupt_agy_after_write(artifact, tmp_path, monkeypatch, 'mcp_config.json')
+    record = agy_manifest_record(tmp_path)
+    record['agy_pending'] = 'invalid'
+    write_agy_manifest_record(tmp_path, record)
+    before = read_agy_directory(tmp_path)
+    removed = invoke(artifact, 'uninstall', *arguments, cwd=tmp_path)
+    reported = 'unowned or changed' in removed.stderr
+    assert (failed, removed.returncode, reported, read_agy_directory(tmp_path)) == (
+        1, 1, True, before)
+
+
+def test_agy_completed_manifest_keeps_existing_schema(artifact, tmp_path):
+    arguments = list(map(str, args(tmp_path, 'agy')))
+    installed = invoke(artifact, 'install', *arguments, cwd=tmp_path)
+    record = agy_manifest_record(tmp_path)
+    repeated = invoke(artifact, 'install', *arguments, cwd=tmp_path)
+    assert (installed.returncode, set(record), output_status(repeated)) == (
+        0, {'project', 'client', 'path', 'command', 'created', 'agy_entries'}, 'already_installed')
 
 
 def test_supplied_name_updates_the_record_without_changing_the_binding(artifact, tmp_path):

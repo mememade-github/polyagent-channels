@@ -718,7 +718,14 @@ def installation_matches(options, root, project):
         manifest = manifest_data(root)
         if manifest['files'] != {name: digest(body) for name, (body, _) in files.items()}:
             return False
-        if options.name is not None and recorded_bindings(manifest, project, options.client)[0].get('name') != options.name:
+        client = options.client
+        recorded = next(iter(recorded_bindings(manifest, project, client)), None)
+        if recorded is None:
+            return False
+        if client == 'agy' and not agy_config.record_matches(recorded, wrapper):
+            return False
+        name = options.name
+        if name is not None and recorded.get('name') != name:
             return False
         key = canonical_path(root / '.env/channel.key')
         if stat.S_IMODE(key.parent.stat().st_mode) != 0o700:
@@ -792,11 +799,7 @@ def prepare_binding(options, root, record, existing):
     project = Path(record['project'])
     wrapper = root / 'bin/channels'
     if options.client == 'agy':
-        settings, hooks, created = agy_config.installation(binding, wrapper, existing)
-        record['agy_entries'] = existing.get('agy_entries', {})
-        record['agy_pending'] = agy_config.signatures(wrapper)
-        hook_path = binding.with_name(agy_config.HOOKS_FILE)
-        return {binding: json_bytes(settings), hook_path: json_bytes(hooks)}, [], created
+        return prepare_agy_binding(binding, wrapper, record, existing)
     if options.client == 'codex':
         body, created = codex_config(binding, wrapper)
         legacy_hooks_update(project, root)
@@ -815,6 +818,11 @@ def validated_root_artifacts(root, wrapper, key_file):
     key = canonical_path(root / '.env/channel.key')
     key_bytes = installation_key(key, key_file)
     return wrapper_body, key, key_bytes
+
+
+def prepare_agy_binding(binding, wrapper, record, existing):
+    documents, created = agy_config.prepare_installation(binding, wrapper, record, existing)
+    return documents, [], created
 
 
 def checked_wrapper(root, wrapper):
@@ -877,11 +885,11 @@ def write_project_bindings(root, manifest, record, documents, created):
 def install_agy_hooks(root, manifest, record, documents, created):
     """Checkpoint the first file before publishing the MCP binding so interrupted installs remain removable."""
     binding = Path(record['path'])
-    hook_path = binding.with_name(agy_config.HOOKS_FILE)
+    hook_path = agy_config.hooks_path(binding)
     atomic_write(hook_path, documents[hook_path])
-    written = {'hooks_file', 'directory'}.intersection(created)
-    record_ownership(root, manifest, {**record, 'created': sorted(written.union(record['created']))})
-    record['agy_entries'] = record.pop('agy_pending')
+    checkpoint = agy_config.hook_checkpoint(record, created)
+    record_ownership(root, manifest, checkpoint)
+    agy_config.finalize_record(record)
 
 
 def write_filtered_binding(git_binding, program, wrapper, record):
@@ -986,17 +994,16 @@ def codex_removal_plan(root, project, record, legacy, git_binding=None):
 
 def agy_removal_plan(root, project, record, legacy):
     path = native_binding(project, 'agy')
-    created = record.get('created', [])
-    settings, changed, hooks, hooks_changed = agy_config.removal(path, record)
-    hooks_path = path.with_name(agy_config.HOOKS_FILE)
-    startup = (hooks_path, hooks_changed, remaining_json(hooks, 'hooks_file', created), created, lambda: False)
-    return path, changed, remaining_json(settings, 'file', created), created, partial(apply_removal, startup, atomic_write)
+    external = no_change
+    plan = None
+    for target, changed, body, created in agy_config.removal_decisions(path, record):
+        plan = (target, changed, body, created, external)
+        external = partial(apply_removal, plan, atomic_write)
+    return plan
 
 
-def remaining_json(settings, file, created):
-    if settings or file not in created:
-        return json_bytes(settings)
-    return None
+def no_change():
+    return False
 
 
 REMOVAL_PLANS = {'claude': claude_removal_plan, 'codex': codex_removal_plan, 'agy': agy_removal_plan}
