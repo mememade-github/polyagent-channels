@@ -1263,42 +1263,51 @@ async def poll_live_topics(options, key, live):
 
 def watch_cycles(options, join_default, owner):
     """Notify about peer messages until no topic is open, the session ends or it no longer applies."""
-    cycle = ReceiverCycle(join_default)
+    topics = ReceiverTopics(join_default)
+    outages = ReceiverOutages()
     result = None
     while result is None and receiver_wanted(options, owner):
-        result = cycle.attempt(options)
+        result = watch_cycle(options, topics, outages)
     return result or 0
 
 
-class ReceiverCycle:
-    """Keep the initial join pending until it succeeds and report each outage once."""
+def watch_cycle(options, topics, outages):
+    try:
+        follow_configured_url(options)
+        key = topics.prepare(options)
+        notices, listening = watch_once(options, key)
+        outages.resolved(options)
+    except RECEIVER_CYCLE_ERRORS as failure:
+        return outages.recover(options, failure)
+    if not listening:
+        return 0
+    if hand_off_notices(options, key, notices):
+        return RECEIVER_WAKE_EXIT
+    return None
+
+
+class ReceiverTopics:
+    """Retry the initial join until it succeeds, even if a later poll fails."""
 
     def __init__(self, join_default):
         self._join_pending = join_default
-        self._in_outage = False
 
-    def attempt(self, options):
-        try:
-            follow_configured_url(options)
-            key = self.prepare_topics(options)
-            notices, listening = watch_once(options, key)
-            end_outage(options)
-        except RECEIVER_CYCLE_ERRORS as failure:
-            return self.recover(options, failure)
-        self._in_outage = False
-        if not listening:
-            return 0
-        if hand_off_notices(options, key, notices):
-            return RECEIVER_WAKE_EXIT
-        return None
-
-    def prepare_topics(self, options):
+    def prepare(self, options):
         if not self._join_pending:
             return active_cycle_key(options)
         key = read_secret(options.key_file)
         join_default_topic(options, key)
         self._join_pending = False
         return key
+
+
+class ReceiverOutages:
+    def __init__(self):
+        self._in_outage = False
+
+    def resolved(self, options):
+        end_outage(options)
+        self._in_outage = False
 
     def recover(self, options, failure):
         outage = note_outage(options, failure)
