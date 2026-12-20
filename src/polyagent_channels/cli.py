@@ -1126,8 +1126,8 @@ def queue_codex_notice(options, notices):
     session = options.session_id
     while notices and active_before(session, deadline):
         time.sleep(ACTIVE_DEFER_POLL_SECONDS)
-        notices = pending_notices(notices)
-    remaining = pending_notices(notices)
+        notices = pending_notices(options, notices)
+    remaining = pending_notices(options, notices)
     if not remaining:
         options.notice_failed = False
         return False
@@ -1164,13 +1164,15 @@ def attempt_notices(options, notices):
     if notify_session(options, notice_text(notices)):
         return notices, []
     time.sleep(ERROR_RETRY_SECONDS)
-    remaining = pending_notices(notices)
+    remaining = pending_notices(options, notices)
     if remaining:
         return None, remaining
     return [], []
 
 
-def pending_notices(notices):
+def pending_notices(options, notices):
+    if binding_removed(options):
+        return []
     return [notice for notice in notices if notice_still_due(notice)]
 
 

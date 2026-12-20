@@ -2177,3 +2177,30 @@ def test_codex_stuck_active_status_cannot_suppress_unread_work(tmp_path, monkeyp
     notify(selected, notices)
     expected = cli.notice_text(notices)
     assert (attempts, now) == ([expected], exchange.NOTICE_WINDOW_SECONDS)
+
+
+def test_uninstall_during_active_turn_preserves_pending_work_without_queueing(tmp_path, monkeypatch, busy_codex):
+    selected, attempts = busy_codex
+    notice, = due_notices(tmp_path, 'first')
+    path = notice['path']
+    clock = cli.time
+
+    def remove_binding(delay):
+        exchange.settle_read(path, '7-0', ['7-0'])
+        monkeypatch.setattr(cli, 'binding_removed', lambda options: True)
+
+    monkeypatch.setattr(clock, 'sleep', remove_binding)
+    cli.queue_codex_notice(selected, [notice])
+    state = exchange.read_state(path)
+    assert (attempts, state['pending'], state['cursor']) == ([], ['7-0'], '0-0')
+
+
+def test_uninstall_during_retry_does_not_retry_or_mark_notified(tmp_path, monkeypatch):
+    notices = due_notices(tmp_path, 'first')
+
+    def remove_binding():
+        monkeypatch.setattr(cli, 'binding_removed', lambda options: True)
+
+    _, _, attempts, _ = retry_codex_queue(tmp_path, monkeypatch, notices, remove_binding)
+    state = exchange.read_state(notices[0]['path'])
+    assert (len(attempts), state['notified']) == (1, '0-0')
