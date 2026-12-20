@@ -1265,8 +1265,8 @@ def test_codex_queue_targets_only_its_thread_and_names_each_due_topic(tmp_path, 
     selected = hook_options(tmp_path, '--client', 'codex')
     selected.session_id = 'thread-under-test'
     notices = due_notices(tmp_path, 'first', 'second')
-    assert cli.queue_notice(selected, notices) is False
-    assert (calls == [['/synthetic/codex', 'queue', '--thread', 'thread-under-test', '--message', cli.notice_text(notices)]]
+    retry = cli.queue_notice(selected, notices)
+    assert (retry is False and calls == [['/synthetic/codex', 'queue', '--thread', 'thread-under-test', '--message', cli.notice_text(notices)]]
             and 'conversation_id first' in calls[0][-1] and 'conversation_id second' in calls[0][-1]
             and all(exchange.read_state(item['path'])['notified'] == '7-0' for item in notices))
 
