@@ -1178,7 +1178,7 @@ def test_agy_notifies_its_own_conversation_and_coalesces_until_read(tmp_path, mo
     selected.awaiting_read = exchange.AwaitingRead()
     notices = due_notices(tmp_path, 'first')
     path = notices[0]['path']
-    cli.notify_agy(selected, notices)
+    cli.NOTIFIERS['agy'](selected, notices)
     reader = {**cli.session_reader(selected), 'awaiting_read': selected.awaiting_read}
     rows = [{'id': '8-0', 'session_id': 'peer', 'conversation_id': 'first', 'text': 'other'}]
 
@@ -1200,7 +1200,7 @@ def test_agy_failed_handoff_does_not_suppress_the_next_notice(tmp_path, monkeypa
     selected.session_id = 'thread-under-test'
     selected.awaiting_read = exchange.AwaitingRead()
     notices = due_notices(tmp_path, 'first')
-    cli.notify_agy(selected, notices)
+    cli.NOTIFIERS['agy'](selected, notices)
     path = notices[0]['path']
     state = exchange.read_state(path)
     assert (cli.last_callback(selected)['state'], state['notified'], selected.awaiting_read.waiting(path, state)) == (
@@ -1265,10 +1265,41 @@ def test_codex_queue_targets_only_its_thread_and_names_each_due_topic(tmp_path, 
     selected = hook_options(tmp_path, '--client', 'codex')
     selected.session_id = 'thread-under-test'
     notices = due_notices(tmp_path, 'first', 'second')
-    retry = cli.queue_notice(selected, notices)
-    assert (retry is False and calls == [['/synthetic/codex', 'queue', '--thread', 'thread-under-test', '--message', cli.notice_text(notices)]]
-            and 'conversation_id first' in calls[0][-1] and 'conversation_id second' in calls[0][-1]
-            and all(exchange.read_state(item['path'])['notified'] == '7-0' for item in notices))
+    result = cli.NOTIFIERS['codex'](selected, notices)
+    expected = ['/synthetic/codex', 'queue', '--thread', 'thread-under-test', '--message', cli.notice_text(notices)]
+    paths = [item['path'] for item in notices]
+    states = [exchange.read_state(path) for path in paths]
+    waiting = [selected.awaiting_read.waiting(path, state) for path, state in zip(paths, states)]
+    assert (result, calls, 'conversation_id first' in calls[0][-1], 'conversation_id second' in calls[0][-1],
+            [state['notified'] for state in states], waiting) == (
+        False, [expected], True, True, ['7-0', '7-0'], [True, True])
+
+
+def test_interrupted_codex_turn_releases_new_arrivals_without_repeating_the_old_notice(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, 'notify_session', lambda *_: True)
+    selected = hook_options(tmp_path, '--client', 'codex')
+    selected.session_id = 'thread-under-test'
+    first, = due_notices(tmp_path, 'first')
+    monkeypatch.setattr(exchange, 'NOTICE_WINDOW_SECONDS', 0)
+    cli.NOTIFIERS['codex'](selected, [first])
+    reader = {**cli.session_reader(selected), 'awaiting_read': selected.awaiting_read}
+    rows = [{'id': '8-0', 'session_id': 'peer', 'conversation_id': 'first', 'text': 'new'}]
+
+    async def after_deadline():
+        async with client_for(rows) as client:
+            return await exchange.next_notice(client, first['path'], reader, 0)
+
+    notice = asyncio.run(after_deadline())
+    state = exchange.read_state(first['path'])
+    assert (state['notified'], notice['through']) == ('7-0', '8-0')
+
+
+def test_unread_topic_does_not_hold_notices_for_another_topic(tmp_path):
+    first, other = due_notices(tmp_path, 'first', 'other')
+    pending = exchange.AwaitingRead()
+    pending.record([first])
+    path = other['path']
+    assert not pending.waiting(path, exchange.read_state(path))
 
 
 def test_failed_codex_queue_stays_due_and_is_reported_until_it_succeeds(tmp_path, monkeypatch):

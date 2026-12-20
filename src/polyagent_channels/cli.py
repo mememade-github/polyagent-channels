@@ -908,6 +908,7 @@ def queue_notice(options, notices):
     """Only advance the notice position after the client accepts the handoff."""
     if deliver_notice(options, notice_text(notices)):
         record_notified(notices)
+        outstanding_reads(options).record(notices)
         options.notice_failed = False
         return False
     options.notice_failed = True
@@ -945,15 +946,13 @@ def notify_session(options, text):
     return done.returncode == 0
 
 
-def notify_agy(options, notices):
-    queue_notice(options, notices)
-    if not options.notice_failed:
-        outstanding = options.awaiting_read
-        outstanding.record(notices)
-    return False
+def outstanding_reads(options):
+    if not hasattr(options, 'awaiting_read'):
+        options.awaiting_read = exchange.AwaitingRead()
+    return options.awaiting_read
 
 
-NOTIFIERS = {'claude': rewake_claude, 'codex': queue_notice, 'agy': notify_agy}
+NOTIFIERS = {'claude': rewake_claude, 'codex': queue_notice, 'agy': queue_notice}
 
 
 def tell_claude_outage(options, outage):
@@ -994,8 +993,8 @@ def watch_once(options, key):
     announce_presence(options, key, 'waiting', LIVE_LEASE_SECONDS)
     record_hook(options, 'notify_failed' if getattr(options, 'notice_failed', False) else 'waiting')
     reader = session_reader(options)
-    if options.client == 'agy':
-        reader['awaiting_read'] = options.awaiting_read
+    if options.client in NOTICE_COMMANDS:
+        reader['awaiting_read'] = outstanding_reads(options)
     async def wait():
         async with exchange_client(options, key) as client:
             return await exchange.watch_topics(client, live, reader)
@@ -1465,7 +1464,6 @@ def watch_agy(options):
     options.session_id = select_session(options)
     if options.session_id != os.getenv(SESSION_VARIABLES['agy']) or not os.getenv('ANTIGRAVITY_AGENTAPI_EXE'):
         raise ValueError('session_missing: start the receiver from the current Antigravity run_command tool')
-    options.awaiting_read = exchange.AwaitingRead()
     return run_receiver(options, join_default=True, redeliver=options.redeliver)
 
 

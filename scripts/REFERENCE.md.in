@@ -527,21 +527,23 @@ Antigravity through `agy agentapi send-message` addressed to its own conversatio
 
 **Antigravity CLI.** The top-level conversation runs the receiver as a background
 `run_command` task. Each tool call uses the conversation ID from MCP metadata,
-even when conversations share a server. The receiver keeps watching other topics
-while a notice awaits a default read. If the turn is interrupted before that
-read, later messages on the same topic can stay silent. In that conversation,
-run `receive` without a cursor on the notified topic until `more` is false
-and handle pending work. History reads leave the notice outstanding.
+even when conversations share a server.
 A failed handoff leaves the message due and records `notify_failed` in
 `last_callback`. After a task stops, check `status` in the same conversation.
 The restart command in `next_action` retries unconfirmed work.
 For startup constraints see [Known limits](PROJECT.md#known-limits).
 
 When a receiver exits after handing off a notice, it announces `active` for up
-to {{cli.ACTIVE_LEASE_SECONDS}} seconds and records `notified` locally. {{cli.RECEIVER_RESTART}} The Codex receiver continues watching after queuing the notice.
-A burst can queue several turns before the first `receive` reads all the messages.
-A later notice can therefore yield an empty page. Check `unconfirmed` and `more`
-before finishing that turn. Failure to renew the announcement does not prevent
+to {{cli.ACTIVE_LEASE_SECONDS}} seconds and records `notified` locally. {{cli.RECEIVER_RESTART}}
+
+**Codex and Antigravity bursts.** After a successful handoff the receiver groups
+later arrivals on that topic until the default read reaches the notified cursor
+or {{exchange.NOTICE_WINDOW_SECONDS}} seconds elapse. Other topics remain independent.
+Expiry allows a new message to wake a session after an interrupted turn. It does
+not repeat an old notice. To recover an interrupted turn, run `receive` without
+a cursor on the notified topic until `more` is false and handle pending work.
+A history read leaves the notice outstanding. A delayed wake can still return
+an empty page. Check `unconfirmed` and `more` before finishing. Failure to renew the announcement does not prevent
 the wake-up. A turn longer than the lease leaves the session in `peers` as
 `{{persistence.AWAY_STATE}}`; see `GET /sessions` in the [protocol reference](#http-websocket-and-mcp).
 

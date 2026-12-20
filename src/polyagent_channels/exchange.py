@@ -24,6 +24,7 @@ except ImportError:  # Python 3.10, which the client installer still supports
 RECEPTION_TIMEOUT = 604800
 POLL_TIMEOUT = 60
 WATCH_POLL = 30
+NOTICE_WINDOW_SECONDS = 30
 # The cycle's bound counts from its start, the service's wait from the arrival of each read, which can come many
 # seconds late when many receivers start together. So this allowance is not the answer's travel time but the point
 # at which a service that does not answer is given up: a cycle ends at most 60 s after its start, below the presence
@@ -575,20 +576,22 @@ def message_for_session(message, answered, reader):
 
 
 class AwaitingRead:
-    """Let the first notification cover subsequent arrivals until the conversation reads it."""
+    """Group arrivals per topic until the first read, with a deadline for interrupted turns."""
 
     def __init__(self):
         self.positions = {}
 
     def record(self, notices):
+        deadline = time.monotonic() + NOTICE_WINDOW_SECONDS
         for item in notices:
-            self.positions[item['path']] = item['through']
+            self.positions[item['path']] = (cursor_order(item['through']), deadline)
 
     def waiting(self, path, state):
         if path not in self.positions:
             return False
-        position = cursor_order(self.positions[path])
-        if cursor_order(state['delivered']) < position <= cursor_order(state['notified']):
+        position, deadline = self.positions[path]
+        unread = cursor_order(state['delivered']) < position <= cursor_order(state['notified'])
+        if unread and time.monotonic() < deadline:
             return True
         del self.positions[path]
         return False
