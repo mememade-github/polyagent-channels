@@ -1395,17 +1395,6 @@ def receiver_slot_is_free(directory):
         return free
 
 
-def probe_legacy_takeover_statuses(tmp_path, monkeypatch):
-    monkeypatch.setenv('AGY_PID', '11111')
-    as_original = cli.reception_status(agy_installed_options(tmp_path, monkeypatch))
-    monkeypatch.setenv('AGY_PID', '22222')
-    as_third = cli.reception_status(agy_installed_options(tmp_path, monkeypatch))
-    monkeypatch.setattr(cli.os, 'getppid', lambda: 11111)
-    retry = agy_installed_options(tmp_path, monkeypatch, 'watch', '--redeliver')
-    error = run_agy_watch_expecting_error(retry)
-    return as_original['reception'], as_third['reception'], error
-
-
 def test_agy_watch_refuses_another_process_without_hijacking_or_redelivering(tmp_path, monkeypatch):
     with held_agy_receiver(tmp_path, monkeypatch) as (path, owner_options):
         exchange.settle_read(path, '2-0', ['2-0'])
@@ -1473,14 +1462,6 @@ def test_agy_owner_pid_persists_across_outage_and_recovery(tmp_path, monkeypatch
     assert (after_told['owner_pid'], after_recovery['owner_pid'], 'outage' in after_recovery) == (22222, 22222, False)
 
 
-def test_agy_clean_exit_releases_owner_lock_so_legacy_takeover_is_owner_unknown(tmp_path, monkeypatch):
-    with held_agy_receiver(tmp_path, monkeypatch) as (path, _):
-        pass
-    with exchange.receiver_slot(path.parent):
-        observed = probe_legacy_takeover_statuses(tmp_path, monkeypatch)
-    assert observed == ('owner_unknown', 'owner_unknown', cli.AGY_OWNER_UNKNOWN_ERROR + ': ' + cli.AGY_OWNER_UNKNOWN)
-
-
 UNREAPED_READY_STATUS = 42
 UNREAPED_WAIT_SECONDS = 10
 UNREAPED_POLL_SECONDS = 0.01
@@ -1525,13 +1506,55 @@ def wait_for_unreaped_receiver(child):
         raise RuntimeError('unexpected agy receiver exit for pid ' + str(child.pid) + ': ' + repr(status))
 
 
-def test_agy_unreaped_zombie_releases_owner_lock_so_legacy_takeover_is_owner_unknown(tmp_path, monkeypatch):
-    path = opened(tmp_path)
-    with unreaped_agy_receiver(tmp_path, 'native-a', owner=11111) as zombie_pid, exchange.receiver_slot(path.parent):
-        zombie_still_seen_alive = cli.owner_alive(zombie_pid)
-        observed = probe_legacy_takeover_statuses(tmp_path, monkeypatch)
-    assert (zombie_still_seen_alive, *observed) == (
-        True, 'owner_unknown', 'owner_unknown', cli.AGY_OWNER_UNKNOWN_ERROR + ': ' + cli.AGY_OWNER_UNKNOWN)
+@pytest.fixture(params=['clean_exit_legacy_takeover', 'unreaped_zombie_legacy_takeover'],
+                ids=['clean-exit', 'unreaped-zombie'])
+def legacy_takeover_slot(request):
+    return request.getfixturevalue(request.param)
+
+
+@pytest.fixture
+def clean_exit_legacy_takeover(tmp_path, monkeypatch):
+    with monkeypatch.context() as former, held_agy_receiver(tmp_path, former, owner=11111) as (path, _):
+        pass
+    directory = path.parent
+    with exchange.receiver_slot(directory) as taken:
+        require_legacy_slot(taken)
+        yield
+
+
+@pytest.fixture
+def unreaped_zombie_legacy_takeover(tmp_path):
+    directory = opened(tmp_path).parent
+    with unreaped_agy_receiver(tmp_path, 'native-a', owner=11111) as zombie_pid, exchange.receiver_slot(directory) as taken:
+        require_unreaped_takeover(zombie_pid, taken)
+        yield
+
+
+def require_unreaped_takeover(zombie_pid, taken):
+    require_legacy_slot(taken)
+    if not cli.owner_alive(zombie_pid):
+        raise RuntimeError('unreaped agy receiver pid is not seen alive: ' + str(zombie_pid))
+
+
+def require_legacy_slot(taken):
+    if not taken:
+        raise RuntimeError('legacy receiver slot not acquired')
+
+
+@pytest.mark.parametrize('caller_pid', ['11111', '22222'], ids=['original-caller', 'third-party'])
+@pytest.mark.usefixtures('legacy_takeover_slot')
+def test_agy_legacy_takeover_reports_owner_unknown_status(tmp_path, monkeypatch, caller_pid):
+    monkeypatch.setenv('AGY_PID', caller_pid)
+    result = cli.reception_status(agy_installed_options(tmp_path, monkeypatch))
+    assert (result['reception'], result['next_action']) == ('owner_unknown', cli.AGY_OWNER_UNKNOWN)
+
+
+@pytest.mark.usefixtures('legacy_takeover_slot')
+def test_agy_legacy_takeover_refuses_original_caller_watch_redeliver(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli.os, 'getppid', lambda: 11111)
+    retry = agy_installed_options(tmp_path, monkeypatch, 'watch', '--redeliver')
+    error = run_agy_watch_expecting_error(retry)
+    assert error == cli.AGY_OWNER_UNKNOWN_ERROR + ': ' + cli.AGY_OWNER_UNKNOWN
 
 
 def test_non_agy_watch_renews_open_topic_even_when_slot_is_held(tmp_path):
