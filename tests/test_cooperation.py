@@ -1333,17 +1333,23 @@ def test_agy_status_detects_other_process_from_run_command_context(tmp_path, mon
         'other_process', cli.AGY_OTHER_PROCESS.format(process=11111))
 
 
-def test_agy_status_reports_owner_unknown_for_native_request_and_keeps_waiting_for_plain_terminal(tmp_path, monkeypatch):
-    path = opened(tmp_path)
+def agy_status_with_legacy_receiver_slot(tmp_path, monkeypatch):
+    directory = opened(tmp_path).parent
     selected = agy_installed_options(tmp_path, monkeypatch)
-    with exchange.receiver_slot(path.parent):
+    with exchange.receiver_slot(directory):
         cli.record_hook(selected, 'waiting')
-        monkeypatch.setenv('AGY_PID', '22222')
-        native_status = cli.reception_status(agy_installed_options(tmp_path, monkeypatch))
-        monkeypatch.delenv('AGY_PID')
-        plain_status = cli.reception_status(agy_installed_options(tmp_path, monkeypatch))
-    assert (native_status['reception'], native_status['next_action'], plain_status['reception']) == (
-        'owner_unknown', cli.AGY_OWNER_UNKNOWN, 'waiting')
+        return cli.reception_status(agy_installed_options(tmp_path, monkeypatch))
+
+
+def test_agy_status_reports_owner_unknown_for_native_request_with_legacy_receiver_slot(tmp_path, monkeypatch):
+    monkeypatch.setenv('AGY_PID', '22222')
+    result = agy_status_with_legacy_receiver_slot(tmp_path, monkeypatch)
+    assert (result['reception'], result['next_action']) == ('owner_unknown', cli.AGY_OWNER_UNKNOWN)
+
+
+def test_agy_status_keeps_waiting_for_plain_terminal_with_legacy_receiver_slot(tmp_path, monkeypatch):
+    result = agy_status_with_legacy_receiver_slot(tmp_path, monkeypatch)
+    assert result['reception'] == 'waiting'
 
 
 @pytest.mark.parametrize('requester_pid', ['0', '', 'bad', '9' * 5001])
