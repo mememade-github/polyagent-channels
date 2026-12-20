@@ -1836,6 +1836,119 @@ def test_receiver_retries_a_failed_notice_until_it_is_delivered(tmp_path, monkey
     assert status == 0 and len(attempts) == 4 and exchange.read_state(exchange.owned_state(tmp_path, 'thread-under-test'))['notified'] == '1-0'
 
 
+def confirm_topic(path, message_id):
+    exchange.settle_read(path, message_id, [message_id])
+    exchange.confirm_processed(path, message_id)
+
+
+def spy_mark_notified(monkeypatch):
+    marked = []
+    original = exchange.mark_notified
+
+    def record(path, cursor):
+        marked.append(path)
+        return original(path, cursor)
+
+    monkeypatch.setattr(exchange, 'mark_notified', record)
+    return marked
+
+
+def retry_codex_queue(directory, monkeypatch, notices, during_sleep):
+    """Fail the first handoff, run DURING_SLEEP on retry backoff, then succeed on any retry."""
+    calls, sleeps = [], []
+    outcomes = iter([False, True])
+
+    def notify(options, text):
+        calls.append(text)
+        return next(outcomes)
+
+    def pause(delay):
+        sleeps.append(delay)
+        during_sleep()
+
+    clock = cli.time
+    monkeypatch.setattr(cli, 'notify_session', notify)
+    monkeypatch.setattr(clock, 'sleep', pause)
+    selected = hook_options(directory, '--client', 'codex')
+    selected.session_id = 'thread-under-test'
+    selected.notice_failed = True
+    result = cli.queue_notice(selected, notices)
+    return selected, result, calls, sleeps
+
+
+def test_confirmed_topic_during_retry_sleep_skips_retry_and_wakes_on_later_message(tmp_path, monkeypatch):
+    first, = due_notices(tmp_path, 'first')
+    marked = spy_mark_notified(monkeypatch)
+    selected, result, calls, sleeps = retry_codex_queue(
+        tmp_path, monkeypatch, [first], lambda: confirm_topic(first['path'], '7-0'))
+    had_awaiting_read = hasattr(selected, 'awaiting_read')
+    awaiting = cli.outstanding_reads(selected)
+    reader = {**cli.session_reader(selected), 'awaiting_read': awaiting}
+    rows = [{'id': '8-0', 'session_id': 'peer', 'conversation_id': 'first', 'text': 'later'}]
+
+    async def next_arrival():
+        async with client_for(rows) as client:
+            return await exchange.next_notice(client, first['path'], reader, 0)
+
+    later = asyncio.run(next_arrival())
+    assert (result, len(calls), sleeps, selected.notice_failed, marked, had_awaiting_read, later['through']) == (
+        False, 1, [cli.ERROR_RETRY_SECONDS], False, [], False, '8-0')
+
+
+def test_multi_topic_retry_names_and_records_only_the_remaining_unread_topic(tmp_path, monkeypatch):
+    first, second = due_notices(tmp_path, 'first', 'second')
+    marked = spy_mark_notified(monkeypatch)
+    selected, result, calls, sleeps = retry_codex_queue(
+        tmp_path, monkeypatch, [first, second], lambda: confirm_topic(first['path'], '7-0'))
+    tracker = selected.awaiting_read
+    tracked = set(tracker.positions)
+    saved = exchange.read_state(second['path'])
+    expected_calls = [
+        cli.notice_text([first, second]),
+        cli.notice_text([second]),
+    ]
+    retry_delay = cli.ERROR_RETRY_SECONDS
+    assert (result, calls, sleeps, marked, saved['notified'], tracked, selected.notice_failed) == (
+        False, expected_calls, [retry_delay], [second['path']], '7-0', {second['path']}, False)
+
+
+def test_read_but_unconfirmed_topic_still_retries_after_initial_failure(tmp_path, monkeypatch):
+    first, = due_notices(tmp_path, 'first')
+    selected, result, calls, sleeps = retry_codex_queue(
+        tmp_path, monkeypatch, [first], lambda: exchange.settle_read(first['path'], '7-0', ['7-0']))
+    saved = exchange.read_state(first['path'])
+    assert (result, len(calls), sleeps, saved['delivered'], saved['pending'], selected.notice_failed) == (
+        False, 2, [cli.ERROR_RETRY_SECONDS], '7-0', ['7-0'], False)
+
+
+def test_redelivered_topic_still_retries_after_initial_failure(tmp_path, monkeypatch):
+    first, = due_notices(tmp_path, 'first')
+    exchange.settle_read(first['path'], '7-0', ['7-0'])
+    exchange.redeliver_unconfirmed(tmp_path, 'thread-under-test')
+    selected, result, calls, sleeps = retry_codex_queue(tmp_path, monkeypatch, [first], lambda: None)
+    saved = exchange.read_state(first['path'])
+    assert (result, len(calls), sleeps, saved['notified'], saved['delivered'], saved['pending'],
+            selected.notice_failed) == (
+        False, 2, [cli.ERROR_RETRY_SECONDS], '7-0', '7-0', ['7-0'], False)
+
+
+def test_closed_topic_during_retry_sleep_skips_retry_without_error(tmp_path, monkeypatch):
+    first, = due_notices(tmp_path, 'first')
+    marked = spy_mark_notified(monkeypatch)
+    target = {**TARGET, 'conversation_id': 'first'}
+    selected, result, calls, sleeps = retry_codex_queue(
+        tmp_path, monkeypatch, [first], lambda: exchange.close_exchange(tmp_path, 'thread-under-test', target))
+    assert (result, len(calls), sleeps, first['path'].exists(), marked, hasattr(selected, 'awaiting_read'),
+            selected.notice_failed) == (
+        False, 1, [cli.ERROR_RETRY_SECONDS], False, [], False, False)
+
+
+def test_corrupted_topic_during_retry_sleep_raises_instead_of_settling(tmp_path, monkeypatch):
+    first, = due_notices(tmp_path, 'first')
+    with pytest.raises(ValueError):
+        retry_codex_queue(tmp_path, monkeypatch, [first], lambda: first['path'].write_text('{'))
+
+
 def test_two_clients_complete_an_exchange_through_the_http_contract(tmp_path, monkeypatch, capsys):
     """Adapter wiring without any model: Claude asks, a Codex receiver is notified, the reply wakes Claude."""
     secret_directory = tmp_path / '.env'

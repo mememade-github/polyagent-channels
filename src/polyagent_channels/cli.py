@@ -1115,25 +1115,51 @@ def rewake_claude(options, notices):
 
 def queue_notice(options, notices):
     """Only advance the notice position after the client accepts the handoff."""
-    if deliver_notice(options, notice_text(notices)):
+    delivered = deliver_notices(options, notices)
+    if delivered is None:
+        options.notice_failed = True
+        record_hook(options, 'notify_failed')
+        return False
+    record_delivered(options, delivered)
+    options.notice_failed = False
+    return False
+
+
+def deliver_notices(options, notices):
+    delivered, remaining, attempts = None, notices, 0
+    while delivered is None and attempts < NOTICE_ATTEMPTS:
+        delivered, remaining = attempt_notices(options, remaining)
+        attempts += 1
+    return delivered
+
+
+def attempt_notices(options, notices):
+    if notify_session(options, notice_text(notices)):
+        return notices, []
+    time.sleep(ERROR_RETRY_SECONDS)
+    remaining = pending_notices(notices)
+    if remaining:
+        return None, remaining
+    return [], []
+
+
+def pending_notices(notices):
+    return [notice for notice in notices if notice_still_due(notice)]
+
+
+def notice_still_due(notice):
+    state = exchange.saved_state(notice['path'])
+    if state is None:
+        return False
+    through = exchange.cursor_order(notice['through'])
+    return bool(state['pending']) or any(exchange.cursor_order(state[field]) < through
+                                         for field in ('cursor', 'delivered', 'notified'))
+
+
+def record_delivered(options, notices):
+    if notices:
         record_notified(notices)
         outstanding_reads(options).record(notices)
-        options.notice_failed = False
-        return False
-    options.notice_failed = True
-    record_hook(options, 'notify_failed')
-    return False
-
-
-def deliver_notice(options, text):
-    return any(notify_or_wait(options, text) for _ in range(NOTICE_ATTEMPTS))
-
-
-def notify_or_wait(options, text):
-    if notify_session(options, text):
-        return True
-    time.sleep(ERROR_RETRY_SECONDS)
-    return False
 
 
 def codex_notification(options, text):
