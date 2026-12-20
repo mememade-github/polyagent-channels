@@ -1,4 +1,4 @@
-"""Ask the local Codex app server to start channel reception in its loaded threads."""
+"""Start local Codex reception and check whether its thread is busy."""
 import json
 import os
 import sys
@@ -11,12 +11,15 @@ from websockets.sync.client import unix_connect
 OPEN_SECONDS = 5
 PASS_SECONDS = 90
 CLOSE_SECONDS = 1
+PROBE_SECONDS = 1
+CLIENT_INFO = {'name': 'channels', 'title': 'Polyagent Channels', 'version': '1'}
+CONTROL_ERRORS = (OSError, RuntimeError, WebSocketException, ValueError, KeyError, TypeError, AttributeError)
 
 
 def run():
     try:
         threads = listen()
-    except (OSError, WebSocketException, ValueError, KeyError, TypeError, AttributeError) as error:
+    except CONTROL_ERRORS as error:
         detail = ' '.join(str(error).splitlines()) or type(error).__name__
         print('codex-listen failed: ' + detail, file=sys.stderr)
         return 1
@@ -24,11 +27,21 @@ def run():
     return 0
 
 
+def codex_home():
+    configured = os.getenv('CODEX_HOME')
+    if configured:
+        return Path(configured)
+    return Path.home() / '.codex'
+
+
+def control_socket_path():
+    socket = codex_home() / 'app-server-control/app-server-control.sock'
+    return socket.resolve(strict=True)
+
+
 def listen():
-    home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
-    socket = home / 'app-server-control/app-server-control.sock'
     try:
-        socket_path = socket.resolve(strict=True)
+        socket_path = control_socket_path()
     except FileNotFoundError:
         return {}
     with unix_connect(str(socket_path), open_timeout=OPEN_SECONDS, close_timeout=CLOSE_SECONDS) as connection:
@@ -37,9 +50,7 @@ def listen():
 
 def listen_to_loaded_threads(connection):
     deadline = time.monotonic() + PASS_SECONDS
-    client = {'name': 'channels', 'title': 'Polyagent Channels', 'version': '1'}
-    result(connection, deadline, {'id': 1, 'method': 'initialize', 'params': {'clientInfo': client}})
-    connection.send(json.dumps({'method': 'initialized'}))
+    initialize(connection, deadline)
     threads = result(connection, deadline, {'id': 2, 'method': 'thread/loaded/list', 'params': {}})['data']
     outcomes = {}
     for index, thread in enumerate(threads):
@@ -47,9 +58,38 @@ def listen_to_loaded_threads(connection):
     return outcomes
 
 
-def listen_to_thread(connection, deadline, number, thread):
+def thread_active(thread):
+    """Unknown status falls back to normal delivery through codex queue."""
+    try:
+        return probe_thread(thread)
+    except CONTROL_ERRORS:
+        return False
+
+
+def probe_thread(thread):
+    path = control_socket_path()
+    deadline = time.monotonic() + PROBE_SECONDS
+    with unix_connect(str(path), open_timeout=PROBE_SECONDS, close_timeout=CLOSE_SECONDS) as connection:
+        initialize(connection, deadline)
+        response = read_thread(connection, deadline, 2, thread)
+    if 'error' in response:
+        return False
+    observed = response['result']['thread']
+    return observed['id'] == thread and observed['status']['type'] == 'active'
+
+
+def initialize(connection, deadline):
+    result(connection, deadline, {'id': 1, 'method': 'initialize', 'params': {'clientInfo': CLIENT_INFO}})
+    connection.send(json.dumps({'method': 'initialized'}))
+
+
+def read_thread(connection, deadline, number, thread):
     parameters = {'threadId': thread, 'includeTurns': False}
-    response = request(connection, deadline, {'id': number, 'method': 'thread/read', 'params': parameters})
+    return request(connection, deadline, {'id': number, 'method': 'thread/read', 'params': parameters})
+
+
+def listen_to_thread(connection, deadline, number, thread):
+    response = read_thread(connection, deadline, number, thread)
     if 'error' in response:
         return {}
     source = response['result']['thread']['source']

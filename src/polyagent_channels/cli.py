@@ -27,7 +27,7 @@ import httpx
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidHandshake, InvalidStatus
 
-from polyagent_channels import agy_config, exchange, identity, membership
+from polyagent_channels import agy_config, codex_listen, exchange, identity, membership
 from polyagent_channels.client_config import (CLIENT_PROCESS_VARIABLES, SESSION_RESTART, SESSION_VARIABLES,
                                               ConfigError, ConfigMissing, apply_config, read_config)
 from polyagent_channels.stdio_tools import (ACK_GUIDANCE, CLOSE_DESCRIPTION, CONFIRMATION_RULE, CONNECT_DESCRIPTION,
@@ -86,6 +86,7 @@ AGY_OWNER_LOCK_BUSY = ('Cannot verify receiver ownership because ' + exchange.OW
                        'watch --redeliver command from next_action.')
 OBSERVATION_FRESH_SECONDS = 90
 NOTICE_ATTEMPTS = 3
+ACTIVE_DEFER_POLL_SECONDS = 2
 LIVE_LEASE_SECONDS = 90
 ACTIVE_LEASE_SECONDS = 600
 CLOSED_LEASE_SECONDS = 1
@@ -1119,6 +1120,26 @@ def rewake_claude(options, notices):
     return True
 
 
+def queue_codex_notice(options, notices):
+    """A busy turn may handle its own arrivals. A successful queue call cannot be withdrawn."""
+    deadline = time.monotonic() + exchange.NOTICE_WINDOW_SECONDS
+    session = options.session_id
+    while notices and active_before(session, deadline):
+        time.sleep(ACTIVE_DEFER_POLL_SECONDS)
+        notices = pending_notices(notices)
+    remaining = pending_notices(notices)
+    if not remaining:
+        options.notice_failed = False
+        return False
+    return queue_notice(options, remaining)
+
+
+def active_before(session, deadline):
+    if time.monotonic() >= deadline:
+        return False
+    return codex_listen.thread_active(session)
+
+
 def queue_notice(options, notices):
     """Only advance the notice position after the client accepts the handoff."""
     delivered = deliver_notices(options, notices)
@@ -1196,7 +1217,7 @@ def outstanding_reads(options):
     return options.awaiting_read
 
 
-NOTIFIERS = {'claude': rewake_claude, 'codex': queue_notice, 'agy': queue_notice}
+NOTIFIERS = {'claude': rewake_claude, 'codex': queue_codex_notice, 'agy': queue_notice}
 
 
 def tell_claude_outage(options, outage):
@@ -1943,8 +1964,7 @@ def main():
     parser = command_parser()
     options = parser.parse_args()
     if options.command == 'codex-listen':
-        from polyagent_channels.codex_listen import run as codex_listen
-        sys.exit(codex_listen())
+        sys.exit(codex_listen.run())
     if options.command == 'session-context' and options.client != 'agy':
         sys.exit(print_session_context(options))
     try:

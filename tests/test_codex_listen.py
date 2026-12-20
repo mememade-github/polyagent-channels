@@ -338,3 +338,45 @@ def test_adapter_exit_terminates_pending_startup_pass(control_socket, adapter):
         stopped = disconnected.get(timeout=TEST_SECONDS)
 
     assert stopped
+
+
+@pytest.mark.parametrize('thread,expected', [
+    ({'id': 'target', 'status': {'type': 'active'}}, True),
+    ({'id': 'target', 'status': {'type': 'idle'}}, False),
+    ({'id': 'other', 'status': {'type': 'active'}}, False),
+    ({'id': 'target'}, False),
+])
+def test_busy_probe_reads_only_the_target_thread_metadata(control_socket, thread, expected):
+    requests = queue.Queue()
+
+    def handle(connection):
+        answer(connection, receive(connection), result={})
+        receive(connection)
+        query = receive(connection)
+        requests.put(query)
+        answer(connection, query, result={'thread': thread})
+
+    with app_server(control_socket, handle):
+        active = codex_listen.thread_active('target')
+
+    query = requests.get(timeout=TEST_SECONDS)
+    assert (active, query['method'], query['params']) == (
+        expected, 'thread/read', {'threadId': 'target', 'includeTurns': False})
+
+
+def test_missing_control_socket_allows_immediate_queueing(control_socket):
+    assert not codex_listen.thread_active('target')
+
+
+def test_unresponsive_control_socket_allows_queueing(control_socket, monkeypatch):
+    monkeypatch.setattr(codex_listen, 'PROBE_SECONDS', 0.2)
+
+    def handle(connection):
+        receive(connection)
+        with pytest.raises(ConnectionClosed):
+            receive(connection)
+
+    with app_server(control_socket, handle):
+        active = codex_listen.thread_active('target')
+
+    assert not active

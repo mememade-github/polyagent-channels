@@ -2118,3 +2118,62 @@ def test_two_clients_complete_an_exchange_through_the_http_contract(tmp_path, mo
             and 'peer result' not in woken.err
             and [row['text'] for row in answer['messages']] == ['peer result 51'] and answer['messages'][0]['for_you'] is True
             and rows[0]['session_id'] == 'claude-session' and rows[1]['reply_to'] == '1-0')
+
+
+@pytest.fixture
+def busy_codex(tmp_path, monkeypatch):
+    selected = hook_options(tmp_path, '--client', 'codex')
+    selected.session_id = 'thread-under-test'
+    attempts = []
+    statuses = iter([True, False])
+    listener = cli.codex_listen
+    monkeypatch.setattr(listener, 'thread_active', lambda session: next(statuses))
+    monkeypatch.setattr(cli, 'notify_session', lambda options, text: attempts.append(text) or True)
+    return selected, attempts
+
+
+def test_codex_busy_turn_handles_arrival_before_queue(tmp_path, monkeypatch, busy_codex):
+    selected, attempts = busy_codex
+    notice, = due_notices(tmp_path, 'first')
+    path = notice['path']
+    clock = cli.time
+    monkeypatch.setattr(clock, 'sleep', lambda delay: confirm_topic(path, '7-0'))
+    notify = cli.NOTIFIERS['codex']
+    notify(selected, [notice])
+    rows = [{'id': '8-0', 'session_id': 'peer', 'conversation_id': 'first', 'text': 'later'}]
+    reader = cli.session_reader(selected)
+    later = asyncio.run(next_arrival(path, rows, reader))
+    assert (attempts, later) == ([], {**notice, 'through': '8-0'})
+
+
+def test_codex_idle_after_active_turn_queues_only_unresolved_topics(tmp_path, monkeypatch, busy_codex):
+    selected, attempts = busy_codex
+    done, pending, unread = due_notices(tmp_path, 'done', 'pending', 'unread')
+
+    def read_during_turn(delay):
+        confirm_topic(done['path'], '7-0')
+        exchange.settle_read(pending['path'], '7-0', ['7-0'])
+
+    clock = cli.time
+    monkeypatch.setattr(clock, 'sleep', read_during_turn)
+    notify = cli.NOTIFIERS['codex']
+    notify(selected, [done, pending, unread])
+    assert attempts == [cli.notice_text([pending, unread])]
+
+
+def test_codex_stuck_active_status_cannot_suppress_unread_work(tmp_path, monkeypatch, busy_codex):
+    selected, attempts = busy_codex
+    notices = due_notices(tmp_path, 'first')
+    clock = cli.time
+    now = 0
+
+    def expire_window(delay):
+        nonlocal now
+        now += exchange.NOTICE_WINDOW_SECONDS
+
+    monkeypatch.setattr(clock, 'monotonic', lambda: now)
+    monkeypatch.setattr(clock, 'sleep', expire_window)
+    notify = cli.NOTIFIERS['codex']
+    notify(selected, notices)
+    expected = cli.notice_text(notices)
+    assert (attempts, now) == ([expected], exchange.NOTICE_WINDOW_SECONDS)

@@ -636,6 +636,14 @@ For startup constraints see [Known limits](PROJECT.md#known-limits).
 When a receiver exits after handing off a notice, it announces `active` for up
 to 600 seconds and records `notified` locally. After handing off a notice, the Claude Code receiver restarts when the turn ends.
 
+**Codex during a turn.** Before queueing a message notice, the receiver asks
+the local Codex app server for the target thread's status without its turns.
+While the thread is active, the receiver waits up to 30
+seconds for the current turn to handle the messages. It skips topics that
+the turn has fully confirmed. Unread or unconfirmed work still gets a notice
+when the thread becomes idle, the wait expires or status is unavailable.
+An accepted queue entry can still run after a later read has cleared the work.
+
 **Codex and Antigravity bursts.** After a successful handoff the receiver groups
 later arrivals on that topic until the default read reaches the notified cursor
 or 30 seconds elapse. Other topics remain independent.
