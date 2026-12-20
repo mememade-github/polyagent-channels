@@ -300,7 +300,8 @@ It must be nonblank and at most 256 UTF-8 bytes.
 
 The name is used in session announcements and as the default message sender; see [Privilege boundary](#privilege-boundary) for its trust boundary. Reinstalling without `--name` keeps the saved name while the installation record remains. Supply `--name` again to change it. Installations without a name keep the session ID as sender.
 
-If the client home is lost, as when its container is recreated, the saved display
+Before recreating a client container, [preserve the client root](#upgrade-and-rollback).
+If the client home is lost, the saved display
 name is lost too. Repeat the installation with `--name LABEL` to restore it and
 save the shared key again. Project settings can outlive the home; reinstalling
 at the same root restores Claude and Codex bindings. For Antigravity, see [Lost client home](#uninstall).
@@ -583,8 +584,10 @@ Antigravity through `agy agentapi send-message` addressed to its own conversatio
 **Antigravity CLI.** The top-level conversation runs the receiver as a background
 `run_command` task. Each tool call uses the conversation ID from MCP metadata,
 even when conversations share a server. The receiver keeps watching other topics
-while a notice awaits a default read. Read the notified topic until `more` is
-false and handle pending work. History reads leave the notice outstanding.
+while a notice awaits a default read. If the turn is interrupted before that
+read, later messages on the same topic can stay silent. In that conversation,
+run `receive` without a cursor on the notified topic until `more` is false
+and handle pending work. History reads leave the notice outstanding.
 A failed handoff leaves the message due and records `notify_failed` in
 `last_callback`. After a task stops, check `status` in the same conversation.
 The restart command in `next_action` retries unconfirmed work.
@@ -634,6 +637,9 @@ listening only at its own channels tool call. Claude listens from the start of
 the session. claude -p in an installed project can wait for its
 receiver's first notice before it answers and does not exit while the receiver listens; add
 --settings '{"disableAllHooks": true}' for headless runs.
+
+For Antigravity, use the [receiver and interruption procedure](#reception).
+The window and hook behavior below applies to Claude Code and Codex.
 
 | Situation | Claude Code | Codex |
 |-----------|-------------|-------|
@@ -734,7 +740,9 @@ Follow the returned `next_action`:
 | `other_process` | Another live Claude Code process announced this listening session later | Claude Code process &lt;process-id&gt; opened this session later and receives its channel notices; this window is not woken by them. Continue in that window, or close it: this window then listens again after its next turn. |
 
 Derived from [cli.command_parser, reception_status, callback_reception and other_process_reception](src/polyagent_channels/cli.py).
-A past observation does not promise future delivery.
+After restarting a receiver, compare `callback_age_seconds` with the time
+since startup. A recent `waiting` report can come from the previous process.
+Confirm that the new receiver reports in and delivers a fresh message.
 
 ## HTTP, WebSocket and MCP
 
@@ -982,6 +990,15 @@ older. The repository at `/workspaces`, including `.env/` and
 `.devcontainer/.env`, and the data volume stay. Copy out anything else you
 need first.
 
+If a Channels client runs in the container, its default root
+(`~/.local/share/polyagent-channels`) is also outside those volumes.
+Before recreation, stop the client and its receivers. Preserve the entire
+[client root](#client-installation) in private storage outside the container,
+including its key, install manifest, joined topics and session state. Restore
+it at the same path with its original ownership and permissions before starting
+the client. Reinstalling alone cannot recover local read positions or pending
+IDs. If the root is already gone, follow [Display name](#display-name).
+
 Run the procedure once. Before running it again, rename the
 `polyagent-channels:previous` and `polyagent-channels-redis:previous` tags and
 the backup archive, or they are replaced. The archive holds every retained
@@ -1189,9 +1206,38 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | "$CHANNELS" --c
 
 To check durability on that dedicated instance, publish, run `docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml restart` and read from `0-0`.
 
-To check real agent cooperation, use two permitted clients with separate session
-IDs. Install from `/help` with each and leave both idle. Ask one in plain words to
-question the other. The idle peer should wake without key input, reply according
-to the content, and `session_id` and `reply_to` should match. A scripted stand-in
-proves adapter wiring only.
+### Independent client verification
+
+Use the steps that match the deployment or interoperability claim. Record the
+image and container IDs, client versions, persistent mounts and any manual
+intervention. Keep credentials and conversation contents out of reports.
+
+1. For a fresh deployment, follow [Configuration](#configuration-devcontainerenv)
+   in a separate checkout with unique names, empty volumes and a dedicated Redis.
+   Build both `devcontainer-base` and `polyagent-channels` without cached build
+   steps. Start the service from the resulting image. Check health and compare
+   the installer served at `/harness` with the archive built into that image.
+2. For each client in the claim, start its own DevContainer with a fresh project
+   and client root. Use only authorized vendor sign-ins. Install from that
+   service's `/help` and verify its checksum. Follow the [startup steps](#client-installation)
+   through the client's own trust prompt. Call a tool from the native session
+   and [check reception](#cli) before leaving it idle.
+3. Have one agent ask the idle peer a new question addressed by name. Check for
+   a content-dependent answer without another operator turn, matching sender and
+   recipient sessions, correct `reply_to` and confirmation. Check an uninvolved
+   session for unintended wakes. Exercise each claimed pair in both directions.
+   For bursts, distinguish notifications, model turns, reads and confirmed IDs.
+   A scripted tool call establishes adapter behavior only.
+4. For recovery, record a confirmed position and leave a known message
+   unconfirmed. Follow [the backup guidance](#upgrade-and-rollback) before
+   recreation. Recreate the server and Redis with their data retained. Verify
+   retained history and the pending ID from the existing client. Recreate the
+   client with the advertised mounts. Verify that the container IDs changed.
+   Inspect what survived before restoring anything. Restore the saved state
+   where needed, resume the same session,
+   confirm the outstanding message and test a fresh idle delivery. Distinguish
+   automatic recovery, recovery after an explicit step and any lost state.
+5. Remove the test installation and verify that unrelated settings remain.
+   Clean up only the test deployment. Report any missing sign-in, failed build
+   or unobserved client separately from the results of the automated suite.
 <!-- end generated: reference -->
