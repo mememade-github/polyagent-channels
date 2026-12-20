@@ -98,10 +98,18 @@ TOOLS = [
 
 def claude_session(options, params):
     """The spawn-time ID goes stale on /clear, so the session announced for this client process wins."""
-    pointer = exchange.client_pointer(options.state_dir, os.getppid())
-    if pointer and pointer.is_file() and not pointer.is_symlink():
-        return pointer.read_text().strip()
+    parent = os.getppid()
+    pointer = exchange.client_pointer(options.state_dir, parent)
+    if readable_pointer(pointer):
+        text = pointer.read_text(encoding='utf-8')
+        return text.strip()
     return os.environ['CLAUDE_CODE_SESSION_ID']
+
+
+def readable_pointer(pointer):
+    if not pointer or pointer.is_symlink():
+        return False
+    return pointer.is_file()
 
 
 def codex_session(options, params):
@@ -111,10 +119,7 @@ def codex_session(options, params):
 
 def agy_session(options, params):
     """One Antigravity MCP process can serve several conversations."""
-    conversation = exchange.validate_session_id(params['_meta']['antigravity.google/conversation_id'])
-    if conversation.startswith('-'):
-        raise ValueError('session_invalid')
-    return conversation
+    return params['_meta']['antigravity.google/conversation_id']
 
 
 SESSIONS = {'claude': claude_session, 'codex': codex_session, 'agy': agy_session}
@@ -306,7 +311,11 @@ def call(options, params, receivers):
 
 
 def session_command(options, params, receivers):
-    session = SESSIONS[options.client](options, params)
+    select_session = SESSIONS[options.client]
+    selected = select_session(options, params)
+    session = exchange.validate_session_id(selected)
+    if session.startswith('-'):
+        raise ValueError('session_invalid')
     prefix = [sys.executable, sys.argv[0], '--config', options.config, '--client', options.client,
               '--session-id', session, '--project', str(Path.cwd())]
     if options.client == 'codex':

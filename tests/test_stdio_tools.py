@@ -92,7 +92,13 @@ def test_agy_shared_server_routes_concurrent_messages_by_call_metadata(tmp_path,
     assert ([result['isError'] for result in results], delivered) == ([False, False], {'first': 'first', 'second': 'second'})
 
 
-@pytest.mark.parametrize('metadata', [{}, {'threadId': 'codex'}, {'antigravity.google/conversation_id': '-bad'},
+@pytest.mark.parametrize('metadata', [{}, {'threadId': 'codex'}, {'antigravity.google/conversation_id': ''},
+                                      {'antigravity.google/conversation_id': '   '},
+                                      {'antigravity.google/conversation_id': None},
+                                      {'antigravity.google/conversation_id': 123},
+                                      {'antigravity.google/conversation_id': '-bad'},
+                                      {'antigravity.google/conversation_id': '--url=http://example'},
+                                      {'antigravity.google/conversation_id': 'bad id'},
                                       {'antigravity.google/conversation_id': []}])
 def test_agy_invalid_metadata_never_uses_the_environment(tmp_path, monkeypatch, executed, metadata):
     monkeypatch.setenv('ANTIGRAVITY_CONVERSATION_ID', 'unrelated')
@@ -101,9 +107,55 @@ def test_agy_invalid_metadata_never_uses_the_environment(tmp_path, monkeypatch, 
     assert (result['isError'], executed) == (True, [])
 
 
-def test_codex_without_thread_metadata_fails_visibly_and_sends_nothing(tmp_path, executed):
-    result = stdio_tools.call(adapter_options(tmp_path, 'codex'), {'name': 'publish', 'arguments': {'text': 'hello'}}, stdio_tools.Receivers())
-    assert result['isError'] is True and executed == []
+@pytest.mark.parametrize('metadata', [
+    {}, {'_meta': None}, {'_meta': []}, {'_meta': {}},
+    *[{'_meta': {'threadId': value}} for value in ('', '   ', None, 123, [], '-bad', '--url=http://example', 'bad id')],
+])
+def test_codex_invalid_thread_metadata_fails_before_starting_receiver_or_cli(tmp_path, monkeypatch, executed, metadata):
+    receivers = stdio_tools.Receivers()
+    started = []
+    process = stdio_tools.subprocess
+    monkeypatch.setattr(process, 'Popen', lambda command, **kwargs: started.append(command))
+    params = {'name': 'publish', 'arguments': {'text': 'hello'}, **metadata}
+    result = stdio_tools.call(adapter_options(tmp_path, 'codex'), params, receivers)
+    assert (result['isError'], executed, started) == (True, [], [])
+
+
+@pytest.mark.parametrize('session_id', ['', '   ', '-bad', '--url=http://example', 'bad id'])
+def test_claude_invalid_env_session_id_fails_before_running_cli(tmp_path, monkeypatch, executed, session_id):
+    monkeypatch.setenv('CLAUDE_CODE_SESSION_ID', session_id)
+    result = stdio_tools.call(adapter_options(tmp_path, 'claude'), {'name': 'status', 'arguments': {}}, None)
+    assert (result['isError'], executed) == (True, [])
+
+
+@pytest.mark.parametrize('content', [b'', b'   \n', b'-bad\n', b'--url=http://example\n', b'bad id\n', b'\xff\xfe'])
+def test_claude_invalid_pointer_session_id_fails_before_running_cli(tmp_path, monkeypatch, executed, content):
+    options = adapter_options(tmp_path, 'claude')
+    monkeypatch.setenv('CLAUDE_CODE_SESSION_ID', 'stale-session')
+    state_directory = options.state_dir
+    parent_pid = os.getppid()
+    pointer = exchange.client_pointer(state_directory, parent_pid)
+    directory = pointer.parent
+    directory.mkdir(parents=True)
+    pointer.write_bytes(content)
+    result = stdio_tools.call(options, {'name': 'status', 'arguments': {}}, None)
+    assert (result['isError'], executed) == (True, [])
+
+
+def test_claude_symlink_pointer_is_ignored_and_valid_env_wins(tmp_path, monkeypatch, executed):
+    options = adapter_options(tmp_path, 'claude')
+    monkeypatch.setenv('CLAUDE_CODE_SESSION_ID', 'spawn-time-session')
+    target = tmp_path / 'external-session'
+    target.write_text('symlink-session')
+    state_directory = options.state_dir
+    parent_pid = os.getppid()
+    pointer = exchange.client_pointer(state_directory, parent_pid)
+    directory = pointer.parent
+    directory.mkdir(parents=True)
+    pointer.symlink_to(target)
+    result = stdio_tools.call(options, {'name': 'status', 'arguments': {}}, None)
+    command = executed[0][0]
+    assert (result['isError'], command[command.index('--session-id') + 1]) == (False, 'spawn-time-session')
 
 
 def test_message_text_travels_through_stdin_only(tmp_path, monkeypatch, executed):
