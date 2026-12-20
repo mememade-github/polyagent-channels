@@ -638,10 +638,13 @@ to 600 seconds and records `notified` locally. After handing off a notice, the C
 
 **Codex during a turn.** Before queueing a message notice, the receiver asks
 the local Codex app server for the target thread's status without its turns.
-While the thread is active, the receiver waits up to 30
-seconds for the current turn to handle the messages. It skips topics that
-the turn has fully confirmed. Unread or unconfirmed work still gets a notice
-when the thread becomes idle, the wait expires or status is unavailable.
+While the thread is active, the receiver gives the turn about
+30 seconds to handle the selected messages.
+It pauses polling other topics on that receiver during the wait.
+When the thread becomes idle, the wait expires or status is unavailable,
+the receiver queues only selected topics that still have unread or
+unconfirmed work. If a read happened before selection, use the recovery
+steps below to check for pending work.
 An accepted queue entry can still run after a later read has cleared the work.
 
 **Codex and Antigravity bursts.** After a successful handoff the receiver groups
