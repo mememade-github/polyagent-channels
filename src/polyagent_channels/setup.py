@@ -105,6 +105,10 @@ def managed_binding(command):
         if any(Path(word).name == 'channels' for word in words[1:]):
             raise SetupError('Ambiguous indirect receiver; inspect indicated native hook position')
         return None
+    return verified_hook(executable, words)
+
+
+def verified_hook(executable, words):
     if not executable.is_absolute():
         raise SetupError('Ambiguous hook; inspect indicated native hook position')
     try:
@@ -570,7 +574,9 @@ def hook_binding_status(root, project, client):
 def execute(options):
     root = canonical_path(options.target)
     project = canonical_path(options.project)
-    clients = [options.client] if options.client else list(SESSION_VARIABLES)
+    clients = list(SESSION_VARIABLES)
+    if options.client:
+        clients = [options.client]
     # A mistyped --project must not become a new directory tree. Uninstall creates nothing, so it skips this check.
     if options.action != 'uninstall' and not project.is_dir():
         raise SetupError(f'Project directory {project} does not exist or is not a directory; pass an existing --project')
@@ -726,98 +732,151 @@ def installation_matches(options, root, project):
 
 
 def install(options, root, project, git_binding=None, program=None, filter_notice=''):
-    config = canonical_path(root / 'config.json')
-    wrapper = canonical_path(root / 'bin/channels')
-    archive = canonical_path(root / 'harness.pyz')
-    key = canonical_path(root / '.env/channel.key')
-    url = service_url(options.url)
-    saved_url = read_config(config) if config.exists() else None
-    if saved_url is not None and saved_url != url:
-        raise SetupError(f'This root uses {saved_url}. Install with --url {shlex.quote(saved_url)} '
-                         'to add a project or client to the same service. Shared URL change for every project and '
-                         f'client of this root: {address_command(root)}')
+    url = installation_url(root, options.url)
     binding = native_binding(project, options.client)
-    command = binding_command(root, options.client)
+    wrapper = canonical_path(root / 'bin/channels')
     manifest = manifest_data(root)
     earlier = recorded_bindings(manifest, project, options.client)
     existing = next(iter(earlier), {})
-    previous, binding_bytes, created = [], b'', []
-    if options.client == 'claude':
-        replaceable = REPLACEABLE_WITH_FLAG if options.replace else ()
-        binding_bytes, previous, created = claude_settings(binding, command, replaceable)
-    if options.client == 'codex':
-        binding_bytes, created = codex_config(binding, wrapper)
-        legacy_hooks_update(project, root)
-    if options.client == 'agy':
-        settings, hooks, created = agy_config.installation(binding, wrapper, existing)
-        binding_bytes = json_bytes(settings)
-    content = wrapper_content(Path(os.path.abspath(sys.executable)), root)
-    if wrapper.exists() and wrapper.read_bytes() != content and managed_wrapper_root(wrapper) is None:
-        raise SetupError('Unrelated wrapper; preserving it')
-    source = canonical_path(sys.argv[0])
-    if archive.exists() and not archive_owned(archive):
-        raise SetupError('Unrelated archive; preserving it')
-    key_bytes = protected_key(options.key_file) if options.key_file else None
-    if key.exists() and key_bytes is not None and protected_key(key).strip() != key_bytes.strip():
-        raise SetupError('Existing shared key differs; preserving it')
-    if options.client == 'claude' and claude_tool_registration(project, wrapper) == 'foreign':
-        raise SetupError('Another MCP server named channels is configured for this project; inspect it with claude mcp get channels')
-    result = {'action': options.action, 'root': str(root), 'binding': str(binding), 'command': command,
+    record = binding_record(root, project, options.client)
+    name = options.name
+    if name is None:
+        name = existing.get('name')
+    if name is not None:
+        record['name'] = name
+    record['created'] = existing.get('created', [])
+    documents, previous, created = prepare_binding(options, root, record, existing)
+    content = checked_wrapper(root, wrapper)
+    key = canonical_path(root / '.env/channel.key')
+    key_bytes = installation_key(key, options.key_file)
+    result = {'action': options.action, 'root': str(root), 'binding': str(binding), 'command': record['command'],
               'previous_bindings': previous, 'key': str(key), 'resume_command': native_resume_command(options.client, project),
               'next_step': next_step(options.client, filter_notice)}
     if options.action == 'plan':
         print(json.dumps(result))
         return
+    install_files(root, manifest, {'config.json': config_content(url), 'bin/channels': content}, key_bytes)
+    record_ownership(root, manifest, record)
+    prepare_project(root, record, created)
+    binding.parent.mkdir(parents=True, exist_ok=True)
+    if options.client == 'agy':
+        install_agy_hooks(root, manifest, record, documents, created)
+    if git_binding:
+        write_filtered_binding(git_binding, program, wrapper, record)
+    if not git_binding:
+        atomic_write(binding, documents[binding])
+    record['created'] = sorted(set(record['created']).union(created))
+    record_ownership(root, manifest, record)
+    if git_binding:
+        git_binding.check_driver_config()
+    print(json.dumps(result))
+
+
+def installation_url(root, requested):
+    config = canonical_path(root / 'config.json')
+    url = service_url(requested)
+    if not config.exists():
+        return url
+    saved_url = read_config(config)
+    if saved_url is not None and saved_url != url:
+        raise SetupError(f'This root uses {saved_url}. Install with --url {shlex.quote(saved_url)} '
+                         'to add a project or client to the same service. Shared URL change for every project and '
+                         f'client of this root: {address_command(root)}')
+    return url
+
+
+def prepare_binding(options, root, record, existing):
+    binding = Path(record['path'])
+    project = Path(record['project'])
+    wrapper = root / 'bin/channels'
+    if options.client == 'agy':
+        settings, hooks, created = agy_config.installation(binding, wrapper, existing)
+        record['agy_entries'] = existing.get('agy_entries', {})
+        record['agy_pending'] = agy_config.signatures(wrapper)
+        hook_path = binding.with_name(agy_config.HOOKS_FILE)
+        return {binding: json_bytes(settings), hook_path: json_bytes(hooks)}, [], created
+    if options.client == 'codex':
+        body, created = codex_config(binding, wrapper)
+        legacy_hooks_update(project, root)
+        return {binding: body}, [], created
+    replaceable = ()
+    if options.replace:
+        replaceable = REPLACEABLE_WITH_FLAG
+    body, previous, created = claude_settings(binding, record['command'], replaceable)
+    if claude_tool_registration(project, wrapper) == 'foreign':
+        raise SetupError('Another MCP server named channels is configured for this project; inspect it with claude mcp get channels')
+    return {binding: body}, previous, created
+
+
+def checked_wrapper(root, wrapper):
+    interpreter = Path(os.path.abspath(sys.executable))
+    content = wrapper_content(interpreter, root)
+    if wrapper.exists() and wrapper.read_bytes() != content and managed_wrapper_root(wrapper) is None:
+        raise SetupError('Unrelated wrapper; preserving it')
+    archive = canonical_path(root / 'harness.pyz')
+    if archive.exists() and not archive_owned(archive):
+        raise SetupError('Unrelated archive; preserving it')
+    return content
+
+
+def installation_key(key, source):
+    if not source:
+        return None
+    supplied = protected_key(source)
+    if key.exists() and protected_key(key).strip() != supplied.strip():
+        raise SetupError('Existing shared key differs; preserving it')
+    return supplied
+
+
+def install_files(root, manifest, files, key_bytes):
+    source = canonical_path(sys.argv[0])
     if source.suffix != '.pyz' or not archive_owned(source):
         raise SetupError('Install requires the downloaded zipapp')
-    files = {'harness.pyz': source.read_bytes(), 'config.json': config_content(url),
-             'bin/channels': content}
-    for directory in (root, wrapper.parent, key.parent):
+    files = {'harness.pyz': source.read_bytes(), **files}
+    key = root / '.env/channel.key'
+    for directory in (root, root / 'bin', key.parent):
         canonical_path(directory).mkdir(parents=True, exist_ok=True, mode=0o700)
     key.parent.chmod(0o700)
     if key_bytes is not None and not key.exists():
         atomic_write(key, key_bytes, 0o600)
+    modes = {'bin/channels': 0o700}
     for name, body in files.items():
-        atomic_write(root / name, body, 0o700 if name == 'bin/channels' else 0o600)
+        atomic_write(root / name, body, modes.get(name, 0o600))
         manifest['files'][name] = digest(body)
-    previously_created = existing.get('created', [])
-    record = binding_record(root, project, options.client)
-    name = options.name
-    if name is None and earlier:
-        name = earlier[0].get('name')
-    if name is not None:
-        record['name'] = name
-    # Ownership is recorded before the client changes, so uninstall can undo a run that fails part way. What this run
-    # creates joins the record only once it exists, so a failed run never claims a settings file it did not write.
-    if options.client == 'agy':
-        record['agy_entries'] = existing.get('agy_entries', {})
-        record['agy_pending'] = agy_config.signatures(wrapper)
-    record_ownership(root, manifest, {**record, 'created': previously_created})
-    if options.client == 'codex':
-        remove_legacy_codex_hook(project, root)
-        if not binding.parent.exists():
-            created.append('directory')
-    if options.client == 'claude':
-        register_claude_tools(project, wrapper)
-    binding.parent.mkdir(parents=True, exist_ok=True)
-    if options.client == 'agy':
-        atomic_write(binding.with_name(agy_config.HOOKS_FILE), json_bytes(hooks))
-        written = {'hooks_file', 'directory'}.intersection(created)
-        record_ownership(root, manifest, {**record, 'created': sorted(written.union(previously_created))})
-        record['agy_entries'] = record.pop('agy_pending')
-    if git_binding:
-        legacy_ownership = () if git_binding.has_assignment() else previously_created
-        binding_bytes = filtered_config(binding, wrapper, legacy_ownership)
-        git_binding.enable(program, atomic_write)
-        git_binding.cleanup_binding_temps()
-        atomic_write(binding, binding_bytes, prefix=git_binding.binding_prefix)
-        git_binding.refresh()
-    else:
-        atomic_write(binding, binding_bytes)
-    record_ownership(root, manifest, {**record, 'created': sorted({*previously_created, *created})})
-    if git_binding:
-        git_binding.check_driver_config()
-    print(json.dumps(result))
+
+
+def prepare_project(root, record, created):
+    project = Path(record['project'])
+    if record['client'] == 'claude':
+        register_claude_tools(project, root / 'bin/channels')
+    if record['client'] != 'codex':
+        return
+    remove_legacy_codex_hook(project, root)
+    binding = Path(record['path'])
+    if not binding.parent.exists():
+        created.append('directory')
+
+
+def install_agy_hooks(root, manifest, record, documents, created):
+    """Checkpoint the first file before publishing the MCP binding so interrupted installs remain removable."""
+    binding = Path(record['path'])
+    hook_path = binding.with_name(agy_config.HOOKS_FILE)
+    atomic_write(hook_path, documents[hook_path])
+    written = {'hooks_file', 'directory'}.intersection(created)
+    record_ownership(root, manifest, {**record, 'created': sorted(written.union(record['created']))})
+    record['agy_entries'] = record.pop('agy_pending')
+
+
+def write_filtered_binding(git_binding, program, wrapper, record):
+    binding = Path(record['path'])
+    legacy_ownership = record['created']
+    if git_binding.has_assignment():
+        legacy_ownership = ()
+    body = filtered_config(binding, wrapper, legacy_ownership)
+    git_binding.enable(program, atomic_write)
+    git_binding.cleanup_binding_temps()
+    atomic_write(binding, body, prefix=git_binding.binding_prefix)
+    git_binding.refresh()
 
 
 def record_ownership(root, manifest, record):
@@ -944,42 +1003,77 @@ def uninstall(options, root, project, clients, git_binding=None):
     if options.purge_key and remaining:
         raise SetupError('Cannot purge shared key: another registered project or adapter still depends on this root')
     refuse_busy_session_locks(root)
+    plans = removal_plans(root, project, clients, manifest, git_binding, legacy)
+    bindings_removed = remove_bindings(plans, git_binding)
+    manifest['hooks'] = remaining
+    kept = []
+    if remaining:
+        write_manifest(root, manifest)
+    if not remaining and not legacy:
+        remove_installation_files(root, manifest['files'], removed)
+    remove_legacy_lock_files(project, 'project')
+    follow_up = remove_installation_key(options, root, project, removed)
+    # Pruning comes last: this process holds the root until it finishes and changes nothing afterwards.
+    prune_empty_directories(root)
+    if legacy and root.exists():
+        kept.append(str(root) + ' (legacy ownership across projects unknown; shared files preserved)')
+    unconfirmed = unconfirmed_work(root)
+    print(json.dumps({'action': 'uninstall', 'bindings_removed': bindings_removed,
+                      'removed': removed, 'kept': kept + remaining_paths(root), 'purge_key_command': follow_up,
+                      'unconfirmed': unconfirmed,
+                      'discard_unconfirmed_command': discard_command(root, unconfirmed) if not manifest['hooks'] else None,
+                      'note': UNINSTALL_NOTICE}))
+
+
+def removal_plans(root, project, clients, manifest, git_binding, legacy):
+    """Validate every client before changing any of its files."""
     plans = []
     for client in clients:
         records = recorded_bindings(manifest, project, client)
-        record = records[0] if records else None
+        record = next(iter(records), None)
         if client == 'agy' and not record:
             continue
         if client == 'codex' and git_binding:
             plan = codex_removal_plan(root, project, record, legacy, git_binding)
-        else:
-            plan = REMOVAL_PLANS[client](root, project, record, legacy)
+            plans.append((client, plan))
+            continue
+        plan = REMOVAL_PLANS[client](root, project, record, legacy)
         plans.append((client, plan))
-    bindings_removed = []
+    return plans
+
+
+def remove_bindings(plans, git_binding):
+    removed = []
     for client, plan in plans:
-        binding = git_binding if client == 'codex' else None
-        write = binding.metadata_writer(atomic_write) if binding and binding.has_assignment() else atomic_write
-        changed = apply_removal(plan, write)
-        if binding:
-            changed = binding.disable(atomic_write) or changed
-        if changed:
-            bindings_removed.append({'client': client, 'path': str(plan[0])})
-    manifest['hooks'] = remaining
-    kept = []
-    if manifest['hooks']:
-        write_manifest(root, manifest)
-    if not manifest['hooks'] and not legacy:
-        for name, expected in manifest['files'].items():
-            if name not in ('harness.pyz', 'config.json', 'bin/channels'):
-                raise SetupError('Unknown manifest file; preserving it')
-            path = canonical_path(root / name)
-            if path.exists() and digest(path.read_bytes()) == expected:
-                path.unlink()
-                removed.append(str(path))
-        (root / 'install-manifest.json').unlink(missing_ok=True)
-        remove_generated_state(root, removed)
-        remove_legacy_lock_files(root, 'root')
-    remove_legacy_lock_files(project, 'project')
+        if remove_binding(client, plan, git_binding):
+            removed.append({'client': client, 'path': str(plan[0])})
+    return removed
+
+
+def remove_binding(client, plan, binding):
+    if client != 'codex' or not binding:
+        return apply_removal(plan, atomic_write)
+    write = atomic_write
+    if binding.has_assignment():
+        write = binding.metadata_writer(atomic_write)
+    changed = apply_removal(plan, write)
+    return binding.disable(atomic_write) or changed
+
+
+def remove_installation_files(root, files, removed):
+    for name, expected in files.items():
+        if name not in ('harness.pyz', 'config.json', 'bin/channels'):
+            raise SetupError('Unknown manifest file; preserving it')
+        path = canonical_path(root / name)
+        if path.exists() and digest(path.read_bytes()) == expected:
+            path.unlink()
+            removed.append(str(path))
+    (root / 'install-manifest.json').unlink(missing_ok=True)
+    remove_generated_state(root, removed)
+    remove_legacy_lock_files(root, 'root')
+
+
+def remove_installation_key(options, root, project, removed):
     key = canonical_path(root / '.env/channel.key')
     if options.purge_key and key.exists():
         key.unlink()
@@ -993,16 +1087,7 @@ def uninstall(options, root, project, clients, git_binding=None):
         if installer.is_file():
             follow_up = shlex.join(['python3', str(installer), 'uninstall',
                                    '--target', str(root), '--project', str(project), '--purge-key'])
-    # Pruning comes last: this process holds the root until it finishes and changes nothing afterwards.
-    prune_empty_directories(root)
-    if legacy and root.exists():
-        kept.append(str(root) + ' (legacy ownership across projects unknown; shared files preserved)')
-    unconfirmed = unconfirmed_work(root)
-    print(json.dumps({'action': 'uninstall', 'bindings_removed': bindings_removed,
-                      'removed': removed, 'kept': kept + remaining_paths(root), 'purge_key_command': follow_up,
-                      'unconfirmed': unconfirmed,
-                      'discard_unconfirmed_command': discard_command(root, unconfirmed) if not manifest['hooks'] else None,
-                      'note': UNINSTALL_NOTICE}))
+    return follow_up
 
 
 def purge_fallback_command(root, key):
