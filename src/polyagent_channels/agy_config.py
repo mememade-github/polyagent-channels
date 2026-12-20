@@ -162,9 +162,7 @@ def created_items(value):
     return {item for item in value if isinstance(item, str) and item in CREATED_ITEMS}
 
 
-def update_removed_servers(settings, entries, changed, created):
-    if not changed:
-        return
+def replace_servers(settings, entries, created):
     if not entries and 'mcpServers' in created:
         del settings['mcpServers']
         return
@@ -206,7 +204,8 @@ class SettingsDocument:
         updated = dict(self._content)
         entries = dict(servers(updated))
         changed = entries.pop(SERVER, None) is not None
-        update_removed_servers(updated, entries, changed, created)
+        if changed:
+            replace_servers(updated, entries, created)
         body = remaining_json(updated, 'file', created)
         return path, changed, body, created
 
