@@ -1,4 +1,5 @@
 """Synthetic bundled installer lifecycle and preservation checks."""
+import argparse
 import concurrent.futures
 import fcntl
 import hashlib
@@ -16,9 +17,10 @@ import time
 from types import SimpleNamespace
 import zipfile
 
+import httpx
 import pytest
 
-from polyagent_channels import agy_config, exchange, membership, setup
+from polyagent_channels import agy_config, cli, exchange, membership, setup
 from polyagent_channels.stdio_tools import session_context
 from polyagent_channels.setup import main as setup_main
 from polyagent_channels.setup import (CLAUDE_TOOL_RULE, CODEX_SETTING, NEXT_STEP, PLAIN_CALLBACK_SECONDS, SetupError, codex_block,
@@ -1416,6 +1418,427 @@ def test_uninstall_preserves_hardlink_at_owner_lock_name(artifact, tmp_path):
     os.link(target, lock)
     removed = invoke(artifact, 'uninstall', '--target', root, '--project', tmp_path, cwd=tmp_path)
     assert (removed.returncode, lock.exists(), lock.stat().st_nlink, target.exists()) == (0, True, 2, True)
+
+
+DUPLICATE_TOP_LEVEL_PAYLOAD = (
+    '{"timestamp": 1700000000.0, "state": {"nested": 1}, "state": "error", "session_id": "__SESSION__", '
+    '"outage": {"since": 1700000000.5, "told": false, "cause": "down"}}'
+)
+DUPLICATE_OUTAGE_CAUSE_PAYLOAD = (
+    '{"timestamp": 1700000000.0, "state": "error", "session_id": "__SESSION__", '
+    '"outage": {"since": 1700000000.5, "told": false, "cause": {"detail": "keep"}, "cause": "down"}}'
+)
+
+
+def write_diagnostic_record(state_directory, session_id, record):
+    text = json.dumps(record)
+    return write_diagnostic_text(state_directory, session_id, text)
+
+
+def write_diagnostic_text(state_directory, session_id, text):
+    path = diagnostic_file(state_directory, session_id)
+    directory = path.parent
+    directory.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding='utf-8')
+    return path
+
+
+def read_diagnostic_record(state_directory, session_id):
+    path = diagnostic_file(state_directory, session_id)
+    text = path.read_text(encoding='utf-8')
+    return path, json.loads(text)
+
+
+def record_agy_starting_outage(state_directory, session_id, owner_pid=4242):
+    options = diagnostic_options(state_directory, session_id)
+    record_synthetic_outage(options)
+    cli.record_agy_owner(options, owner_pid)
+    return diagnostic_file(state_directory, session_id)
+
+
+def record_synthetic_outage(options):
+    failure = httpx.ConnectError('synthetic outage')
+    return cli.note_outage(options, failure)
+
+
+def diagnostic_options(state_directory, session_id):
+    return argparse.Namespace(state_dir=str(state_directory), session_id=session_id, url='http://127.0.0.1:18765')
+
+
+def create_diagnostic_symlink(state_directory, session_id, target):
+    link = diagnostic_file(state_directory, session_id)
+    directory = link.parent
+    directory.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(target)
+    return link
+
+
+def diagnostic_file(state_directory, session_id):
+    return exchange.session_directory(state_directory, session_id) / 'last-hook.json'
+
+
+def write_external_outage_target(target, session_id):
+    record = {'timestamp': 1700000000.0, 'state': 'error', 'session_id': session_id,
+              'outage': valid_outage_payload()}
+    text = json.dumps(record)
+    target.write_text(text, encoding='utf-8')
+    return target
+
+
+def valid_outage_payload():
+    return {'since': 1700000000.5, 'told': False, 'cause': 'no answer from the channel service at http://127.0.0.1:18765'}
+
+
+def install_root(artifact, tmp_path, client='agy'):
+    installed = invoke(artifact, 'install', *args(tmp_path, client), cwd=tmp_path)
+    return installed, tmp_path / 'root'
+
+
+def uninstall_and_discard(artifact, root, project):
+    removed = uninstall_root(artifact, root, project)
+    discarded = run_discard_command(removed, project)
+    return removed, discarded
+
+
+def uninstall_root(artifact, root, project):
+    return invoke(artifact, 'uninstall', '--target', root, '--project', project, cwd=project)
+
+
+def run_discard_command(removed, working_directory):
+    command = discard_unconfirmed_command(removed)
+    return subprocess.run(['sh', '-c', command], cwd=working_directory, capture_output=True, text=True, timeout=15)
+
+
+def discard_unconfirmed_command(removed):
+    output = removed.stdout
+    return json.loads(output)['discard_unconfirmed_command']
+
+
+def test_valid_diagnostic_accepts_note_outage_record(tmp_path):
+    options = diagnostic_options(tmp_path, 'outage-session')
+    record_synthetic_outage(options)
+    path, record = read_diagnostic_record(tmp_path, 'outage-session')
+    assert (record['state'], set(record['outage']), setup.valid_diagnostic(path)) == (
+        'error', {'since', 'told', 'cause'}, True)
+
+
+def test_valid_diagnostic_accepts_record_told_outage(tmp_path):
+    options = diagnostic_options(tmp_path, 'told-session')
+    outage = record_synthetic_outage(options)
+    cli.record_told(options, outage)
+    path, record = read_diagnostic_record(tmp_path, 'told-session')
+    assert (record['state'], record['outage']['told'], setup.valid_diagnostic(path)) == ('error', True, True)
+
+
+def test_valid_diagnostic_accepts_record_agy_owner_without_outage(tmp_path):
+    options = diagnostic_options(tmp_path, 'agy-starting-clean')
+    cli.record_agy_owner(options, 4242)
+    path, record = read_diagnostic_record(tmp_path, 'agy-starting-clean')
+    assert (record['state'], record['owner_pid'], 'outage' in record, setup.valid_diagnostic(path)) == (
+        'starting', 4242, False, True)
+
+
+def test_valid_diagnostic_accepts_record_agy_owner_preserving_outage(tmp_path):
+    record_agy_starting_outage(tmp_path, 'agy-starting-outage')
+    path, record = read_diagnostic_record(tmp_path, 'agy-starting-outage')
+    assert (record['state'], record['owner_pid'], set(record['outage']), setup.valid_diagnostic(path)) == (
+        'starting', 4242, {'since', 'told', 'cause'}, True)
+
+
+def test_valid_diagnostic_accepts_agy_error_outage_with_owner_pid(tmp_path):
+    options = diagnostic_options(tmp_path, 'agy-error-outage')
+    cli.record_agy_owner(options, 4242)
+    record_synthetic_outage(options)
+    path, record = read_diagnostic_record(tmp_path, 'agy-error-outage')
+    assert (record['state'], record['owner_pid'], set(record['outage']), setup.valid_diagnostic(path)) == (
+        'error', 4242, {'since', 'told', 'cause'}, True)
+
+
+def test_valid_diagnostic_accepts_record_hook_preserving_outage(tmp_path):
+    options = diagnostic_options(tmp_path, 'waiting-outage')
+    record_synthetic_outage(options)
+    cli.record_hook(options, 'waiting')
+    path, record = read_diagnostic_record(tmp_path, 'waiting-outage')
+    assert (record['state'], set(record['outage']), setup.valid_diagnostic(path)) == (
+        'waiting', {'since', 'told', 'cause'}, True)
+
+
+def test_valid_diagnostic_accepts_integer_outage_since(tmp_path):
+    record = {'timestamp': 1700000000, 'state': 'error', 'session_id': 'integer-since',
+              'outage': {'since': 1700000000, 'told': False, 'cause': 'prior outage'}}
+    path = write_diagnostic_record(tmp_path, 'integer-since', record)
+    assert setup.valid_diagnostic(path) is True
+
+
+@pytest.mark.parametrize('callback_id', [None, 'legacy-callback-1'])
+@pytest.mark.parametrize('state', ['wait', 'callback_observed', 'peer'])
+def test_valid_diagnostic_preserves_legacy_callback_id_and_states(tmp_path, callback_id, state):
+    record = {'timestamp': 1700000000, 'state': state, 'session_id': 'legacy-session', 'callback_id': callback_id}
+    path = write_diagnostic_record(tmp_path, 'legacy-session', record)
+    assert setup.valid_diagnostic(path) is True
+
+
+@pytest.mark.parametrize('outage', [
+    None,
+    [],
+    'down',
+    True,
+    123,
+    {},
+    {'since': 100.0, 'told': False},
+    {'since': 100.0, 'cause': 'down'},
+    {'told': False, 'cause': 'down'},
+    {'since': 100.0, 'told': False, 'cause': 'down', 'extra': 1},
+    {'since': True, 'told': False, 'cause': 'down'},
+    {'since': '100.0', 'told': False, 'cause': 'down'},
+    {'since': None, 'told': False, 'cause': 'down'},
+    {'since': 10**400, 'told': False, 'cause': 'down'},
+    {'since': 100.0, 'told': 1, 'cause': 'down'},
+    {'since': 100.0, 'told': 0, 'cause': 'down'},
+    {'since': 100.0, 'told': 'false', 'cause': 'down'},
+    {'since': 100.0, 'told': None, 'cause': 'down'},
+    {'since': 100.0, 'told': False, 'cause': 123},
+    {'since': 100.0, 'told': False, 'cause': None},
+    {'since': 100.0, 'told': False, 'cause': ''},
+    {'since': 100.0, 'told': False, 'cause': '   '},
+])
+def test_valid_diagnostic_rejects_malformed_outage_payloads(tmp_path, outage):
+    record = {'timestamp': 1700000000.0, 'state': 'error', 'session_id': 'bad-outage', 'outage': outage}
+    path = write_diagnostic_record(tmp_path, 'bad-outage', record)
+    assert setup.valid_diagnostic(path) is False
+
+
+@pytest.mark.parametrize('payload', [
+    '{"timestamp": NaN, "state": "waiting", "session_id": "non-finite"}',
+    '{"timestamp": Infinity, "state": "waiting", "session_id": "non-finite"}',
+    '{"timestamp": -Infinity, "state": "waiting", "session_id": "non-finite"}',
+    '{"timestamp": 1700000000.0, "state": "error", "session_id": "non-finite", '
+    '"outage": {"since": NaN, "told": false, "cause": "down"}}',
+    '{"timestamp": 1700000000.0, "state": "error", "session_id": "non-finite", '
+    '"outage": {"since": Infinity, "told": false, "cause": "down"}}',
+    '{"timestamp": 1700000000.0, "state": "error", "session_id": "non-finite", '
+    '"outage": {"since": -Infinity, "told": false, "cause": "down"}}',
+])
+def test_valid_diagnostic_rejects_non_finite_times(tmp_path, payload):
+    path = write_diagnostic_text(tmp_path, 'non-finite', payload)
+    assert setup.valid_diagnostic(path) is False
+
+
+@pytest.mark.parametrize('payload', [
+    DUPLICATE_TOP_LEVEL_PAYLOAD.replace('__SESSION__', 'duplicate-keys'),
+    '{"timestamp": 1700000000.0, "timestamp": 1700000000.0, "state": "waiting", "session_id": "duplicate-keys"}',
+    '{"timestamp": 1700000000.0, "state": "waiting", "session_id": "other-session", "session_id": "duplicate-keys"}',
+    '{"timestamp": 1700000000.0, "state": "starting", "session_id": "duplicate-keys", "owner_pid": "bad", "owner_pid": 4242}',
+    '{"timestamp": 1700000000.0, "state": "waiting", "\\u0073tate": "waiting", "session_id": "duplicate-keys"}',
+    '{"timestamp": 1700000000.0, "state": "error", "session_id": "duplicate-keys", '
+    '"outage": {"custom": true}, "outage": {"since": 1700000000.5, "told": false, "cause": "down"}}',
+    DUPLICATE_OUTAGE_CAUSE_PAYLOAD.replace('__SESSION__', 'duplicate-keys'),
+    '{"timestamp": 1700000000.0, "state": "error", "session_id": "duplicate-keys", '
+    '"outage": {"since": 1700000000.5, "told": false, "cause": "first", "cause": "second"}}',
+    '{"timestamp": 1700000000.0, "state": "error", "session_id": "duplicate-keys", '
+    '"outage": {"since": "bad", "since": 1700000000.5, "told": false, "cause": "down"}}',
+    '{"timestamp": 1700000000.0, "state": "error", "session_id": "duplicate-keys", '
+    '"outage": {"since": 1700000000.5, "told": 1, "told": false, "cause": "down"}}',
+    '{"timestamp": 1700000000.0, "state": "error", "session_id": "duplicate-keys", '
+    '"outage": {"since": 1700000000.5, "told": false, "cause": {"detail": 1, "detail": 2}, "cause": "down"}}',
+])
+def test_valid_diagnostic_rejects_duplicate_member_names(tmp_path, payload):
+    path = write_diagnostic_text(tmp_path, 'duplicate-keys', payload)
+    assert setup.valid_diagnostic(path) is False
+
+
+@pytest.mark.parametrize('overrides', [
+    {'extra': 'foreign'},
+    {'owner_pid': True},
+    {'owner_pid': 0},
+    {'owner_pid': -5},
+    {'owner_pid': '4242'},
+    {'callback_id': 123},
+    {'callback_id': 'bad/callback'},
+    {'state': 'unknown'},
+    {'state': ['error']},
+    {'timestamp': True},
+    {'timestamp': '1700000000'},
+    {'timestamp': 10**400},
+    {'session_id': 'other-session'},
+])
+def test_valid_diagnostic_rejects_invalid_top_level_fields(tmp_path, overrides):
+    record = {'timestamp': 1700000000.0, 'state': 'error', 'session_id': 'bad-top-level',
+              'outage': valid_outage_payload(), **overrides}
+    path = write_diagnostic_record(tmp_path, 'bad-top-level', record)
+    assert setup.valid_diagnostic(path) is False
+
+
+@pytest.mark.parametrize('text', ['[]', '"text"', '123', '{"timestamp":'])
+def test_valid_diagnostic_rejects_non_object_and_malformed_json(tmp_path, text):
+    path = write_diagnostic_text(tmp_path, 'bad-json', text)
+    assert setup.valid_diagnostic(path) is False
+
+
+def test_valid_diagnostic_rejects_oversized_outage_record(tmp_path):
+    record = {'timestamp': 1700000000.0, 'state': 'error', 'session_id': 'oversized-outage',
+              'outage': {'since': 1700000000.0, 'told': False, 'cause': 'x' * exchange.STATE_MAX_BYTES}}
+    path = write_diagnostic_record(tmp_path, 'oversized-outage', record)
+    assert setup.valid_diagnostic(path) is False
+
+
+def test_valid_diagnostic_rejects_symlink_diagnostic_file(tmp_path):
+    target = write_external_outage_target(tmp_path / 'external-diagnostic.json', 'symlink-diag')
+    link = create_diagnostic_symlink(tmp_path, 'symlink-diag', target)
+    assert setup.valid_diagnostic(link) is False
+
+
+def test_valid_diagnostic_rejects_symlinked_session_directory(tmp_path):
+    real_directory = tmp_path / 'real-session'
+    real_directory.mkdir()
+    write_external_outage_target(real_directory / 'last-hook.json', 'symlink-dir')
+    state_directory = tmp_path / 'state'
+    state_directory.mkdir()
+    session_link = exchange.session_directory(state_directory, 'symlink-dir')
+    session_link.symlink_to(real_directory)
+    assert setup.valid_diagnostic(session_link / 'last-hook.json') is False
+
+
+def test_uninstall_removes_generated_note_outage_diagnostic(artifact, tmp_path):
+    installed, root = install_root(artifact, tmp_path, 'codex')
+    options = diagnostic_options(root / 'state', 'uninstall-outage')
+    record_synthetic_outage(options)
+    removed = uninstall_root(artifact, root, tmp_path)
+    assert (installed.returncode, removed.returncode, root.exists()) == (0, 0, False)
+
+
+def test_uninstall_removes_generated_agy_starting_outage_diagnostic(artifact, tmp_path):
+    installed, root = install_root(artifact, tmp_path)
+    record_agy_starting_outage(root / 'state', 'uninstall-agy-starting')
+    removed = uninstall_root(artifact, root, tmp_path)
+    assert (installed.returncode, removed.returncode, root.exists()) == (0, 0, False)
+
+
+def test_uninstall_removes_generated_agy_error_outage_diagnostic_with_owner_pid(artifact, tmp_path):
+    installed, root = install_root(artifact, tmp_path)
+    options = diagnostic_options(root / 'state', 'uninstall-agy-error')
+    cli.record_agy_owner(options, 4242)
+    record_synthetic_outage(options)
+    removed = uninstall_root(artifact, root, tmp_path)
+    assert (installed.returncode, removed.returncode, root.exists()) == (0, 0, False)
+
+
+def test_uninstall_preserves_malformed_outage_and_foreign_file_while_removing_valid_outage(artifact, tmp_path):
+    installed, root = install_root(artifact, tmp_path)
+    valid_diagnostic_path = record_agy_starting_outage(root / 'state', 'valid-with-foreign')
+    foreign = valid_diagnostic_path.parent / 'user-notes.txt'
+    foreign.write_text('keep-foreign', encoding='utf-8')
+    bad_record = {'timestamp': 1700000000.0, 'state': 'error', 'session_id': 'malformed-outage',
+                  'outage': {**valid_outage_payload(), 'extra': 'keep'}}
+    malformed_path = write_diagnostic_record(root / 'state', 'malformed-outage', bad_record)
+    removed = uninstall_root(artifact, root, tmp_path)
+    foreign_text = foreign.read_text(encoding='utf-8')
+    assert (installed.returncode, removed.returncode, valid_diagnostic_path.exists(),
+            foreign_text, malformed_path.exists()) == (0, 0, False, 'keep-foreign', True)
+
+
+@pytest.mark.parametrize('session_id, template', [
+    ('duplicate-top-level-uninstall', DUPLICATE_TOP_LEVEL_PAYLOAD),
+    ('duplicate-outage-uninstall', DUPLICATE_OUTAGE_CAUSE_PAYLOAD),
+])
+def test_uninstall_preserves_duplicate_key_diagnostic(artifact, tmp_path, session_id, template):
+    installed, root = install_root(artifact, tmp_path)
+    payload = template.replace('__SESSION__', session_id)
+    diagnostic = write_diagnostic_text(root / 'state', session_id, payload)
+    removed = uninstall_root(artifact, root, tmp_path)
+    preserved = diagnostic.read_text(encoding='utf-8')
+    assert (installed.returncode, removed.returncode, diagnostic.exists(), preserved) == (0, 0, True, payload)
+
+
+def test_uninstall_preserves_symlink_diagnostic_pointing_to_valid_outage(artifact, tmp_path):
+    installed, root = install_root(artifact, tmp_path)
+    target = write_external_outage_target(tmp_path / 'external-outage.json', 'symlink-uninstall')
+    link = create_diagnostic_symlink(root / 'state', 'symlink-uninstall', target)
+    removed = uninstall_root(artifact, root, tmp_path)
+    assert (installed.returncode, removed.returncode, link.is_symlink(), target.exists()) == (0, 0, True, True)
+
+
+def test_finish_removal_cleans_up_valid_outage_diagnostic_after_receiver_stops(artifact, tmp_path):
+    installed, root = install_root(artifact, tmp_path)
+    directory = exchange.session_directory(root / 'state', 'outlived-outage')
+    directory.mkdir(parents=True)
+    options = diagnostic_options(root / 'state', 'outlived-outage')
+    with exchange.receiver_slot(directory):
+        cli.record_agy_owner(options, 4242)
+        removed = uninstall_root(artifact, root, tmp_path)
+        record_synthetic_outage(options)
+    finish_removal(root)
+    assert (installed.returncode, removed.returncode, root.exists()) == (0, 0, False)
+
+
+def test_uninstall_preserves_valid_outage_diagnostic_when_work_is_unconfirmed(artifact, tmp_path):
+    installed, root = install_root(artifact, tmp_path)
+    topic = pending_session(root, 'pending-outage')
+    diagnostic = record_agy_starting_outage(root / 'state', 'pending-outage')
+    removed = uninstall_root(artifact, root, tmp_path)
+    command = discard_unconfirmed_command(removed)
+    assert (installed.returncode, removed.returncode, topic.exists(), diagnostic.exists(),
+            str(diagnostic) in command) == (0, 0, True, True, True)
+
+
+def test_discard_command_removes_valid_outage_diagnostic_and_empties_state(artifact, tmp_path):
+    installed, root = install_root(artifact, tmp_path)
+    pending_session(root, 'discard-outage')
+    record_agy_starting_outage(root / 'state', 'discard-outage')
+    removed, discarded = uninstall_and_discard(artifact, root, tmp_path)
+    state = root / 'state'
+    assert (installed.returncode, removed.returncode, discarded.returncode, state.exists()) == (0, 0, 0, False)
+
+
+def test_discard_command_preserves_malformed_outage_diagnostic(artifact, tmp_path):
+    installed, root = install_root(artifact, tmp_path)
+    topic = pending_session(root, 'discard-bad-outage')
+    bad_record = {'timestamp': 1700000000.0, 'state': 'error', 'session_id': 'discard-bad-outage',
+                  'outage': {**valid_outage_payload(), 'extra': 1}}
+    diagnostic = write_diagnostic_record(root / 'state', 'discard-bad-outage', bad_record)
+    removed, discarded = uninstall_and_discard(artifact, root, tmp_path)
+    assert (installed.returncode, removed.returncode, discarded.returncode, topic.exists(), diagnostic.exists()) == (
+        0, 0, 0, False, True)
+
+
+@pytest.mark.parametrize('session_id, template', [
+    ('duplicate-top-level-discard', DUPLICATE_TOP_LEVEL_PAYLOAD),
+    ('duplicate-outage-discard', DUPLICATE_OUTAGE_CAUSE_PAYLOAD),
+])
+def test_discard_command_preserves_duplicate_key_diagnostic(artifact, tmp_path, session_id, template):
+    installed, root = install_root(artifact, tmp_path)
+    topic = pending_session(root, session_id)
+    payload = template.replace('__SESSION__', session_id)
+    diagnostic = write_diagnostic_text(root / 'state', session_id, payload)
+    removed, discarded = uninstall_and_discard(artifact, root, tmp_path)
+    command = discard_unconfirmed_command(removed)
+    preserved = diagnostic.read_text(encoding='utf-8')
+    assert (installed.returncode, removed.returncode, discarded.returncode, topic.exists(),
+            str(diagnostic) in command, diagnostic.exists(), preserved) == (0, 0, 0, False, False, True, payload)
+
+
+def test_discard_command_preserves_symlink_outage_diagnostic(artifact, tmp_path):
+    installed, root = install_root(artifact, tmp_path)
+    topic = pending_session(root, 'discard-link-outage')
+    target = write_external_outage_target(tmp_path / 'external-discard-outage.json', 'discard-link-outage')
+    link = create_diagnostic_symlink(root / 'state', 'discard-link-outage', target)
+    removed, discarded = uninstall_and_discard(artifact, root, tmp_path)
+    assert (installed.returncode, removed.returncode, discarded.returncode, topic.exists(),
+            link.is_symlink(), target.exists()) == (0, 0, 0, False, True, True)
+
+
+def test_discard_command_removes_valid_outage_diagnostic_and_keeps_foreign_file(artifact, tmp_path):
+    installed, root = install_root(artifact, tmp_path)
+    topic = pending_session(root, 'discard-foreign')
+    options = diagnostic_options(root / 'state', 'discard-foreign')
+    record_synthetic_outage(options)
+    diagnostic = diagnostic_file(root / 'state', 'discard-foreign')
+    foreign = diagnostic.parent / 'keep.txt'
+    foreign.write_text('preserve-foreign', encoding='utf-8')
+    removed, discarded = uninstall_and_discard(artifact, root, tmp_path)
+    foreign_text = foreign.read_text(encoding='utf-8')
+    assert (installed.returncode, removed.returncode, discarded.returncode, topic.exists(),
+            diagnostic.exists(), foreign_text) == (0, 0, 0, False, False, 'preserve-foreign')
 
 
 def test_purge_shared_key_refused_before_callback_changes(artifact, tmp_path):

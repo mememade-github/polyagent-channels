@@ -5,6 +5,7 @@ import fcntl
 from functools import partial
 import stat
 import json
+import math
 import os
 import shlex
 import shutil
@@ -18,8 +19,8 @@ from pathlib import Path
 
 from polyagent_channels import agy_config
 from polyagent_channels.client_config import SESSION_RESTART, SESSION_VARIABLES, ConfigError, default_root, read_config, service_url
-from polyagent_channels.exchange import OWNER_LOCK_FILE, RECEPTION_TIMEOUT
-from polyagent_channels.identity import MAX_MEMBER_LABEL_BYTES, is_identifier
+from polyagent_channels.exchange import OWNER_LOCK_FILE, RECEPTION_TIMEOUT, STATE_MAX_BYTES
+from polyagent_channels.identity import MAX_MEMBER_LABEL_BYTES, is_identifier, is_session_id
 
 from polyagent_channels.codex_config import (CODEX_SETTING, SetupError, codex_block, codex_config,
                                              codex_config_removed, filtered_config, has_registration, is_immediate_unload,
@@ -1270,23 +1271,88 @@ def discard_command(root, unconfirmed):
     return command + ' && ' + shlex.join(['rmdir', '--', *map(str, emptied)]) if emptied else command
 
 
-def valid_diagnostic(path):
-    from polyagent_channels.exchange import validate_session_id
+DIAGNOSTIC_REQUIRED_FIELDS = frozenset({'timestamp', 'state', 'session_id'})
+DIAGNOSTIC_OPTIONAL_FIELDS = frozenset({'callback_id', 'owner_pid', 'outage'})
+DIAGNOSTIC_STATES = frozenset({'absent', 'expired', 'starting', 'wait', 'waiting', 'callback_observed', 'peer',
+                               'error', 'config_error', 'notify_failed', 'notified'})
+OUTAGE_FIELDS = frozenset({'since', 'told', 'cause'})
 
-    if path.is_symlink() or not path.is_file():
+
+def valid_diagnostic(path):
+    if not is_local_diagnostic_file(path):
         return False
+    data = read_diagnostic_document(path)
+    if data is None:
+        return False
+    return valid_diagnostic_record(data, path.parent)
+
+
+def is_local_diagnostic_file(path):
+    if path.is_symlink():
+        return False
+    parent = path.parent
+    if parent.is_symlink():
+        return False
+    return is_bounded_regular_file(path)
+
+
+def is_bounded_regular_file(path):
     try:
-        data = json.loads(path.read_text())
-        if set(data) - {'callback_id', 'owner_pid'} != {'timestamp', 'state', 'session_id'}:
-            return False
-        session_id = validate_session_id(data['session_id'])
-        return (digest(session_id.encode('ascii')) == path.parent.name
-                and type(data['timestamp']) in (int, float)
-                and valid_owner_pid(data)
-                and data['state'] in ('absent', 'expired', 'starting', 'wait', 'waiting', 'callback_observed', 'peer', 'error',
-                                      'config_error', 'notify_failed', 'notified'))
-    except (OSError, ValueError, TypeError, KeyError):
+        details = path.lstat()
+    except OSError:
         return False
+    mode = details.st_mode
+    if not stat.S_ISREG(mode):
+        return False
+    return details.st_size <= STATE_MAX_BYTES
+
+
+def read_diagnostic_document(path):
+    try:
+        data = agy_config.document(path)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not data:
+        return None
+    return data
+
+
+def valid_diagnostic_record(data, directory):
+    if set(data) - DIAGNOSTIC_OPTIONAL_FIELDS != DIAGNOSTIC_REQUIRED_FIELDS:
+        return False
+    if not valid_diagnostic_session(data['session_id'], directory.name):
+        return False
+    if not is_finite_time(data['timestamp']):
+        return False
+    if not valid_diagnostic_state(data['state']):
+        return False
+    if not valid_callback_id(data):
+        return False
+    if not valid_owner_pid(data):
+        return False
+    return valid_outage(data)
+
+
+def valid_diagnostic_session(session_id, directory_name):
+    if not is_session_id(session_id):
+        return False
+    encoded = session_id.encode('ascii')
+    return digest(encoded) == directory_name
+
+
+def valid_diagnostic_state(state):
+    if type(state) is not str:
+        return False
+    return state in DIAGNOSTIC_STATES
+
+
+def valid_callback_id(data):
+    if 'callback_id' not in data:
+        return True
+    callback = data['callback_id']
+    if callback is None:
+        return True
+    return is_session_id(callback)
 
 
 def valid_owner_pid(data):
@@ -1294,6 +1360,40 @@ def valid_owner_pid(data):
         return True
     owner = data['owner_pid']
     return type(owner) is int and owner > 0
+
+
+def valid_outage(data):
+    if 'outage' not in data:
+        return True
+    outage = data['outage']
+    if type(outage) is not dict:
+        return False
+    if set(outage) != OUTAGE_FIELDS:
+        return False
+    return valid_outage_fields(outage)
+
+
+def valid_outage_fields(outage):
+    if not is_finite_time(outage['since']):
+        return False
+    if type(outage['told']) is not bool:
+        return False
+    return valid_outage_cause(outage['cause'])
+
+
+def is_finite_time(value):
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def valid_outage_cause(cause):
+    if type(cause) is not str:
+        return False
+    return bool(cause.strip())
 
 
 def remove_generated_state(root, removed):
