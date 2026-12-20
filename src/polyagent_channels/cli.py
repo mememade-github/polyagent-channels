@@ -66,10 +66,16 @@ AGY_OTHER_PROCESS = ('Antigravity CLI process {process} owns the active backgrou
                      'so this window may not be woken by its notices. Continue in that process, or close it or stop '
                      'its background receiver task, then check status here and start the receiver from next_action '
                      'once reception is receiver_stopped.')
-AGY_OWNER_UNKNOWN = ('A background receiver holds this conversation, but its owning Antigravity CLI process cannot '
-                     'be verified, so this window may not be woken. Check whether this window owns the running '
-                     'receiver task, or stop it or close the other Antigravity CLI process, then check status here '
-                     'and start the receiver from next_action once reception is receiver_stopped.')
+AGY_OWNER_UNKNOWN = ('A background receiver holds this conversation, but whether this Antigravity CLI process '
+                     'owns it cannot be verified, so this window may not be woken. Prefer checking status with '
+                     'the native MCP status tool or a single standalone run_command, check whether this window '
+                     'owns the running receiver task, or stop it or close the other Antigravity CLI process, '
+                     'then check status here and start the receiver from next_action once reception is '
+                     'receiver_stopped.')
+AGY_OWNER_UNVERIFIABLE = ('Cannot identify the parent Antigravity CLI process for this receiver; '
+                          'the receiver was not started. Check status with the native MCP status tool or a '
+                          'single standalone run_command, then start the exact watch --redeliver command from '
+                          'next_action as a single standalone run_command in the Antigravity CLI conversation.')
 AGY_OWNER_LOCK_BUSY = ('Cannot verify receiver ownership because ' + exchange.OWNER_LOCK_FILE
                        + ' is already held by another process; the receiver was not started. '
                        'Wait for that process to release it, then check status and run the '
@@ -905,8 +911,14 @@ def agy_receiver_slot(options, owner=None):
     client_owner = owner
     if client_owner is None:
         client_owner = receiver_owner(options)
+    require_agy_owner(client_owner)
     with contextlib.ExitStack() as lifetime:
         yield claim_agy_slot(lifetime, options, client_owner)
+
+
+def require_agy_owner(owner):
+    if type(owner) is not int or owner <= 0:
+        raise ValueError(AGY_OWNER_UNKNOWN_ERROR + ': ' + AGY_OWNER_UNVERIFIABLE)
 
 
 def claim_agy_slot(lifetime, options, owner):
@@ -925,15 +937,13 @@ def enter_or_read_agy_slot(lifetime, options, owner):
     directory = agy_session_directory(options)
     receiver = exchange.receiver_slot(directory)
     if lifetime.enter_context(receiver):
-        acquire_agy_owner_lock(lifetime, directory, owner)
+        acquire_agy_owner_lock(lifetime, directory)
         record_agy_owner(options, owner)
         return True, None
     return False, verified_agy_owner(directory, safe_callback(options))
 
 
-def acquire_agy_owner_lock(lifetime, directory, owner):
-    if owner <= 0:
-        return
+def acquire_agy_owner_lock(lifetime, directory):
     owner_lock = exchange.owner_slot(directory)
     if not lifetime.enter_context(owner_lock):
         raise ValueError(AGY_OWNER_UNKNOWN_ERROR + ': ' + AGY_OWNER_LOCK_BUSY)
@@ -947,9 +957,7 @@ def agy_slot_conflict(holder):
 
 def record_agy_owner(options, owner):
     """Record a starting agy receiver on last-hook.json, preserving any outage while clearing prior waiting."""
-    options.agy_owner = None
-    if owner > 0:
-        options.agy_owner = owner
+    options.agy_owner = owner
     write_record(options, {'state': 'starting', **recorded_outage(options)})
 
 
@@ -1003,6 +1011,8 @@ def current_client_session(options):
 
 
 def owner_alive(pid):
+    if type(pid) is not int or pid <= 0:
+        return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -1315,15 +1325,17 @@ def receiver_slot(options, directory, owner=None):
 
 
 def run_receiver(options, join_default=False, redeliver=False):
-    signal.signal(signal.SIGTERM, lambda *ignored: sys.exit(0))
+    # For watch the owner is the parent at start; after the parent dies os.getppid() names another live process.
+    owner = receiver_owner(options)
+    if options.client == 'agy':
+        require_agy_owner(owner)
     directory = exchange.session_directory(options.state_dir, options.session_id)
     if directory.is_symlink() or Path(options.state_dir).is_symlink():
         raise ValueError('session_state_invalid')
+    signal.signal(signal.SIGTERM, lambda *ignored: sys.exit(0))
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     # Non-agy starts renew open topics before slot checks; agy defers renewal until it owns the slot.
     renew_before_slot(options)
-    # For watch the owner is the parent at start; after the parent dies os.getppid() names another live process.
-    owner = receiver_owner(options)
     with receiver_slot(options, directory, owner) as sole_receiver:
         if not sole_receiver:
             return 0

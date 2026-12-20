@@ -1408,10 +1408,9 @@ def test_agy_watch_refuses_another_process_without_hijacking_or_redelivering(tmp
         True, '5-0', '2-0', ['2-0'], 11111)
 
 
-@pytest.mark.parametrize('parent_pid', [22222, 0])
-def test_agy_watch_refuses_legacy_receiver_slot_with_unknown_owner_message(tmp_path, monkeypatch, parent_pid):
+def test_agy_watch_refuses_legacy_receiver_slot_with_unknown_owner_message(tmp_path, monkeypatch):
     path = opened(tmp_path)
-    monkeypatch.setattr(cli.os, 'getppid', lambda: parent_pid)
+    monkeypatch.setattr(cli.os, 'getppid', lambda: 22222)
     second = agy_installed_options(tmp_path, monkeypatch, 'watch')
     with exchange.receiver_slot(path.parent):
         error = run_agy_watch_expecting_error(second)
@@ -1593,17 +1592,68 @@ def test_agy_owner_lock_preserves_non_empty_file_symlink_and_hardlink(tmp_path, 
     assert (status_during_legacy['reception'], primary_released, intact()) == ('owner_unknown', True, True)
 
 
-def test_agy_claim_with_zero_parent_clears_stale_owner_and_reports_owner_unknown(tmp_path, monkeypatch):
+@pytest.mark.parametrize('pid', [0, -1, -999999, False, True])
+def test_owner_alive_rejects_nonpositive_pids_without_signaling(monkeypatch, pid):
+    called = []
+    monkeypatch.setattr(cli.os, 'kill', lambda target, sig: called.append((target, sig)))
+    assert (cli.owner_alive(pid), called) == (False, [])
+
+
+@pytest.mark.parametrize('parent_pid', [0, -1])
+def test_agy_watch_refuses_nonpositive_parent_before_any_state_or_lock_effects(tmp_path, monkeypatch, parent_pid):
+    exchange.open_exchange(tmp_path, 'native-a', exchange.new_state('native-a', TARGET, 60))
+    path = exchange.owned_state(tmp_path, 'native-a')
+    exchange.settle_read(path, '2-0', ['2-0'])
+    exchange.mark_notified(path, '5-0')
+    before_topic = exchange.read_state(path)
+    diagnostic = path.parent / 'last-hook.json'
+    sentinel = json.dumps({'timestamp': 1234.5, 'session_id': 'native-a', 'state': 'waiting', 'owner_pid': 11111})
+    diagnostic.write_text(sentinel)
+    watched = []
+    monkeypatch.setattr(cli.os, 'getppid', lambda: parent_pid)
+    monkeypatch.setattr(cli, 'watch_until_window_ends', lambda *arguments: watched.append(arguments) or 0)
+    starting = agy_installed_options(tmp_path, monkeypatch, 'watch', '--redeliver')
+    error = run_agy_watch_expecting_error(starting)
+    after_topic = exchange.read_state(path)
+    locks_exist = ((path.parent / 'receiver.lock').exists(), (path.parent / exchange.OWNER_LOCK_FILE).exists())
+    assert (error, after_topic, diagnostic.read_text(), locks_exist, watched) == (
+        cli.AGY_OWNER_UNKNOWN_ERROR + ': ' + cli.AGY_OWNER_UNVERIFIABLE,
+        before_topic, sentinel, (False, False), [])
+
+
+@pytest.mark.parametrize('owner', [0, -1])
+def test_agy_receiver_slot_rejects_nonpositive_owner_without_creating_locks(tmp_path, monkeypatch, owner):
     path = opened(tmp_path)
     selected = agy_installed_options(tmp_path, monkeypatch)
-    diagnostic = path.parent / 'last-hook.json'
-    diagnostic.write_text(json.dumps({'timestamp': time.time(), 'session_id': 'native-a', 'state': 'waiting', 'owner_pid': 11111}))
+    with pytest.raises(ValueError) as failure, cli.agy_receiver_slot(selected, owner=owner):
+        pass
+    locks_exist = ((path.parent / 'receiver.lock').exists(), (path.parent / exchange.OWNER_LOCK_FILE).exists())
+    assert (str(failure.value), locks_exist) == (
+        cli.AGY_OWNER_UNKNOWN_ERROR + ': ' + cli.AGY_OWNER_UNVERIFIABLE, (False, False))
+
+
+def test_agy_watch_cli_exits_nonzero_with_actionable_error_for_zero_parent(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv('ANTIGRAVITY_CONVERSATION_ID', 'native-a')
+    monkeypatch.setenv('ANTIGRAVITY_AGENTAPI_EXE', '/synthetic/agy')
     monkeypatch.setattr(cli.os, 'getppid', lambda: 0)
-    monkeypatch.setenv('AGY_PID', '22222')
-    with cli.receiver_slot(selected, path.parent):
-        saved = cli.last_callback(selected)
-        status = cli.reception_status(agy_installed_options(tmp_path, monkeypatch))
-    assert (saved['state'], 'owner_pid' in saved, status['reception']) == ('starting', False, 'owner_unknown')
+    monkeypatch.setattr(cli.sys, 'argv', ['channels', '--state-dir', str(tmp_path), '--client', 'agy', 'watch', '--redeliver'])
+    with pytest.raises(SystemExit) as exited:
+        cli.main()
+    captured = capsys.readouterr()
+    session_dir = exchange.session_directory(tmp_path, 'native-a')
+    expected = 'channel client failed: ' + cli.AGY_OWNER_UNKNOWN_ERROR + ': ' + cli.AGY_OWNER_UNVERIFIABLE + '\n'
+    assert (exited.value.code, captured.out, captured.err, session_dir.exists()) == (1, '', expected, False)
+
+
+def test_agy_watch_refuses_nonpositive_parent_without_disturbing_active_receiver(tmp_path, monkeypatch):
+    with held_agy_receiver(tmp_path, monkeypatch) as (_, owner_options):
+        monkeypatch.setattr(cli.os, 'getppid', lambda: 0)
+        starting = agy_installed_options(tmp_path, monkeypatch, 'watch', '--redeliver')
+        error = run_agy_watch_expecting_error(starting)
+        still_running = cli.agy_receiver_running(owner_options)
+        saved_callback = cli.last_callback(owner_options)
+    assert (error, still_running, saved_callback['owner_pid']) == (
+        cli.AGY_OWNER_UNKNOWN_ERROR + ': ' + cli.AGY_OWNER_UNVERIFIABLE, True, 11111)
 
 
 def test_agy_client_status_reads_callback_and_reception_from_one_snapshot(tmp_path, monkeypatch, capsys):

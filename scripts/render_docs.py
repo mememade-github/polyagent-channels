@@ -229,7 +229,9 @@ def diagnostics():
                  'Claude Code: ' + cli.other_process_reception({}, '&lt;process-id&gt;')['next_action']
                  + ' Antigravity CLI: ' + cli.agy_other_process_reception({}, '&lt;process-id&gt;')['next_action']))
     rows.append(('owner_unknown',
-                 'An Antigravity receiver holds this conversation, but its owning Antigravity CLI process cannot be verified from an active owner lock and recorded owner PID',
+                 'An Antigravity receiver holds this conversation, but ownership by this window cannot be verified: '
+                 'either the active receiver lacks an active owner lock and positive recorded owner PID, or the '
+                 'requesting Antigravity CLI process PID is missing, invalid or non-positive',
                  cli.agy_owner_unknown_reception({})['next_action']))
     header = '| `reception` | Meaning | Action |\n|-------------|---------|--------|\n'
     return header + '\n'.join('| `' + name + '` | ' + meaning + ' | ' + action + ' |'

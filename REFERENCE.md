@@ -600,15 +600,24 @@ A failed handoff leaves the message due and records `notify_failed` in
 The restart command in `next_action` retries unconfirmed work.
 If another independent Antigravity CLI process opens the same conversation
 while a receiver is running, the existing receiver keeps its slot and is not
-hijacked. Starting `watch` in that other process fails visibly with
-`session_other_process` (or `session_owner_unknown` when
-receiver ownership cannot be verified). Follow
+hijacked. Starting `watch` fails visibly with `session_other_process`
+when another process owns the active receiver, or with
+`session_owner_unknown` when active receiver ownership cannot be
+verified or when the starting `watch` process has no positive parent PID (before
+touching locks, topic deadlines, redelivery or diagnostics). Follow
 `other_process`, `owner_unknown` and `receiver_stopped` in the
 [`status` table](#cli); once the owning receiver ends, `watch --redeliver`
-recovers unread and unconfirmed work. A plain terminal `status` command has no
-requesting Antigravity process PID and reports session-level reception; check
-`status` through that conversation's native MCP tool or `run_command` to verify
-whether this window owns the receiver.
+recovers unread and unconfirmed work. Prefer checking `status` through that
+conversation's native MCP tool (`mcp_channels_status`), or run `status` as a
+single standalone `run_command`. Avoid pipes or compound shell commands (such as
+`|`, `&&` or `;`) when checking ownership or starting `watch`: an intermediate
+shell can replace the Antigravity CLI process as parent and cause a false
+`other_process` report (or record the wrong receiver owner). A plain terminal
+`status` command has no requesting Antigravity process PID and reports
+session-level reception; in native `status`, `owner_unknown` means either the
+running receiver's owner cannot be verified from an active owner lock and
+positive `owner_pid`, or the requesting Antigravity CLI process PID itself is
+missing, invalid or non-positive.
 For startup constraints see [Known limits](PROJECT.md#known-limits).
 
 When a receiver exits after handing off a notice, it announces `active` for up
@@ -762,7 +771,7 @@ Follow the returned `next_action`:
 | `callback_stale` | The report is older than 90 seconds (600 for notified), or its timestamp is invalid | The background receiver report is stale or has an invalid timestamp. If it stays stale while idle: Start a new session in this project. |
 | `callback_observed` | A recent report other than waiting, such as error or notify_failed | The background receiver reported notify_failed. Check the service, key and the last callback state if this persists. |
 | `other_process` | Another live Claude Code process announced this listening session later, or another Antigravity CLI process owns its active receiver | Claude Code: Claude Code process &lt;process-id&gt; opened this session later and receives its channel notices; this window is not woken by them. Continue in that window, or close it: this window then listens again after its next turn. Antigravity CLI: Antigravity CLI process &lt;process-id&gt; owns the active background receiver for this conversation, so this window may not be woken by its notices. Continue in that process, or close it or stop its background receiver task, then check status here and start the receiver from next_action once reception is receiver_stopped. |
-| `owner_unknown` | An Antigravity receiver holds this conversation, but its owning Antigravity CLI process cannot be verified from an active owner lock and recorded owner PID | A background receiver holds this conversation, but its owning Antigravity CLI process cannot be verified, so this window may not be woken. Check whether this window owns the running receiver task, or stop it or close the other Antigravity CLI process, then check status here and start the receiver from next_action once reception is receiver_stopped. |
+| `owner_unknown` | An Antigravity receiver holds this conversation, but ownership by this window cannot be verified: either the active receiver lacks an active owner lock and positive recorded owner PID, or the requesting Antigravity CLI process PID is missing, invalid or non-positive | A background receiver holds this conversation, but whether this Antigravity CLI process owns it cannot be verified, so this window may not be woken. Prefer checking status with the native MCP status tool or a single standalone run_command, check whether this window owns the running receiver task, or stop it or close the other Antigravity CLI process, then check status here and start the receiver from next_action once reception is receiver_stopped. |
 
 Derived from [cli.command_parser, reception_status, callback_reception, other_process_reception, agy_other_process_reception and agy_owner_unknown_reception](src/polyagent_channels/cli.py).
 After restarting a receiver, compare `callback_age_seconds` with the time
