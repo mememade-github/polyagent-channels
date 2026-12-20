@@ -389,6 +389,14 @@ Derived from [auth.checked_key](src/polyagent_channels/auth.py),
 Project bindings contain this computer's client root path. Keep Claude's local
 settings and any untracked Codex configuration out of commits.
 
+Antigravity writes both workspace entries directly. A tracked file shows a
+local change. In this repository the upstream lock covers `.agents/hooks.json`.
+[Remove](#uninstall) the binding with `--client agy` before checking the lock,
+preparing a clean checkout, upgrading or rolling back. Keep the client root.
+Check both files against their pre-install state before staging or updating
+the base. Reinstall locally after the checkout and service checks. A local
+registration must never become part of the upstream pin.
+
 For tracked `.codex/config.toml`, installation normally sets up a required
 Git filter local to this clone. While the local assignment is active, it hides
 the exact filtered registration from Git and restores it when Git writes the
@@ -583,7 +591,10 @@ Antigravity through `agy agentapi send-message` addressed to its own conversatio
 
 **Antigravity CLI.** The top-level conversation runs the receiver as a background
 `run_command` task. Each tool call uses the conversation ID from MCP metadata,
-even when conversations share a server.
+even when conversations share a server. Eager loading does not grant permission
+to use a tool. The client may pause for approval of the receiver or an individual
+`receive`, `publish` or `ack` call, including after resume. Check the native prompt
+and [pending work](#agent-tools) before relying on unattended delivery.
 A failed handoff leaves the message due and records `notify_failed` in
 `last_callback`. After a task stops, check `status` in the same conversation.
 The restart command in `next_action` retries unconfirmed work.
