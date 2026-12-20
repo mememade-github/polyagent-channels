@@ -118,6 +118,18 @@ def command_parser():
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('codex-listen', help=CODEX_LISTEN_HELP, description=CODEX_LISTEN_HELP)
     commands.add_parser('session-context', help=SESSION_CONTEXT_HELP, description=SESSION_CONTEXT_HELP)
+    add_connection_commands(commands)
+    add_publication_command(commands)
+    add_read_commands(commands)
+    commands.add_parser('status', help=STATUS_DESCRIPTION)
+    commands.add_parser('mcp', help='Serve named channel tools to the client over stdio')
+    watcher = commands.add_parser('watch', help='Background receiver for Codex and Antigravity CLI')
+    watcher.add_argument('--redeliver', action='store_true', help='Give a new notice for unconfirmed work')
+    add_exchange_commands(commands)
+    return parser
+
+
+def add_connection_commands(commands):
     key = commands.add_parser('key', help='Save the shared key from stdin, a protected file or hidden prompt')
     key_source = key.add_mutually_exclusive_group()
     key_source.add_argument('--source-file', help='Import a private key file in a private directory; the source is retained')
@@ -130,6 +142,9 @@ def command_parser():
     connection.add_argument('--timeout', type=exchange.positive_seconds, default=exchange.RECEPTION_TIMEOUT,
                             help=f'listening seconds; default %(default)s, maximum {exchange.RECEPTION_TIMEOUT}')
     commands.add_parser('peers', help=PEERS_DESCRIPTION)
+
+
+def add_publication_command(commands):
     publisher = commands.add_parser('publish', help='Publish text, --file PATH or --file - for stdin')
     publisher.add_argument('channel', nargs='?', default=identity.DEFAULT_CHANNEL)
     publisher.add_argument('--conversation-id', default=identity.DEFAULT_CONVERSATION)
@@ -139,6 +154,9 @@ def command_parser():
     publisher.add_argument('--reply-to')
     publisher.add_argument('--sender')
     publisher.add_argument('--to')
+
+
+def add_read_commands(commands):
     for name in ('receive', 'listen'):
         reader = commands.add_parser(name, help='Read after cursor' if name == 'receive' else 'Active WebSocket notifications')
         reader.add_argument('channel', nargs='?', default=identity.DEFAULT_CHANNEL)
@@ -151,12 +169,6 @@ def command_parser():
         reader.add_argument('--timeout', type=int, default=30 if name == 'receive' else 0,
                             help='seconds to wait when nothing is new; default %(default)s' if name == 'receive'
                             else 'seconds to follow; default %(default)s follows until stopped')
-    commands.add_parser('status', help=STATUS_DESCRIPTION)
-    commands.add_parser('mcp', help='Serve named channel tools to the client over stdio')
-    watcher = commands.add_parser('watch', help='Background receiver for Codex and Antigravity CLI')
-    watcher.add_argument('--redeliver', action='store_true', help='Give a new notice for unconfirmed work')
-    add_exchange_commands(commands)
-    return parser
 
 
 def add_exchange_commands(commands):
@@ -1429,9 +1441,10 @@ def run(options):
         return client_status(options, key)
     if options.command in ('wait', 'open', 'close', 'ack'):
         return asyncio.run(run_exchange(options, key))
-    default_read = options.command == 'receive' and options.cursor is None
-    if default_read:
-        options.cursor = receive_cursor(options, key)
+    return run_channel_command(options, key)
+
+
+def run_channel_command(options, key):
     headers = {'Authorization': 'Bearer ' + key}
     channel_url = channel_address(options)
     if options.command == 'listen':
@@ -1442,6 +1455,9 @@ def run(options):
         if response.is_error:
             raise service_error(response)
         return report_publication(options, response.json(), recipients)
+    default_read = options.cursor is None
+    if default_read:
+        options.cursor = receive_cursor(options, key)
     return report_page(options, key, default_read)
 
 
@@ -1500,6 +1516,31 @@ def run_long_lived(options):
     return run(options)
 
 
+def run_configured(options):
+    if options.command in ('hook', 'mcp', 'watch'):
+        return run_long_lived(options)
+    from polyagent_channels.setup import lifecycle_lock
+    root = command_root(options)
+    lock = contextlib.nullcontext()
+    if root.is_dir():
+        lock = lifecycle_lock(root)
+    with lock:
+        apply_config(options, sys.argv[1:])
+        return run(options)
+
+
+def command_root(options):
+    from polyagent_channels.client_config import default_root
+    root = default_root()
+    location = options.config or options.state_dir
+    if location:
+        path = Path(location).expanduser()
+        root = path.absolute().parent
+    if options.command == 'key':
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return root
+
+
 def main():
     parser = command_parser()
     options = parser.parse_args()
@@ -1511,25 +1552,9 @@ def main():
     try:
         if options.command == 'session-context':
             sys.exit(print_agy_context(options))
-        if options.command in ('hook', 'mcp', 'watch'):
-            status = run_long_lived(options)
-            if status:
-                sys.exit(status)
-            return
-        from polyagent_channels.setup import lifecycle_lock
-        from polyagent_channels.client_config import default_root
-        root = default_root()
-        if options.state_dir:
-            root = Path(options.state_dir).expanduser().absolute().parent
-        if options.config:
-            root = Path(options.config).expanduser().absolute().parent
-        if options.command == 'key':
-            root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with lifecycle_lock(root) if root.is_dir() else contextlib.nullcontext():
-            apply_config(options, sys.argv[1:])
-            status = run(options)
-            if status:
-                sys.exit(status)
+        status = run_configured(options)
+        if status:
+            sys.exit(status)
     except ConfigError as error:
         print('channel configuration failed: ' + error.code, file=sys.stderr)
         sys.exit(1)
