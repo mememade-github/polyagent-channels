@@ -3,6 +3,7 @@ import hashlib
 import json
 import shlex
 
+from polyagent_channels.client_config import json_bytes
 from polyagent_channels.codex_config import SetupError
 from polyagent_channels.stdio_tools import TOOLS
 
@@ -92,14 +93,9 @@ def hooks_path(path):
     return path.with_name(HOOKS_FILE)
 
 
-def encoded_document(data):
-    text = json.dumps(data, indent=2, ensure_ascii=False) + '\n'
-    return text.encode()
-
-
 def remaining_json(data, item, created):
     if data or item not in created:
-        return encoded_document(data)
+        return json_bytes(data)
     return None
 
 
@@ -198,7 +194,7 @@ class SettingsDocument:
     def install(self, path, wrapper):
         configured = {**servers(self._content), SERVER: registration(wrapper)}
         updated = {**self._content, 'mcpServers': configured}
-        return path, encoded_document(updated)
+        return path, json_bytes(updated)
 
     def removal_decision(self, path, created):
         updated = dict(self._content)
@@ -236,7 +232,7 @@ class HooksDocument:
 
     def install(self, path, wrapper):
         updated = {**self._content, HOOK_GROUP: startup(wrapper)}
-        return hooks_path(path), encoded_document(updated)
+        return hooks_path(path), json_bytes(updated)
 
     def removal_decision(self, path, created):
         updated = dict(self._content)

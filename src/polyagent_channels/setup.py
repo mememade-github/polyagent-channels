@@ -18,7 +18,8 @@ import zipfile
 from pathlib import Path
 
 from polyagent_channels import agy_config
-from polyagent_channels.client_config import SESSION_RESTART, SESSION_VARIABLES, ConfigError, default_root, read_config, service_url
+from polyagent_channels.client_config import (SESSION_RESTART, SESSION_VARIABLES, ConfigError, default_root,
+                                              json_bytes, read_config, service_url)
 from polyagent_channels.exchange import OWNER_LOCK_FILE, RECEPTION_TIMEOUT, STATE_MAX_BYTES
 from polyagent_channels.identity import MAX_MEMBER_LABEL_BYTES, is_identifier, is_session_id
 
@@ -246,10 +247,6 @@ def add_hook_event(data, event, callbacks, replaceable):
     filtered = [(entry, [hook for hook, owner in hooks if not owned_by_client(owner, client)]) for entry, hooks in classified]
     data.setdefault('hooks', {})[event] = remaining_entries(filtered) + [{'hooks': [callback]} for callback in callbacks]
     return [list(owner) for _, owner in ours]
-
-
-def json_bytes(data):
-    return (json.dumps(data, indent=2, ensure_ascii=False) + '\n').encode()
 
 
 def settings_document(path):

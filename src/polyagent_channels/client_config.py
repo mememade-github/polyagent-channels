@@ -1,4 +1,4 @@
-"""URL-only shared configuration and conventional shared-key paths."""
+"""Shared client root, service URL configuration, key paths and JSON document encoding."""
 import json
 import os
 import re
@@ -24,6 +24,11 @@ UNSPLIT_CHARACTERS = re.compile('[?#\x00-\x20\x7f]')
 def default_root():
     """Resolve the client root at call time."""
     return Path(os.environ.get('CHANNEL_ROOT') or Path.home() / DEFAULT_ROOT).expanduser().absolute()
+
+
+def json_bytes(data):
+    text = json.dumps(data, indent=2, ensure_ascii=False) + '\n'
+    return text.encode()
 
 
 class ConfigError(ValueError):
