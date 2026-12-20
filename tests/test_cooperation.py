@@ -25,6 +25,16 @@ from polyagent_channels.client_config import apply_config
 TARGET = {'channel': 'general', 'conversation_id': 'work', 'cursor': '0-0'}
 
 
+@pytest.fixture(autouse=True)
+def restore_sigterm_handler():
+    """Restore the process SIGTERM handler after each test, including receiver paths that install one."""
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 def state(session='native-a', timeout=600):
     return exchange.new_state(session, TARGET, timeout)
 
@@ -744,7 +754,7 @@ def test_receiver_stops_when_its_owner_is_gone(tmp_path):
 @pytest.fixture
 def announced(tmp_path, monkeypatch):
     """Presence states a synthetic service received for shared-session, each with whether a receiver held the
-    session's slot then. The SIGTERM handler that run_receiver installs is restored afterwards."""
+    session's slot then."""
     states = []
     directory = exchange.session_directory(tmp_path, 'shared-session')
     def record(request):
@@ -753,9 +763,7 @@ def announced(tmp_path, monkeypatch):
         return httpx.Response(200, json={})
     use_transport(monkeypatch, httpx.MockTransport(record))
     monkeypatch.setattr(cli, 'read_secret', lambda path: 'synthetic-key')
-    previous = signal.getsignal(signal.SIGTERM)
-    yield states
-    signal.signal(signal.SIGTERM, previous)
+    return states
 
 
 def close_window(process):
