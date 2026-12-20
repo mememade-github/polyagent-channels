@@ -733,8 +733,7 @@ def codex_installation_matches(binding, wrapper):
     if updated != path.read_bytes():
         return False
     project = Path(binding['project'])
-    executable_directory = wrapper.parent
-    return legacy_hooks_update(project, executable_directory.parent) is None
+    return legacy_hooks_update(project, wrapper) is None
 
 
 CLIENT_INSTALLATION_MATCHERS = {
@@ -853,7 +852,7 @@ def prepare_binding(options, root, record, existing):
         return prepare_agy_binding(binding, wrapper, record, existing)
     if options.client == 'codex':
         body, created = codex_config(binding, wrapper)
-        legacy_hooks_update(project, root)
+        legacy_hooks_update(project, wrapper)
         return {binding: body}, [], created
     replaceable = ()
     if options.replace:
@@ -967,23 +966,25 @@ def record_ownership(root, manifest, record):
     write_manifest(root, manifest, 0o600)
 
 
-def legacy_hooks_update(project, root):
+def legacy_hooks_update(project, wrapper):
     """Return the legacy hooks document without this root's old callback, or None when it holds none.
 
     Install computes it before writing anything, so a file it cannot read stops it with nothing left."""
     path = project / LEGACY_CODEX_HOOKS
+    if not path.is_file():
+        return None
     try:
-        return legacy_hooks_without_callback(path, root) if path.is_file() else None
+        return legacy_hooks_without_callback(path, wrapper)
     except SetupError:
         raise
     except (ValueError, OSError, AttributeError, TypeError, KeyError):
         raise SetupError(f'{path} is not a hooks file this installer can read; fix or remove it') from None
 
 
-def legacy_hooks_without_callback(path, root):
+def legacy_hooks_without_callback(path, wrapper):
     data = settings_document(path)
     before = json.dumps(data)
-    remove_hook_event(data, 'Stop', shlex.join([str(root / 'bin/channels'), '--client', 'codex', 'hook']))
+    remove_hook_event(data, 'Stop', shlex.join([str(wrapper), '--client', 'codex', 'hook']))
     if json.dumps(data) == before:
         return None
     if not data['hooks']['Stop']:
@@ -995,7 +996,7 @@ def legacy_hooks_without_callback(path, root):
 
 def remove_legacy_codex_hook(project, root):
     """Earlier releases waited in a Codex Stop hook; it would hold the turn open if it stayed."""
-    data = legacy_hooks_update(project, root)
+    data = legacy_hooks_update(project, root / 'bin/channels')
     if data is None:
         return False
     path = project / LEGACY_CODEX_HOOKS
