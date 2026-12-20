@@ -1216,11 +1216,13 @@ def test_agy_watch_requires_native_context_for_this_conversation(tmp_path, monke
         cli.run(selected)
 
 
-def test_agy_status_detects_receiver_exit_even_with_fresh_callback(tmp_path, monkeypatch):
+@pytest.mark.parametrize('remembered', [['general/work'], []])
+def test_agy_status_detects_receiver_exit_even_with_fresh_callback(tmp_path, monkeypatch, remembered):
     selected = hook_options(tmp_path, '--client', 'agy', '--session-id', 'native-a')
     monkeypatch.setattr(cli, 'binding_diagnostics', lambda options: {'hook_binding': {'client': 'agy', 'status': 'installed'}})
-    monkeypatch.setattr(cli, 'remembered_topics', lambda options: ['general/work'])
+    monkeypatch.setattr(cli, 'remembered_topics', lambda options: remembered)
     path = opened(tmp_path)
+    exchange.settle_read(path, '7-0', ['7-0'])
     with exchange.receiver_slot(path.parent):
         cli.record_hook(selected, 'waiting')
         running = cli.reception_status(selected)

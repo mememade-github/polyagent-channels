@@ -722,7 +722,7 @@ def reception_status(options):
     if callback:
         result['callback_age_seconds'] = round(age, 3) if age is not None else None
         result['callback_observation'] = 'callback_observed'
-    if binding and binding['client'] == 'agy' and remembered_topics(options) and not agy_receiver_running(options):
+    if binding and binding['client'] == 'agy' and receiver_needed(options, result):
         result.update(reception='receiver_stopped', next_action=agy_start_instruction(options))
         return result
     if not result['reception_open']:
@@ -731,6 +731,12 @@ def reception_status(options):
     if later is not None:
         return other_process_reception(result, later)
     return callback_reception(result, callback, age)
+
+
+def receiver_needed(options, result):
+    if not result['reception_open'] and not remembered_topics(options):
+        return False
+    return not agy_receiver_running(options)
 
 
 def agy_start_instruction(options):
