@@ -10,7 +10,8 @@ import ssl
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from contextlib import contextmanager
+from threading import Barrier, Event
 from unittest.mock import patch
 
 import httpx
@@ -1165,14 +1166,106 @@ def due_notices(directory, *conversations):
     return notices
 
 
+def test_agy_notifies_its_own_conversation_and_coalesces_until_read(tmp_path, monkeypatch):
+    executable = tmp_path / 'agy'
+    log = tmp_path / 'arguments'
+    monkeypatch.setenv('ANTIGRAVITY_AGENTAPI_EXE', str(executable))
+    monkeypatch.setenv('SYNTHETIC_LOG', str(log))
+    executable.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$SYNTHETIC_LOG"\n')
+    executable.chmod(0o700)
+    selected = hook_options(tmp_path, '--client', 'agy')
+    selected.session_id = 'thread-under-test'
+    selected.awaiting_read = exchange.AwaitingRead()
+    notices = due_notices(tmp_path, 'first')
+    path = notices[0]['path']
+    cli.notify_agy(selected, notices)
+    reader = {**cli.session_reader(selected), 'awaiting_read': selected.awaiting_read}
+    rows = [{'id': '8-0', 'session_id': 'peer', 'conversation_id': 'first', 'text': 'other'}]
+
+    async def next_arrival():
+        async with client_for(rows) as client:
+            return await exchange.next_notice(client, path, reader, 0)
+
+    before = asyncio.run(next_arrival())
+    exchange.settle_read(path, '7-0', ['7-0'])
+    after = asyncio.run(next_arrival())
+    assert (log.read_text().splitlines(), before, after['through']) == (
+        ['agentapi', 'send-message', 'thread-under-test', cli.notice_text(notices)], None, '8-0')
+
+
+def test_agy_failed_handoff_does_not_suppress_the_next_notice(tmp_path, monkeypatch):
+    monkeypatch.setenv('ANTIGRAVITY_AGENTAPI_EXE', str(tmp_path / 'absent'))
+    monkeypatch.setattr(cli, 'ERROR_RETRY_SECONDS', 0)
+    selected = hook_options(tmp_path, '--client', 'agy')
+    selected.session_id = 'thread-under-test'
+    selected.awaiting_read = exchange.AwaitingRead()
+    notices = due_notices(tmp_path, 'first')
+    cli.notify_agy(selected, notices)
+    path = notices[0]['path']
+    state = exchange.read_state(path)
+    assert (cli.last_callback(selected)['state'], state['notified'], selected.awaiting_read.waiting(path, state)) == (
+        'notify_failed', '0-0', False)
+
+
+@pytest.mark.parametrize('session, executable', [('other', 'agy'), ('current', '')])
+def test_agy_watch_requires_native_context_for_this_conversation(tmp_path, monkeypatch, session, executable):
+    monkeypatch.setenv('ANTIGRAVITY_CONVERSATION_ID', 'current')
+    monkeypatch.setenv('ANTIGRAVITY_AGENTAPI_EXE', executable)
+    selected = cli.command_parser().parse_args(['--client', 'agy', '--session-id', session, 'watch'])
+    with pytest.raises(ValueError, match='session_missing'):
+        cli.run(selected)
+
+
+def test_agy_status_detects_receiver_exit_even_with_fresh_callback(tmp_path, monkeypatch):
+    selected = hook_options(tmp_path, '--client', 'agy', '--session-id', 'native-a')
+    monkeypatch.setattr(cli, 'binding_diagnostics', lambda options: {'hook_binding': {'client': 'agy', 'status': 'installed'}})
+    monkeypatch.setattr(cli, 'remembered_topics', lambda options: ['general/work'])
+    path = opened(tmp_path)
+    with exchange.receiver_slot(path.parent):
+        cli.record_hook(selected, 'waiting')
+        running = cli.reception_status(selected)
+    stopped = cli.reception_status(selected)
+    assert (running['reception'], stopped['reception'], '--client agy watch --redeliver' in stopped['next_action']) == (
+        'waiting', 'receiver_stopped', True)
+
+
+def test_agy_status_probe_cannot_take_the_receivers_place(tmp_path, monkeypatch):
+    selected = hook_options(tmp_path, '--client', 'agy', '--session-id', 'native-a')
+    directory = opened(tmp_path).parent
+    (directory / 'receiver.lock').touch()
+    entered = Event()
+    release = Event()
+    original = exchange.receiver_slot
+
+    @contextmanager
+    def paused_probe(directory):
+        with original(directory) as acquired:
+            entered.set()
+            release.wait(5)
+            yield acquired
+
+    def start_receiver():
+        with cli.receiver_slot(selected, directory) as sole:
+            return sole
+
+    monkeypatch.setattr(exchange, 'receiver_slot', paused_probe)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        probe = workers.submit(cli.agy_receiver_running, selected)
+        active = entered.wait(5)
+        start = workers.submit(start_receiver)
+        time.sleep(.05)
+        release.set()
+    assert (active, probe.result(), start.result()) == (True, False, True)
+
+
 def test_codex_queue_targets_only_its_thread_and_names_each_due_topic(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(cli.shutil, 'which', lambda name: '/synthetic/codex')
     monkeypatch.setattr(cli.subprocess, 'run', lambda command, **settings: calls.append(command) or subprocess.CompletedProcess(command, 0))
-    selected = hook_options(tmp_path)
+    selected = hook_options(tmp_path, '--client', 'codex')
     selected.session_id = 'thread-under-test'
     notices = due_notices(tmp_path, 'first', 'second')
-    assert cli.queue_codex(selected, notices) is False
+    assert cli.queue_notice(selected, notices) is False
     assert (calls == [['/synthetic/codex', 'queue', '--thread', 'thread-under-test', '--message', cli.notice_text(notices)]]
             and 'conversation_id first' in calls[0][-1] and 'conversation_id second' in calls[0][-1]
             and all(exchange.read_state(item['path'])['notified'] == '7-0' for item in notices))
@@ -1182,13 +1275,13 @@ def test_failed_codex_queue_stays_due_and_is_reported_until_it_succeeds(tmp_path
     monkeypatch.setattr(cli, 'ERROR_RETRY_SECONDS', 0)
     outcomes = iter([1, 1, 1, 0])
     monkeypatch.setattr(cli.subprocess, 'run', lambda command, **settings: subprocess.CompletedProcess(command, next(outcomes)))
-    selected = hook_options(tmp_path)
+    selected = hook_options(tmp_path, '--client', 'codex')
     selected.session_id = 'thread-under-test'
     notices = due_notices(tmp_path, 'first')
     report = exchange.session_directory(tmp_path, 'thread-under-test') / 'last-hook.json'
-    cli.queue_codex(selected, notices)
+    cli.queue_notice(selected, notices)
     failed = json.loads(report.read_text())['state'], exchange.read_state(notices[0]['path'])['notified'], selected.notice_failed
-    cli.queue_codex(selected, notices)
+    cli.queue_notice(selected, notices)
     assert failed == ('notify_failed', '0-0', True) and exchange.read_state(notices[0]['path'])['notified'] == '7-0' and selected.notice_failed is False
 
 

@@ -2,6 +2,7 @@
 import argparse
 from contextlib import contextmanager, ExitStack
 import fcntl
+from functools import partial
 import stat
 import json
 import os
@@ -15,7 +16,8 @@ import re
 import zipfile
 from pathlib import Path
 
-from polyagent_channels.client_config import SESSION_RESTART, ConfigError, default_root, read_config, service_url
+from polyagent_channels import agy_config
+from polyagent_channels.client_config import SESSION_RESTART, SESSION_VARIABLES, ConfigError, default_root, read_config, service_url
 from polyagent_channels.exchange import RECEPTION_TIMEOUT
 from polyagent_channels.identity import MAX_MEMBER_LABEL_BYTES, is_identifier
 
@@ -34,11 +36,17 @@ NEXT_STEP = {'claude': (SESSION_RESTART + ', or resume this one. After a client 
                        'resuming it. ' + TOOLS_READY + NATIVE_TRUST
                        + ' To start listening when every session opens, run codex features disable mcp_lazy_stdio_startup. '
                        'This starts every stdio MCP server of that Codex home when a session opens. '
-                       'To restore lazy startup, run codex features enable mcp_lazy_stdio_startup.')}
+                       'To restore lazy startup, run codex features enable mcp_lazy_stdio_startup.'),
+             'agy': (SESSION_RESTART + ' with agy. Ask for mcp_channels_status on the first turn. Allow the native '
+                     'background receiver and MCP tools when prompted. If tools are still loading, ask again on '
+                     'the next turn. Check that reception is waiting. '
+                     'Keep the local channels entries in .agents/hooks.json and .agents/mcp_config.json out of commits. '
+                     + NATIVE_TRUST)}
 UNINSTALL_NOTICE = ('Open sessions stop listening after their current receive or notice attempt ends; '
                     'their channels tools then report the removal. Unconfirmed messages stay recorded under '
                     'unconfirmed: reinstalling and resuming that session continues them.')
-NATIVE_BINDING_PATHS = {'claude': '.claude/settings.local.json', 'codex': '.codex/config.toml'}
+NATIVE_BINDING_PATHS = {'claude': '.claude/settings.local.json', 'codex': '.codex/config.toml',
+                        'agy': agy_config.MCP_PATH}
 LEGACY_CODEX_HOOKS = '.codex/hooks.json'
 CLAUDE_EVENTS = ('SessionStart', 'Stop', 'SessionEnd')
 SESSION_CONTEXT_COMMAND = 'session-context'
@@ -376,7 +384,7 @@ def main(arguments=None):
     parser.add_argument('action', choices=('plan', 'install', 'uninstall', 'address'))
     parser.add_argument('--url', help="Service address; for address, the root's new address")
     parser.add_argument('--target', type=Path, default=default_root())
-    parser.add_argument('--client', choices=('claude', 'codex'))
+    parser.add_argument('--client', choices=tuple(SESSION_VARIABLES))
     parser.add_argument('--project', type=Path, default=Path.cwd())
     parser.add_argument('--key-file', type=Path)
     parser.add_argument('--name', type=installation_name, help='Display name for this project and client')
@@ -450,13 +458,13 @@ def native_binding(project, client):
 
 
 def binding_command(root, client):
-    """The hook command for Claude; for Codex the command its project configuration starts."""
+    """The Claude hook or the MCP command registered in the project."""
     return shlex.join([str(root / 'bin/channels'), '--client', client, 'hook' if client == 'claude' else 'mcp'])
 
 
 def native_resume_command(client, project, session_id=None):
     from polyagent_channels.exchange import validate_session_id
-    name = {'claude': 'CLAUDE_CODE_SESSION_ID', 'codex': 'CODEX_THREAD_ID'}.get(client)
+    name = SESSION_VARIABLES.get(client)
     current = os.getenv(name) if name else None
     if not current or (session_id is not None and session_id != current):
         return None
@@ -464,7 +472,7 @@ def native_resume_command(client, project, session_id=None):
         validate_session_id(current)
     except ValueError:
         return None
-    arguments = [client, '--resume' if client == 'claude' else 'resume', current]
+    arguments = [client, {'claude': '--resume', 'codex': 'resume', 'agy': '--conversation'}[client], current]
     return shlex.join(['cd', '--', str(project)]) + ' && ' + shlex.join(arguments)
 
 
@@ -523,7 +531,16 @@ def codex_binding_mismatch(path, root):
     return None if is_immediate_unload(parsed_toml(content, path).get('thread_unload_delay_secs')) else ('mcp', 'unload_setting_mismatch')
 
 
-BINDING_MISMATCH = {'claude': claude_binding_mismatch, 'codex': codex_binding_mismatch}
+BINDING_MISMATCH = {'claude': claude_binding_mismatch, 'codex': codex_binding_mismatch, 'agy': agy_config.mismatch}
+
+
+def invalid_binding(record, mismatch):
+    event, reason = mismatch
+    result = {**record, 'status': 'hook_invalid', 'event': event, 'reason': reason}
+    if record['client'] == 'agy' and event == 'SessionStart':
+        path = Path(record['path'])
+        result['path'] = str(path.with_name(agy_config.HOOKS_FILE))
+    return result
 
 
 def hook_binding_status(root, project, client):
@@ -542,7 +559,7 @@ def hook_binding_status(root, project, client):
             return {**result, 'reason': 'binding_file_missing'}
         mismatch = BINDING_MISMATCH[client](path, root)
         if mismatch:
-            return {**result, 'status': 'hook_invalid', 'event': mismatch[0], 'reason': mismatch[1]}
+            return invalid_binding(record, mismatch)
         if managed_wrapper_root(root / 'bin/channels') != str(root):
             return {**result, 'status': 'hook_invalid', 'reason': 'wrapper_mismatch'}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
@@ -553,7 +570,7 @@ def hook_binding_status(root, project, client):
 def execute(options):
     root = canonical_path(options.target)
     project = canonical_path(options.project)
-    clients = [options.client] if options.client else ['claude', 'codex']
+    clients = [options.client] if options.client else list(SESSION_VARIABLES)
     # A mistyped --project must not become a new directory tree. Uninstall creates nothing, so it skips this check.
     if options.action != 'uninstall' and not project.is_dir():
         raise SetupError(f'Project directory {project} does not exist or is not a directory; pass an existing --project')
@@ -721,6 +738,9 @@ def install(options, root, project, git_binding=None, program=None, filter_notic
                          f'client of this root: {address_command(root)}')
     binding = native_binding(project, options.client)
     command = binding_command(root, options.client)
+    manifest = manifest_data(root)
+    earlier = recorded_bindings(manifest, project, options.client)
+    existing = next(iter(earlier), {})
     previous, binding_bytes, created = [], b'', []
     if options.client == 'claude':
         replaceable = REPLACEABLE_WITH_FLAG if options.replace else ()
@@ -728,13 +748,15 @@ def install(options, root, project, git_binding=None, program=None, filter_notic
     if options.client == 'codex':
         binding_bytes, created = codex_config(binding, wrapper)
         legacy_hooks_update(project, root)
+    if options.client == 'agy':
+        settings, hooks, created = agy_config.installation(binding, wrapper, existing)
+        binding_bytes = json_bytes(settings)
     content = wrapper_content(Path(os.path.abspath(sys.executable)), root)
     if wrapper.exists() and wrapper.read_bytes() != content and managed_wrapper_root(wrapper) is None:
         raise SetupError('Unrelated wrapper; preserving it')
     source = canonical_path(sys.argv[0])
     if archive.exists() and not archive_owned(archive):
         raise SetupError('Unrelated archive; preserving it')
-    manifest = manifest_data(root)
     key_bytes = protected_key(options.key_file) if options.key_file else None
     if key.exists() and key_bytes is not None and protected_key(key).strip() != key_bytes.strip():
         raise SetupError('Existing shared key differs; preserving it')
@@ -758,8 +780,7 @@ def install(options, root, project, git_binding=None, program=None, filter_notic
     for name, body in files.items():
         atomic_write(root / name, body, 0o700 if name == 'bin/channels' else 0o600)
         manifest['files'][name] = digest(body)
-    earlier = recorded_bindings(manifest, project, options.client)
-    previously_created = earlier[0].get('created', []) if earlier else []
+    previously_created = existing.get('created', [])
     record = binding_record(root, project, options.client)
     name = options.name
     if name is None and earlier:
@@ -768,6 +789,9 @@ def install(options, root, project, git_binding=None, program=None, filter_notic
         record['name'] = name
     # Ownership is recorded before the client changes, so uninstall can undo a run that fails part way. What this run
     # creates joins the record only once it exists, so a failed run never claims a settings file it did not write.
+    if options.client == 'agy':
+        record['agy_entries'] = existing.get('agy_entries', {})
+        record['agy_pending'] = agy_config.signatures(wrapper)
     record_ownership(root, manifest, {**record, 'created': previously_created})
     if options.client == 'codex':
         remove_legacy_codex_hook(project, root)
@@ -776,6 +800,11 @@ def install(options, root, project, git_binding=None, program=None, filter_notic
     if options.client == 'claude':
         register_claude_tools(project, wrapper)
     binding.parent.mkdir(parents=True, exist_ok=True)
+    if options.client == 'agy':
+        atomic_write(binding.with_name(agy_config.HOOKS_FILE), json_bytes(hooks))
+        written = {'hooks_file', 'directory'}.intersection(created)
+        record_ownership(root, manifest, {**record, 'created': sorted(written.union(previously_created))})
+        record['agy_entries'] = record.pop('agy_pending')
     if git_binding:
         legacy_ownership = () if git_binding.has_assignment() else previously_created
         binding_bytes = filtered_config(binding, wrapper, legacy_ownership)
@@ -873,7 +902,22 @@ def codex_removal_plan(root, project, record, legacy, git_binding=None):
     return path, changed, body, created, remove_legacy
 
 
-REMOVAL_PLANS = {'claude': claude_removal_plan, 'codex': codex_removal_plan}
+def agy_removal_plan(root, project, record, legacy):
+    path = native_binding(project, 'agy')
+    created = record.get('created', [])
+    settings, changed, hooks, hooks_changed = agy_config.removal(path, record)
+    hooks_path = path.with_name(agy_config.HOOKS_FILE)
+    startup = (hooks_path, hooks_changed, remaining_json(hooks, 'hooks_file', created), created, lambda: False)
+    return path, changed, remaining_json(settings, 'file', created), created, partial(apply_removal, startup, atomic_write)
+
+
+def remaining_json(settings, file, created):
+    if settings or file not in created:
+        return json_bytes(settings)
+    return None
+
+
+REMOVAL_PLANS = {'claude': claude_removal_plan, 'codex': codex_removal_plan, 'agy': agy_removal_plan}
 
 
 def apply_removal(plan, write):
@@ -904,6 +948,8 @@ def uninstall(options, root, project, clients, git_binding=None):
     for client in clients:
         records = recorded_bindings(manifest, project, client)
         record = records[0] if records else None
+        if client == 'agy' and not record:
+            continue
         if client == 'codex' and git_binding:
             plan = codex_removal_plan(root, project, record, legacy, git_binding)
         else:

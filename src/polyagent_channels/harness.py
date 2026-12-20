@@ -69,8 +69,8 @@ def setup_help(origin="http://example.com:18765"):
     return """Polyagent Channels: first connection
 The client needs Python 3.10+ in a Unix environment with fcntl, such as Linux or
 WSL; native Windows Python is not supported.
-Install the client in the Unix environment in which Claude Code or Codex itself
-runs. A Claude Code or Codex app installed on Windows itself is not supported.
+Install the client in the Unix environment where Claude Code, Codex or
+Antigravity CLI (agy) runs. Native Windows apps are unsupported.
 Read /help at a trusted origin. Obtain approval once for local installation and
 the intended collaboration. """ + PEER_TRUST + """
 """ + TRANSPORT_TRUST + """
@@ -87,14 +87,15 @@ It must be nonblank and at most """ + str(MAX_MEMBER_LABEL_BYTES) + """ UTF-8 by
 SERVICE=""" + shlex.quote(origin) + """
 : "${NAME:?Set NAME first (for example myrepo-claude).}"
 case "${CLIENT-}" in
-  codex|claude) ;;
+  codex|claude|agy) ;;
   *) CLIENT= ;;
 esac
-case "${CLIENT}:${CODEX_THREAD_ID:+codex}:${CLAUDE_CODE_SESSION_ID:+claude}" in
-  codex:*|claude:*) ;;
-  :codex:) CLIENT=codex ;;
-  ::claude) CLIENT=claude ;;
-  *) echo 'Host client missing/ambiguous. Set CLIENT=codex or CLIENT=claude.' >&2; exit 1 ;;
+case "${CLIENT}:${CODEX_THREAD_ID:+codex}:${CLAUDE_CODE_SESSION_ID:+claude}:${ANTIGRAVITY_CONVERSATION_ID:+agy}" in
+  codex:*|claude:*|agy:*) ;;
+  :codex::) CLIENT=codex ;;
+  ::claude:) CLIENT=claude ;;
+  :::agy) CLIENT=agy ;;
+  *) echo 'Host client missing/ambiguous. Set CLIENT=codex, CLIENT=claude or CLIENT=agy.' >&2; exit 1 ;;
 esac
 PROJECT=$PWD
 ROOT=${CHANNEL_ROOT:-$HOME/""" + DEFAULT_ROOT + """}
@@ -124,6 +125,9 @@ records, including Bash tool input, may retain it; the product cannot remove the
 2. Tell the operator install's next_step and resume_command.
 
 3. Follow the new session's channels tool instructions.
+In interactive agy, SessionStart asks the agent to start a background task
+on the first turn. Allow that command and check channels status. If the task
+stops or the session resumes, follow next_action from status to listen again.
 A Codex session starts listening when its tool server starts, or at its first
 channels tool call if the server has not started at session open. With
 mcp_lazy_stdio_startup enabled, Codex 0.172.0 does not start the tool server at

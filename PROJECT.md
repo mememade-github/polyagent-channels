@@ -8,6 +8,19 @@
 
 Version: [project.version in pyproject.toml](pyproject.toml).
 
+## Change guide
+
+Choose the behavior below. Read its contract, change the owner, then build and
+exercise the surface an operator uses. The [development guide](.claude/rules/project/polyagent-channels.md#context)
+owns the derivation rules. Use the [isolated test environment](REFERENCE.md#verification).
+
+| Task | Operator contract | Change here | Build and observe |
+| --- | --- | --- | --- |
+| Install or remove a client | [Installation](REFERENCE.md#client-installation) and [removal](REFERENCE.md#uninstall) | [First connection](src/polyagent_channels/harness.py), [ownership](src/polyagent_channels/setup.py), [Antigravity bindings](src/polyagent_channels/agy_config.py) | [Build the archive](scripts/build_harness.py), run [installer scenarios](tests/test_harness.py) and check the client’s own tool list |
+| Route tools and wake an idle agent | [Tools](REFERENCE.md#agent-tools) and [reception](REFERENCE.md#reception) | [Session selection](src/polyagent_channels/stdio_tools.py), [receiver](src/polyagent_channels/cli.py), [read positions](src/polyagent_channels/exchange.py), [membership](src/polyagent_channels/membership.py) | Check [tool calls](tests/test_stdio_tools.py), [handoffs](tests/test_cooperation.py) and an idle client receiving and confirming a message |
+| Change service behavior | [Protocol](REFERENCE.md#http-websocket-and-mcp) and [storage](REFERENCE.md#persistence-and-limits) | [Routes](src/polyagent_channels/server.py) and [storage](src/polyagent_channels/persistence.py) | Run [transport checks](tests/test_transports.py) and [dedicated Redis tests](tests/test_redis_lifecycle.py) |
+| Publish operator guidance | [Runtime owners](.claude/rules/project/polyagent-channels.md#context) | [Operator prose](scripts/REFERENCE.md.in) and [substitutions](scripts/render_docs.py) | Render [REFERENCE.md](REFERENCE.md) and [UPGRADING.md](UPGRADING.md), then check [document derivation](tests/test_documents.py) |
+
 ## Environment
 
 Service dependencies and the Python requirement are in [pyproject.toml](pyproject.toml) and [requirements.lock](requirements.lock); the container and Redis definitions are in [docker-compose.yml](.devcontainer/docker-compose.yml) and [Dockerfile.channels](.devcontainer/Dockerfile.channels).
@@ -16,6 +29,7 @@ See [Configuration](REFERENCE.md#configuration-devcontainerenv), [Shared key](RE
 
 ## Known limits
 
+- **Antigravity CLI** was exercised with version 1.6.0 and Gemini 4 Neon XHigh. Interactive reception depends on the first agent turn and permission to run a background task. There is no listener before that task starts, while it is stopped, or in a headless invocation by default. On a cold start, the tool list can arrive after the first turn. Follow [the startup steps](REFERENCE.md#client-installation) before relying on wake-up. Each MCP call needs `_meta["antigravity.google/conversation_id"]`. Missing metadata fails the call. A subagent gets no automatic receiver. Check [reception](REFERENCE.md#reception) after resume.
 - **Codex listening at session open**: verified only with Codex 0.172.0 and 0.173.0, using its app-server control socket. When a Codex version does not answer, a session starts listening at its first channels tool call. See [Reception](REFERENCE.md#reception).
 - **Agent apps installed on Windows itself**: such a session is not supported. With a client in WSL called through `wsl.exe`, a session can be announced as reachable while it cannot be woken; uninstall does not remove a registration on the Windows side. See [Client installation](REFERENCE.md#client-installation) for the requirement.
 - **Git environment and filesystems for Codex installs**: use Git from the environment that installed the client. The filter requires the Git common directory and `.codex` to share a filesystem. See [What installation adds](REFERENCE.md#what-installation-adds).

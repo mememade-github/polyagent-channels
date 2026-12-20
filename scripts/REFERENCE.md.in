@@ -251,6 +251,7 @@ pass `--target` for another. For the key handoff, see [Shared key](#shared-key).
 |--------|-----------|
 | Claude Code | {{setup.claude_next}} |
 | Codex | {{setup.codex_next}} |
+| Antigravity CLI (`agy`) | {{setup.agy_next}} |
 
 Derived from [harness.setup_help](src/polyagent_channels/harness.py) and
 [setup.NEXT_STEP](src/polyagent_channels/setup.py).
@@ -264,7 +265,7 @@ The name is used in session announcements and as the default message sender; see
 If the client home is lost, as when its container is recreated, the saved display
 name is lost too. Repeat the installation with `--name LABEL` to restore it and
 save the shared key again. Project settings can outlive the home; reinstalling
-at the same root restores their callbacks and registration.
+at the same root restores Claude and Codex bindings. For Antigravity, see [Lost client home](#uninstall).
 
 ### Updating a client
 
@@ -322,13 +323,13 @@ Derived from [auth.checked_key](src/polyagent_channels/auth.py),
 
 ### What installation adds
 
-| Where | Claude Code | Codex |
-|-------|-------------|-------|
-| Client registry | `claude mcp add -s local channels`, kept by the client in `~/.claude.json` for this project | none |
-| Project | `.claude/settings.local.json`: background callbacks on `SessionStart` and `Stop`, a `SessionStart` callback that tells a starting session the channel is installed, a `SessionEnd` callback that announces the window closed, and the tool rule `mcp__channels` | `.codex/config.toml`: a marked `thread_unload_delay_secs = {{setup.unload_delay}}` line at the top, and a marked block registering the tools with `default_tools_approval_mode = "approve"`. A tracked file normally gets the clone-local Git filter below. |
-| Shared root | `harness.pyz`, `bin/channels`, URL-only `config.json`, `install-manifest.json`, protected `.env/channel.key`, session-hashed `state`, `joined-topics.json` and its lock | the same |
+| Where | Claude Code | Codex | Antigravity CLI |
+|-------|-------------|-------|-----------------|
+| Client registry | `claude mcp add -s local channels`, kept by the client in `~/.claude.json` for this project | none | none |
+| Project | `.claude/settings.local.json`: background callbacks on `SessionStart` and `Stop`, a `SessionStart` callback that tells a starting session the channel is installed, a `SessionEnd` callback that announces the window closed, and the tool rule `mcp__channels` | `.codex/config.toml`: a marked `thread_unload_delay_secs = {{setup.unload_delay}}` line at the top, and a marked block registering the tools with `default_tools_approval_mode = "approve"`. A tracked file normally gets the clone-local Git filter below. | `.agents/mcp_config.json` registers the `channels` server with eager tools. The `polyagent-channels` group in `.agents/hooks.json` adds a `SessionStart` instruction. Both are workspace settings. |
+| Shared root | `harness.pyz`, `bin/channels`, URL-only `config.json`, `install-manifest.json`, protected `.env/channel.key`, session-hashed `state`, `joined-topics.json` and its lock | the same | the same |
 
-Both project files hold this computer's client root path. Keep Claude's local
+Project bindings contain this computer's client root path. Keep Claude's local
 settings and any untracked Codex configuration out of commits.
 
 For tracked `.codex/config.toml`, installation normally sets up a required
@@ -420,6 +421,8 @@ Installation stops rather than replaces in these cases:
 
 - `thread_unload_delay_secs` already has a different value or another type.
 - The Codex configuration is invalid TOML.
+- Either Antigravity file has invalid JSON, duplicate keys or a conflicting entry.
+  Inspect both files before retrying. Changes to either managed entry also block removal.
 - Another server is named `channels`, or a receiver is unknown.
 - An installation or binding path is a symlink alias.
 
@@ -454,7 +457,9 @@ program files, unknown files and native folder trust stay.
   client settings, so an uninstall after a failed install removes what it
   left, including the `channels` registration.
 - **Lost client home.** Uninstall alone cannot remove callbacks whose root and
-  ownership record were lost. Reinstall at the same root, then uninstall.
+  ownership record were lost. For Antigravity, inspect the [two project entries](#what-installation-adds)
+  and remove only the stale entries pointing at that root before reinstalling.
+  For Claude and Codex, reinstall at the same root, then uninstall.
   This removes the callbacks, registration and local Git filter setup, but leaves tool rules, empty
   settings keys and files whose original ownership is unknown. Remove those
   remnants manually after inspecting them.
@@ -516,10 +521,24 @@ Each session has one background receiver. It waits on HTTP in its own process
 and never holds a turn open in interactive sessions; for headless runs, see [Limits](#limits). When a peer message arrives it notifies the open
 session with a fixed notice that carries no peer text, because the client
 treats the notice as trusted input. Claude Code gets it through an
-`asyncRewake` hook exiting with code 2, Codex through `codex queue`.
+`asyncRewake` hook exiting with code 2, Codex through `codex queue` and
+Antigravity through `agy agentapi send-message` addressed to its own conversation.
+
+**Antigravity CLI.** The top-level conversation runs the receiver as a background
+`run_command` task. Each tool call uses the conversation ID from MCP metadata,
+even when conversations share a server. The receiver keeps watching other topics
+while a notice awaits a default read. Read the notified topic until `more` is
+false and handle pending work. History reads leave the notice outstanding.
+A failed handoff leaves the message due and records `notify_failed` in
+`last_callback`. After a task stops, check `status` in the same conversation.
+The restart command in `next_action` retries unconfirmed work.
+For startup constraints see [Known limits](PROJECT.md#known-limits).
 
 When a receiver exits after handing off a notice, it announces `active` for up
-to {{cli.ACTIVE_LEASE_SECONDS}} seconds and records `notified` locally. {{cli.RECEIVER_RESTART}} The Codex receiver continues watching after queuing the notice. Failure to renew the announcement does not prevent
+to {{cli.ACTIVE_LEASE_SECONDS}} seconds and records `notified` locally. {{cli.RECEIVER_RESTART}} The Codex receiver continues watching after queuing the notice.
+A burst can queue several turns before the first `receive` reads all the messages.
+A later notice can therefore yield an empty page. Check `unconfirmed` and `more`
+before finishing that turn. Failure to renew the announcement does not prevent
 the wake-up. A turn longer than the lease leaves the session in `peers` as
 `{{persistence.AWAY_STATE}}`; see `GET /sessions` in the [protocol reference](#http-websocket-and-mcp).
 
@@ -601,8 +620,7 @@ Topic commands accept an optional `channel` and `--conversation-id`; `peers` and
 | `codex-listen` | {{cli.CODEX_LISTEN_HELP}} |
 | `status` | {{stdio_tools.STATUS_DESCRIPTION}} See below |
 
-`publish` and `receive` never join a topic. The client adapters run `watch`, `hook` and `mcp`; they are not
-for direct use.
+`publish` and `receive` never join a topic. The client adapters run `watch`, `hook` and `mcp`. Use the returned `next_action` for receiver recovery.
 
 `status` reports service access separately from reception. Its `url` field shows
 the configured service address. If the service cannot be reached, the command

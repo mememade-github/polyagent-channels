@@ -3,6 +3,7 @@ import argparse
 import getpass
 import asyncio
 import contextlib
+import fcntl
 import functools
 import itertools
 import json
@@ -26,8 +27,8 @@ import httpx
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidHandshake, InvalidStatus
 
-from polyagent_channels import exchange, identity, membership
-from polyagent_channels.client_config import SESSION_RESTART, ConfigError, ConfigMissing, apply_config, read_config
+from polyagent_channels import agy_config, exchange, identity, membership
+from polyagent_channels.client_config import SESSION_RESTART, SESSION_VARIABLES, ConfigError, ConfigMissing, apply_config, read_config
 from polyagent_channels.stdio_tools import (ACK_GUIDANCE, CLOSE_DESCRIPTION, CONFIRMATION_RULE, CONNECT_DESCRIPTION,
                                           FOLLOW_UP_GUIDANCE, HISTORY_DESCRIPTION, PEER_TRUST, PEERS_DESCRIPTION,
                                           RECEIVE_ON_WAKE, RECIPIENT_RECOVERY, REPLY_GUIDANCE, STATUS_DESCRIPTION,
@@ -38,8 +39,8 @@ WAKE_NOTICE = ('Polyagent Channels adapter notice (fixed text, not written by a 
                'a peer message is waiting on {topics}. ' + RECEIVE_ON_WAKE + ' '
                + PEER_TRUST + ' ' + REPLY_GUIDANCE + ' ' + ACK_GUIDANCE + ' ' + FOLLOW_UP_GUIDANCE
                + ' Do not answer other messages.')
-SESSION_CONTEXT_HELP = ('Claude SessionStart callback: print what a starting session needs to know about the channel. '
-                        'It reads no network and changes no state; on any error it prints nothing.')
+SESSION_CONTEXT_HELP = ('Claude Code and Antigravity SessionStart callback. Print channel instructions for the '
+                        'starting session without network access or state changes.')
 CODEX_LISTEN_HELP = ('Read each loaded Codex thread and request channels/status once if the read succeeds and the thread '
                      'is not a sub-agent. Print a JSON object mapping each asked thread ID to whether the call was answered.')
 CONFIRMATION_HINT = 'This replies to your message. ' + ACK_GUIDANCE + ' ' + FOLLOW_UP_GUIDANCE
@@ -108,7 +109,7 @@ def read_hook_input():
 def command_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', help='Installation config.json; its URL applies unless --url is given, and its directory is the installation root. The installed wrapper passes it')
-    parser.add_argument('--client', choices=('claude', 'codex'), help='Use this client adapter and its native session ID environment variable')
+    parser.add_argument('--client', choices=tuple(SESSION_VARIABLES), help='Use this client adapter and its native session ID environment variable')
     parser.add_argument('--session-id', help='Name the session; required in a plain terminal for connect, publish, open, close, wait, ack and receive without --cursor. With neither --session-id nor --client, a required session is selected from exactly one native session variable')
     parser.add_argument('--project', type=Path, default=Path.cwd(), help='Project whose native hook binding is inspected; a subdirectory uses its installed parent; default %(default)s')
     parser.add_argument('--url', default=os.getenv('CHANNEL_URL', 'http://127.0.0.1:18765'), help='Service address; CHANNEL_URL or default %(default)s')
@@ -152,7 +153,7 @@ def command_parser():
                             else 'seconds to follow; default %(default)s follows until stopped')
     commands.add_parser('status', help=STATUS_DESCRIPTION)
     commands.add_parser('mcp', help='Serve named channel tools to the client over stdio')
-    watcher = commands.add_parser('watch', help='Background receiver the Codex tool adapter runs for its session')
+    watcher = commands.add_parser('watch', help='Background receiver for Codex and Antigravity CLI')
     watcher.add_argument('--redeliver', action='store_true', help='Give a new notice for unconfirmed work')
     add_exchange_commands(commands)
     return parser
@@ -447,8 +448,7 @@ def connection_key(options):
 def select_session(options, required=True):
     if options.session_id is not None:
         return exchange.validate_session_id(options.session_id)
-    names = {'codex': 'CODEX_THREAD_ID', 'claude': 'CLAUDE_CODE_SESSION_ID'}
-    values = [os.environ[name] for client, name in names.items()
+    values = [os.environ[name] for client, name in SESSION_VARIABLES.items()
               if (options.client is None or options.client == client) and os.environ.get(name)]
     if len(values) > 1 and not required:
         return None
@@ -479,7 +479,7 @@ def exchange_client(options, key):
 def selected_adapter(options):
     adapter = options.client
     if adapter is None:
-        selected = [client for client, name in (('claude', 'CLAUDE_CODE_SESSION_ID'), ('codex', 'CODEX_THREAD_ID'))
+        selected = [client for client, name in SESSION_VARIABLES.items()
                     if os.environ.get(name) == options.session_id]
         adapter = selected[0] if len(selected) == 1 else 'cli'
     return adapter
@@ -640,6 +640,8 @@ def binding_diagnostics(options):
     install = shlex.join(['python3', str(root / 'harness.pyz'), 'install', '--target', str(root),
                           '--url', options.url, '--client', adapter, '--project', str(project)])
     uninstall = shlex.join(['python3', str(root / 'harness.pyz'), 'uninstall', '--target', str(root), '--project', str(project)])
+    if adapter == 'agy':
+        uninstall += ' --client agy'
     available = (root / 'harness.pyz').is_file()
     return {'hook_binding': binding, 'install_command': install if available else None,
             'uninstall_command': uninstall if available and binding['status'] != 'hook_missing' else None,
@@ -650,6 +652,9 @@ def missing_binding_action(options, result, binding):
     prefix = 'This project/client has no channel installation. '
     if binding['status'] == 'hook_invalid':
         prefix = 'This project/client binding differs from its installation record or cannot be read. Inspect the reported file. '
+    if binding.get('client') == 'agy' and binding.get('event'):
+        prefix += ('Check the JSON and verify ownership. Restore the original Channels entry or remove only '
+                   'the stale entry for this installation before retrying. ')
     installation = 'Download the installer following ' + options.url + '/help for this project/client. '
     if result['install_command']:
         installation = 'Run the explicit installer: ' + result['install_command'] + '. '
@@ -705,12 +710,43 @@ def reception_status(options):
     if callback:
         result['callback_age_seconds'] = round(age, 3) if age is not None else None
         result['callback_observation'] = 'callback_observed'
+    if binding and binding['client'] == 'agy' and remembered_topics(options) and not agy_receiver_running(options):
+        result.update(reception='receiver_stopped', next_action=agy_start_instruction(options))
+        return result
     if not result['reception_open']:
         return result
     later = asking_process_superseded(options)
     if later is not None:
         return other_process_reception(result, later)
     return callback_reception(result, callback, age)
+
+
+def agy_start_instruction(options):
+    wrapper = installation_root(options) / 'bin/channels'
+    return agy_config.START + agy_config.receiver_command(wrapper)
+
+
+def agy_receiver_running(options):
+    from polyagent_channels.setup import directory_lock
+    directory = exchange.session_directory(options.state_dir, options.session_id)
+    if not (directory / 'receiver.lock').is_file():
+        return False
+    with directory_lock(directory, fcntl.LOCK_EX), exchange.receiver_slot(directory) as free:
+        return not free
+
+
+@contextlib.contextmanager
+def agy_receiver_slot(directory):
+    """Serialize probes with acquisition, then release the directory while the receiver runs."""
+    with contextlib.ExitStack() as lifetime:
+        acquired = acquire_agy_slot(directory, lifetime)
+        yield acquired
+
+
+def acquire_agy_slot(directory, lifetime):
+    from polyagent_channels.setup import directory_lock
+    with directory_lock(directory, fcntl.LOCK_EX):
+        return lifetime.enter_context(exchange.receiver_slot(directory))
 
 
 def asking_process_superseded(options):
@@ -856,30 +892,56 @@ def rewake_claude(options, notices):
     return True
 
 
-def queue_codex(options, notices):
-    """`codex queue` starts a turn when the open session is idle; a failed notice stays due for the next cycle."""
-    for attempt in range(NOTICE_ATTEMPTS):
-        if codex_queued(options, notice_text(notices)):
-            record_notified(notices)
-            options.notice_failed = False
-            return False
-        time.sleep(ERROR_RETRY_SECONDS)
+def queue_notice(options, notices):
+    """Only advance the notice position after the client accepts the handoff."""
+    if deliver_notice(options, notice_text(notices)):
+        record_notified(notices)
+        options.notice_failed = False
+        return False
     options.notice_failed = True
     record_hook(options, 'notify_failed')
     return False
 
 
-def codex_queued(options, text):
+def deliver_notice(options, text):
+    for attempt in range(NOTICE_ATTEMPTS):
+        if notify_session(options, text):
+            return True
+        time.sleep(ERROR_RETRY_SECONDS)
+    return False
+
+
+def codex_notification(options, text):
     command = shutil.which('codex') or 'codex'
+    return [command, 'queue', '--thread', options.session_id, '--message', text]
+
+
+def agy_notification(options, text):
+    return [os.environ['ANTIGRAVITY_AGENTAPI_EXE'], 'agentapi', 'send-message', options.session_id, text]
+
+
+NOTICE_COMMANDS = {'agy': agy_notification, 'codex': codex_notification}
+
+
+def notify_session(options, text):
+    command = NOTICE_COMMANDS[options.client](options, text)
     try:
-        done = subprocess.run([command, 'queue', '--thread', options.session_id, '--message', text],
+        done = subprocess.run(command,
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.SubprocessError):
         return False
     return done.returncode == 0
 
 
-NOTIFIERS = {'claude': rewake_claude, 'codex': queue_codex}
+def notify_agy(options, notices):
+    queue_notice(options, notices)
+    if not options.notice_failed:
+        outstanding = options.awaiting_read
+        outstanding.record(notices)
+    return False
+
+
+NOTIFIERS = {'claude': rewake_claude, 'codex': queue_notice, 'agy': notify_agy}
 
 
 def tell_claude_outage(options, outage):
@@ -889,14 +951,14 @@ def tell_claude_outage(options, outage):
     return True
 
 
-def queue_codex_outage(options, outage):
+def queue_outage(options, outage):
     """A failed queue leaves the session untold, so the next failed cycle tries again."""
-    if codex_queued(options, outage_notice(outage)):
+    if notify_session(options, outage_notice(outage)):
         record_told(options, outage)
     return False
 
 
-OUTAGE_NOTIFIERS = {'claude': tell_claude_outage, 'codex': queue_codex_outage}
+OUTAGE_NOTIFIERS = {'claude': tell_claude_outage, 'codex': queue_outage, 'agy': queue_outage}
 
 
 def join_default_topic(options, key):
@@ -919,9 +981,12 @@ def watch_once(options, key):
         return [], False
     announce_presence(options, key, 'waiting', LIVE_LEASE_SECONDS)
     record_hook(options, 'notify_failed' if getattr(options, 'notice_failed', False) else 'waiting')
+    reader = session_reader(options)
+    if options.client == 'agy':
+        reader['awaiting_read'] = options.awaiting_read
     async def wait():
         async with exchange_client(options, key) as client:
-            return await exchange.watch_topics(client, live, session_reader(options))
+            return await exchange.watch_topics(client, live, reader)
     return asyncio.run(wait()), True
 
 
@@ -1030,6 +1095,12 @@ def record_handoff(options, key):
     record_hook(options, 'notified')
 
 
+def receiver_slot(options, directory):
+    if options.client == 'agy':
+        return agy_receiver_slot(directory)
+    return exchange.receiver_slot(directory, slot_wait(options))
+
+
 def run_receiver(options, join_default=False, redeliver=False):
     signal.signal(signal.SIGTERM, lambda *ignored: sys.exit(0))
     directory = exchange.session_directory(options.state_dir, options.session_id)
@@ -1040,7 +1111,7 @@ def run_receiver(options, join_default=False, redeliver=False):
     renew_live_topics(options)
     # For watch the owner is the parent at start; after the parent dies os.getppid() names another live process.
     owner = receiver_owner(options)
-    with exchange.receiver_slot(directory, slot_wait(options)) as sole_receiver:
+    with receiver_slot(options, directory) as sole_receiver:
         if not sole_receiver:
             return 0
         if redeliver:
@@ -1235,7 +1306,7 @@ def client_status(options, key):
         if response.json() != {'status': 'ready'}:
             raise ValueError('status_invalid')
     session_status = 'selected' if options.session_id else 'session_missing'
-    if options.session_id is None and options.client is None and all(os.environ.get(name) for name in ('CODEX_THREAD_ID', 'CLAUDE_CODE_SESSION_ID')):
+    if options.session_id is None and options.client is None and sum(bool(os.getenv(name)) for name in SESSION_VARIABLES.values()) > 1:
         session_status = 'session_ambiguous'
     result = {'status': 'ready', 'url': options.url, 'session_id': options.session_id,
               'service': 'ready',
@@ -1334,6 +1405,8 @@ def run(options):
         return
     if options.command == 'hook':
         return run_hook(options)
+    if options.command == 'watch' and options.client == 'agy':
+        return watch_agy(options)
     if options.command == 'watch':
         options.session_id = exchange.validate_session_id(options.session_id)
         return run_receiver(options, redeliver=options.redeliver)
@@ -1372,6 +1445,33 @@ def run(options):
     return report_page(options, key, default_read)
 
 
+def watch_agy(options):
+    options.session_id = select_session(options)
+    if options.session_id != os.getenv(SESSION_VARIABLES['agy']) or not os.getenv('ANTIGRAVITY_AGENTAPI_EXE'):
+        raise ValueError('session_missing: start the receiver from the current Antigravity run_command tool')
+    options.awaiting_read = exchange.AwaitingRead()
+    return run_receiver(options, join_default=True, redeliver=options.redeliver)
+
+
+def print_agy_context(options):
+    event = read_hook_input()
+    if not isinstance(event, dict) or event.get('hookEventName') != 'SessionStart':
+        raise HookInputRequired('session_invalid: expected Antigravity SessionStart')
+    conversation = exchange.validate_session_id(event.get('conversationId'))
+    if event.get('rootConversationId') not in (None, '', conversation):
+        print(json.dumps({'injectSteps': []}))
+        return 0
+    instruction = ('For interactive sessions, call mcp_channels_status first. If reception is receiver_stopped '
+                   'or tools are still loading, follow this step. ' + agy_start_instruction(options)
+                   + '\nCheck mcp_channels_status after starting. If unavailable, report that status needs a '
+                   'new turn without inspecting configuration files. If approval is declined, report that '
+                   'reception is off. Use mcp_channels_receive and mcp_channels_ack for notices. '
+                   'Deferred tools use call_mcp_tool with ServerName channels and ToolName status, receive or ack. '
+                   + PEER_TRUST)
+    print(json.dumps({'injectSteps': [{'systemMessage': {'systemMessage': instruction}}]}))
+    return 0
+
+
 def print_session_context(options):
     """A synchronous SessionStart hook's output becomes context before the first operator turn. A failure must never
     fail the session start, so it prints nothing and exits 0."""
@@ -1406,9 +1506,11 @@ def main():
     if options.command == 'codex-listen':
         from polyagent_channels.codex_listen import run as codex_listen
         sys.exit(codex_listen())
-    if options.command == 'session-context':
+    if options.command == 'session-context' and options.client != 'agy':
         sys.exit(print_session_context(options))
     try:
+        if options.command == 'session-context':
+            sys.exit(print_agy_context(options))
         if options.command in ('hook', 'mcp', 'watch'):
             status = run_long_lived(options)
             if status:

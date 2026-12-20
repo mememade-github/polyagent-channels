@@ -4,6 +4,8 @@ import os
 import re
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
@@ -65,6 +67,31 @@ def test_claude_commands_name_the_claude_process_that_runs_the_tools(tmp_path, m
     monkeypatch.delenv('CLAUDE_PID', raising=False)
     stdio_tools.call(adapter_options(tmp_path, 'claude'), {'name': 'status', 'arguments': {}}, None)
     assert executed[0][1]['env']['CLAUDE_PID'] == str(os.getppid())
+
+
+def test_agy_shared_server_routes_concurrent_messages_by_call_metadata(tmp_path, monkeypatch, executed):
+    options = adapter_options(tmp_path, 'agy')
+    monkeypatch.setenv('ANTIGRAVITY_CONVERSATION_ID', 'stale')
+    start = Barrier(2)
+
+    def send(conversation):
+        metadata = {'antigravity.google/conversation_id': conversation}
+        start.wait(timeout=5)
+        return stdio_tools.call(options, {'name': 'publish', 'arguments': {'text': conversation}, '_meta': metadata}, None)
+
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        results = list(threads.map(send, ['first', 'second']))
+    delivered = {settings['input']: command[command.index('--session-id') + 1] for command, settings in executed}
+    assert ([result['isError'] for result in results], delivered) == ([False, False], {'first': 'first', 'second': 'second'})
+
+
+@pytest.mark.parametrize('metadata', [{}, {'threadId': 'codex'}, {'antigravity.google/conversation_id': '-bad'},
+                                      {'antigravity.google/conversation_id': []}])
+def test_agy_invalid_metadata_never_uses_the_environment(tmp_path, monkeypatch, executed, metadata):
+    monkeypatch.setenv('ANTIGRAVITY_CONVERSATION_ID', 'unrelated')
+    params = {'name': 'receive', '_meta': metadata}
+    result = stdio_tools.call(adapter_options(tmp_path, 'agy'), params, None)
+    assert (result['isError'], executed) == (True, [])
 
 
 def test_codex_without_thread_metadata_fails_visibly_and_sends_nothing(tmp_path, executed):

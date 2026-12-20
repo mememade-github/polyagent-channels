@@ -6,6 +6,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 DEFAULT_ROOT = '.local/share/polyagent-channels'
+SESSION_VARIABLES = {'claude': 'CLAUDE_CODE_SESSION_ID', 'codex': 'CODEX_THREAD_ID',
+                     'agy': 'ANTIGRAVITY_CONVERSATION_ID'}
 TRANSPORT_TRUST = 'Use a trusted network or TLS.'
 SESSION_RESTART = 'Start a new session in this project'
 SERVICE_URL_FORM = ('scheme://host[:port][/path], where scheme is http or https and path is segments of letters, '

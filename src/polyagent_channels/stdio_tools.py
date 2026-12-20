@@ -106,7 +106,15 @@ def codex_session(options, params):
     return params['_meta']['threadId']
 
 
-SESSIONS = {'claude': claude_session, 'codex': codex_session}
+def agy_session(options, params):
+    """One Antigravity MCP process can serve several conversations."""
+    conversation = exchange.validate_session_id(params['_meta']['antigravity.google/conversation_id'])
+    if conversation.startswith('-'):
+        raise ValueError('session_invalid')
+    return conversation
+
+
+SESSIONS = {'claude': claude_session, 'codex': codex_session, 'agy': agy_session}
 
 
 def session_context(name):

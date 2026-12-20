@@ -62,8 +62,8 @@ def definitions():
     project = tomllib.loads(manifest.read_text(encoding='utf-8'))['project']
     values['project.python_requirement'] = project['requires-python']
     values['project.python_version'] = project['requires-python'].removeprefix('>=')
-    values['setup.claude_next'] = setup.NEXT_STEP['claude']
-    values['setup.codex_next'] = setup.NEXT_STEP['codex']
+    for client, step in setup.NEXT_STEP.items():
+        values[f'setup.{client}_next'] = step
     values['setup.unload_delay'] = tomllib.loads(setup.CODEX_SETTING)['thread_unload_delay_secs']
     values['storage.validation'] = storage_validation()
     values['cli.recipient_fields'] = ', '.join('`' + field + '`' for field in cli.RECIPIENT_FIELDS)
@@ -220,6 +220,8 @@ def diagnostics():
     invalid = cli.missing_binding_action(options, result, {'status': 'hook_invalid'})
     rows = [('hook_missing', 'Nothing is installed for this project and client', missing),
             ('hook_invalid', 'The native binding differs from its record or cannot be read', invalid),
+            ('receiver_stopped', 'The Antigravity conversation has joined topics and no running receiver',
+             'Run the exact background command from `next_action` in this conversation'),
             ('not_open', 'No topic is listening', not_open_action())]
     rows.extend(callback_diagnostics())
     rows.append(('other_process', 'Another live Claude Code process announced this listening session later',

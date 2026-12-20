@@ -17,7 +17,7 @@ import zipfile
 
 import pytest
 
-from polyagent_channels import exchange, membership
+from polyagent_channels import agy_config, exchange, membership, setup
 from polyagent_channels.stdio_tools import session_context
 from polyagent_channels.setup import main as setup_main
 from polyagent_channels.setup import (CLAUDE_TOOL_RULE, CODEX_SETTING, NEXT_STEP, PLAIN_CALLBACK_SECONDS, SetupError, codex_block,
@@ -147,7 +147,7 @@ def test_install_binds_the_client_with_named_tools_and_no_turn_hold(artifact, tm
     assert not list(tmp_path.glob('.channels*')) and not list(tmp_path.rglob('*.channels.lock'))
 
 
-@pytest.mark.parametrize('client', ['claude', 'codex'])
+@pytest.mark.parametrize('client', ['claude', 'codex', 'agy'])
 def test_uninstall_removes_exactly_what_install_added_to_an_empty_project(artifact, tmp_path, synthetic_claude, client):
     project = tmp_path / 'project'
     project.mkdir()
@@ -158,7 +158,7 @@ def test_uninstall_removes_exactly_what_install_added_to_an_empty_project(artifa
             output['kept'], len(output['bindings_removed'])) == (0, [], [], False, [], 1)
 
 
-@pytest.mark.parametrize('client', ['claude', 'codex'])
+@pytest.mark.parametrize('client', ['claude', 'codex', 'agy'])
 @pytest.mark.parametrize('name', ['검사 agent', 'é' * 128])
 def test_install_records_a_display_name_for_the_project_and_client(artifact, tmp_path, client, name):
     installed = invoke(artifact, 'install', *args(tmp_path, client), '--name', name, cwd=tmp_path)
@@ -173,7 +173,7 @@ def test_install_refuses_a_blank_or_oversized_display_name(artifact, tmp_path, n
             (tmp_path / 'root').exists()) == (2, True, False)
 
 
-@pytest.mark.parametrize('client', ['claude', 'codex'])
+@pytest.mark.parametrize('client', ['claude', 'codex', 'agy'])
 def test_reinstall_without_name_preserves_the_name_and_writes_nothing(artifact, tmp_path, client):
     installed = invoke(artifact, 'install', *args(tmp_path, client), '--name', 'saved name', cwd=tmp_path)
     paths = [path for path in tmp_path.rglob('*') if path.is_file()]
@@ -184,7 +184,7 @@ def test_reinstall_without_name_preserves_the_name_and_writes_nothing(artifact, 
         0, 0, 'already_installed', before)
 
 
-@pytest.mark.parametrize('client', ['claude', 'codex'])
+@pytest.mark.parametrize('client', ['claude', 'codex', 'agy'])
 def test_reinstall_without_name_restores_the_wrapper_and_preserves_the_name(artifact, tmp_path, client):
     installed = invoke(artifact, 'install', *args(tmp_path, client), '--name', 'saved name', cwd=tmp_path)
     wrapper = tmp_path / 'root/bin/channels'
@@ -193,6 +193,113 @@ def test_reinstall_without_name_restores_the_wrapper_and_preserves_the_name(arti
     record = json.loads((tmp_path / 'root/install-manifest.json').read_text())['hooks'][0]
     assert (installed.returncode, repeated.returncode, json.loads(repeated.stdout)['action'],
             wrapper.is_file(), record.get('name')) == (0, 0, 'install', True, 'saved name')
+
+
+def test_agy_plan_leaves_the_project_and_root_untouched(artifact, tmp_path, monkeypatch):
+    monkeypatch.setenv('ANTIGRAVITY_CONVERSATION_ID', 'current')
+    planned = invoke(artifact, 'plan', *args(tmp_path, 'agy'), cwd=tmp_path)
+    resume = json.loads(planned.stdout)['resume_command']
+    assert (planned.returncode, (tmp_path / 'root').exists(), (tmp_path / '.agents').exists(),
+            shlex.split(resume)[-3:]) == (0, False, False, ['agy', '--conversation', 'current'])
+
+
+def test_agy_registers_tools_and_starts_only_the_root_receiver(artifact, tmp_path):
+    invoke(artifact, 'install', *args(tmp_path, 'agy'), cwd=tmp_path)
+    directory = tmp_path / '.agents'
+    registration = json.loads((directory / 'mcp_config.json').read_text())['mcpServers']['channels']
+    hooks = json.loads((directory / 'hooks.json').read_text())
+    command = shlex.split(hooks['polyagent-channels']['SessionStart'][0]['command'])
+    event = {'hookEventName': 'SessionStart', 'rootConversationId': 'parent'}
+    def start(conversation):
+        body = json.dumps({**event, 'conversationId': conversation})
+        result = subprocess.run(command, cwd=directory, input=body, capture_output=True, text=True, check=True)
+        return json.loads(result.stdout)['injectSteps']
+    message = start('parent')[0]['systemMessage']['systemMessage']
+    assert (registration['command'], registration['args'], set(registration['tools']),
+            '--client agy watch --redeliver' in message, start('child')) == (
+        str(tmp_path / 'root/bin/channels'), ['--client', 'agy', 'mcp'],
+        {'publish', 'receive', 'ack', 'peers', 'connect', 'close', 'status'}, True, [])
+
+
+def test_agy_removal_preserves_other_tools_hooks_and_shared_clients(artifact, tmp_path):
+    directory = tmp_path / '.agents'
+    directory.mkdir()
+    tools = directory / 'mcp_config.json'
+    hooks = directory / 'hooks.json'
+    original = {'mcpServers': {'other': {'command': 'other'}}}
+    tools.write_text(json.dumps(original))
+    hooks.write_text('{"existing": {}}')
+    invoke(artifact, 'install', *args(tmp_path, 'codex'), cwd=tmp_path)
+    invoke(artifact, 'install', *args(tmp_path, 'agy'), cwd=tmp_path)
+    membership.remember(tmp_path / 'root', tmp_path, 'agy', 'review/main')
+    removed = invoke(artifact, 'uninstall', *args(tmp_path, 'agy'), cwd=tmp_path)
+    codex = hook_binding_status(tmp_path / 'root', tmp_path, 'codex')
+    assert (removed.returncode, json.loads(tools.read_text()), json.loads(hooks.read_text()), codex['status'],
+            membership.topics(tmp_path / 'root', tmp_path, 'codex')) == (0, original, {'existing': {}}, 'installed', ['general/main'])
+
+
+@pytest.mark.parametrize('file, contents', [
+    ('mcp_config.json', '{"mcpServers":{"channels":{"command":"someone-else"}}}'),
+    ('mcp_config.json', '{"mcpServers":[]}'),
+    ('hooks.json', '{"polyagent-channels":{}}'),
+    ('hooks.json', '{"a":1,"a":2}'),
+    ('hooks.json', '{"other":NaN}'),
+    ('hooks.json', '[]'),
+    ('hooks.json', '{'),
+])
+def test_agy_rejects_conflicts_before_writing_either_file(artifact, tmp_path, file, contents):
+    directory = tmp_path / '.agents'
+    directory.mkdir()
+    path = directory / file
+    path.write_text(contents)
+    failed = invoke(artifact, 'install', *args(tmp_path, 'agy'), cwd=tmp_path)
+    assert (failed.returncode, path.read_text(), list(directory.iterdir()), (tmp_path / 'root').exists()) == (
+        1, contents, [path], False)
+
+
+@pytest.mark.parametrize('file, event', [('hooks.json', 'SessionStart'), ('mcp_config.json', 'mcp')])
+def test_changed_agy_entry_blocks_removal_of_both_files(artifact, tmp_path, file, event):
+    invoke(artifact, 'install', *args(tmp_path, 'agy'), cwd=tmp_path)
+    directory = tmp_path / '.agents'
+    path = directory / file
+    content = path.read_text()
+    path.write_text(content.replace('bin/channels', 'bin/changed'))
+    before = {entry: entry.read_bytes() for entry in directory.iterdir()}
+    binding = hook_binding_status(tmp_path / 'root', tmp_path, 'agy')
+    removed = invoke(artifact, 'uninstall', *args(tmp_path, 'agy'), cwd=tmp_path)
+    after = {entry: entry.read_bytes() for entry in directory.iterdir()}
+    assert (binding['status'], binding['event'], binding['path'], removed.returncode, after) == (
+        'hook_invalid', event, str(path), 1, before)
+
+
+def test_agy_partial_install_can_be_removed_after_second_write_fails(artifact, tmp_path, monkeypatch):
+    write = setup.atomic_write
+    directory = tmp_path / '.agents'
+
+    def fail_registration(path, *arguments, **settings):
+        if path.name == 'mcp_config.json':
+            raise OSError('synthetic write failure')
+        return write(path, *arguments, **settings)
+
+    monkeypatch.setattr(setup, 'atomic_write', fail_registration)
+    monkeypatch.setattr(sys, 'argv', [str(artifact)])
+    arguments = list(map(str, args(tmp_path, 'agy')))
+    failed = setup_main(['install', *arguments])
+    started = (directory / 'hooks.json').is_file()
+    removed = invoke(artifact, 'uninstall', *arguments, cwd=tmp_path)
+    assert (failed, started, removed.returncode, directory.exists()) == (1, True, 0, False)
+
+
+@pytest.mark.parametrize('action', ['install', 'uninstall'])
+def test_agy_ownership_survives_changed_tool_list_and_hook_timeout(artifact, tmp_path, monkeypatch, action):
+    arguments = list(map(str, args(tmp_path, 'agy')))
+    monkeypatch.setattr(sys, 'argv', [str(artifact)])
+    monkeypatch.setattr(agy_config, 'HOOK_TIMEOUT', 9)
+    monkeypatch.setattr(agy_config, 'TOOLS', [{'name': 'status'}])
+    installed = setup_main(['install', *arguments])
+    updated = invoke(artifact, action, *arguments, cwd=tmp_path)
+    removed = invoke(artifact, 'uninstall', *arguments, cwd=tmp_path)
+    assert (installed, updated.returncode, removed.returncode, (tmp_path / '.agents').exists()) == (0, 0, 0, False)
 
 
 def test_supplied_name_updates_the_record_without_changing_the_binding(artifact, tmp_path):
@@ -1736,6 +1843,8 @@ def test_other_root_conflict_and_uninstall_preservation(artifact, tmp_path, even
 @pytest.mark.parametrize('environment, expected', [
     ({'CLIENT': 'codex'}, ['codex']),
     ({'CLIENT': 'claude'}, ['claude']),
+    ({'CLIENT': 'agy', 'CODEX_THREAD_ID': 'one'}, ['agy']),
+    ({'ANTIGRAVITY_CONVERSATION_ID': 'three'}, ['agy']),
     ({'CLIENT': 'codex', 'CODEX_THREAD_ID': 'one', 'CLAUDE_CODE_SESSION_ID': 'two'}, ['codex']),
     ({'CLIENT': 'claude', 'CODEX_THREAD_ID': 'one', 'CLAUDE_CODE_SESSION_ID': 'two'}, ['claude']),
     ({'CODEX_THREAD_ID': 'one'}, ['codex']),
@@ -1768,8 +1877,9 @@ def run_install_block(block, tmp_path, environment):
 
 
 @pytest.mark.parametrize('environment', [{}, {'CODEX_THREAD_ID': 'one', 'CLAUDE_CODE_SESSION_ID': 'two'},
+                                         {'CODEX_THREAD_ID': 'one', 'ANTIGRAVITY_CONVERSATION_ID': 'three'},
                                          {'CLIENT': 'invalid'}, {'CLIENT': 'codex:invalid'}])
 def test_served_help_keeps_native_detection_failures(served_install_block, tmp_path, environment):
     result = run_install_block(served_install_block, tmp_path, environment)
     assert (result.returncode, result.stderr.strip(), (tmp_path / 'selected').exists()) == (
-        1, 'Host client missing/ambiguous. Set CLIENT=codex or CLIENT=claude.', False)
+        1, 'Host client missing/ambiguous. Set CLIENT=codex, CLIENT=claude or CLIENT=agy.', False)

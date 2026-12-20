@@ -10,7 +10,8 @@ from polyagent_channels.auth import CredentialAuth
 
 # The service container exports settings for the live deployment, including the path of its shared key, and client
 # sessions export their own IDs. Tests that need one set it themselves; REDIS_TEST_URL is the opt-in exception.
-AMBIENT_VARIABLES = ('REDIS_URL', 'CLAUDE_PID', 'CLAUDE_PROJECT_DIR', 'CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID')
+AMBIENT_VARIABLES = ('REDIS_URL', 'CLAUDE_PID', 'CLAUDE_PROJECT_DIR', 'CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID',
+                     'ANTIGRAVITY_CONVERSATION_ID', 'ANTIGRAVITY_AGENTAPI_EXE')
 
 
 @pytest.fixture(autouse=True)

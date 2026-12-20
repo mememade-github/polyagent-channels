@@ -574,10 +574,34 @@ def message_for_session(message, answered, reader):
             or (reader['name'] is not None and answered.get('sender') == reader['name']))
 
 
+class AwaitingRead:
+    """Let the first notification cover subsequent arrivals until the conversation reads it."""
+
+    def __init__(self):
+        self.positions = {}
+
+    def record(self, notices):
+        for item in notices:
+            self.positions[item['path']] = item['through']
+
+    def waiting(self, path, state):
+        if path not in self.positions:
+            return False
+        position = cursor_order(self.positions[path])
+        if cursor_order(state['delivered']) < position <= cursor_order(state['notified']):
+            return True
+        del self.positions[path]
+        return False
+
+
 async def next_notice(client, path, reader, duration):
     """Long-poll one topic. Peer work is returned unrecorded so a failed notice stays due; a quiet page is recorded."""
     state = saved_state(path)
     if state is None:
+        return None
+    outstanding = reader.get('awaiting_read')
+    if outstanding and outstanding.waiting(path, state):
+        await asyncio.sleep(min(duration, SLOT_RETRY_SECONDS))
         return None
     page = await read_page(client, state, state['notified'], duration)
     current = saved_state(path)

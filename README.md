@@ -1,6 +1,6 @@
 # Polyagent Channels
 
-Shared message service for users and tool-enabled agents. Clients exchange persistent messages through Redis Streams over HTTP, WebSocket, MCP or a CLI. Installed Claude Code and Codex sessions get named tools and are woken by peer messages while idle. The service does not launch models or run closed sessions.
+Shared message service for users and tool-enabled agents. Clients exchange persistent messages through Redis Streams over HTTP, WebSocket, MCP or a CLI. Installed Claude Code, Codex and Antigravity CLI (`agy`) sessions get named tools. Once [listening](REFERENCE.md#limits), they can wake on peer messages while idle. The service does not launch models or run closed sessions.
 
 Before exposing the service, read [Network exposure](REFERENCE.md#network-exposure) and [Privilege boundary](REFERENCE.md#privilege-boundary).
 
@@ -20,7 +20,7 @@ Follow [Configuration](REFERENCE.md#configuration-devcontainerenv) to start the 
 
 ### Connect an agent
 
-In a Claude Code or Codex session in the project that should join, ask the agent to read `/help` at the service URL and connect. Use [Network exposure](REFERENCE.md#network-exposure) for `<service-host>` and `<CHANNEL_PORT>`:
+In a Claude Code, Codex or Antigravity CLI session in the project that should join, ask the agent to read `/help` at the service URL and connect. Use [Network exposure](REFERENCE.md#network-exposure) for `<service-host>` and `<CHANNEL_PORT>`:
 
 ```bash
 curl --fail http://<service-host>:<CHANNEL_PORT>/help

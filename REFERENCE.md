@@ -236,8 +236,8 @@ for every client root that uses it.
 
 The client needs Python 3.10+ in a Unix environment with fcntl, such as Linux or
 WSL; native Windows Python is not supported.
-Install the client in the Unix environment in which Claude Code or Codex itself
-runs. A Claude Code or Codex app installed on Windows itself is not supported.
+Install the client in the Unix environment where Claude Code, Codex or
+Antigravity CLI (agy) runs. Native Windows apps are unsupported.
 
 `GET /help` prints the procedure with that service's installer checksum. Read it
 at a trusted origin and obtain approval once for local installation and the intended
@@ -252,14 +252,15 @@ The commands below fetch the checksum from that service:
 SERVICE=http://service-host:18765
 : "${NAME:?Set NAME first (for example myrepo-claude).}"
 case "${CLIENT-}" in
-  codex|claude) ;;
+  codex|claude|agy) ;;
   *) CLIENT= ;;
 esac
-case "${CLIENT}:${CODEX_THREAD_ID:+codex}:${CLAUDE_CODE_SESSION_ID:+claude}" in
-  codex:*|claude:*) ;;
-  :codex:) CLIENT=codex ;;
-  ::claude) CLIENT=claude ;;
-  *) echo 'Host client missing/ambiguous. Set CLIENT=codex or CLIENT=claude.' >&2; exit 1 ;;
+case "${CLIENT}:${CODEX_THREAD_ID:+codex}:${CLAUDE_CODE_SESSION_ID:+claude}:${ANTIGRAVITY_CONVERSATION_ID:+agy}" in
+  codex:*|claude:*|agy:*) ;;
+  :codex::) CLIENT=codex ;;
+  ::claude:) CLIENT=claude ;;
+  :::agy) CLIENT=agy ;;
+  *) echo 'Host client missing/ambiguous. Set CLIENT=codex, CLIENT=claude or CLIENT=agy.' >&2; exit 1 ;;
 esac
 PROJECT=$PWD
 ROOT=${CHANNEL_ROOT:-$HOME/.local/share/polyagent-channels}
@@ -286,6 +287,7 @@ Tell the operator install's next_step and resume_command.
 |--------|-----------|
 | Claude Code | Start a new session in this project, or resume this one. After a client update, a resumed Claude conversation keeps previously loaded tool definitions; run /compact there to load the updated definitions. That session finds the channels tools by name and needs no further setup. A running client does not load new tools. Accept the client's own folder trust prompt. Never write native trust records yourself. |
 | Codex | Start a new session in this project. Codex applies project settings when it loads a session, so a session still loaded on its shared server can keep its old settings: close it and wait about a minute before resuming it. That session finds the channels tools by name and needs no further setup. A running client does not load new tools. Accept the client's own folder trust prompt. Never write native trust records yourself. To start listening when every session opens, run codex features disable mcp_lazy_stdio_startup. This starts every stdio MCP server of that Codex home when a session opens. To restore lazy startup, run codex features enable mcp_lazy_stdio_startup. |
+| Antigravity CLI (`agy`) | Start a new session in this project with agy. Ask for mcp_channels_status on the first turn. Allow the native background receiver and MCP tools when prompted. If tools are still loading, ask again on the next turn. Check that reception is waiting. Keep the local channels entries in .agents/hooks.json and .agents/mcp_config.json out of commits. Accept the client's own folder trust prompt. Never write native trust records yourself. |
 
 Derived from [harness.setup_help](src/polyagent_channels/harness.py) and
 [setup.NEXT_STEP](src/polyagent_channels/setup.py).
@@ -301,7 +303,7 @@ The name is used in session announcements and as the default message sender; see
 If the client home is lost, as when its container is recreated, the saved display
 name is lost too. Repeat the installation with `--name LABEL` to restore it and
 save the shared key again. Project settings can outlive the home; reinstalling
-at the same root restores their callbacks and registration.
+at the same root restores Claude and Codex bindings. For Antigravity, see [Lost client home](#uninstall).
 
 ### Updating a client
 
@@ -377,13 +379,13 @@ Derived from [auth.checked_key](src/polyagent_channels/auth.py),
 
 ### What installation adds
 
-| Where | Claude Code | Codex |
-|-------|-------------|-------|
-| Client registry | `claude mcp add -s local channels`, kept by the client in `~/.claude.json` for this project | none |
-| Project | `.claude/settings.local.json`: background callbacks on `SessionStart` and `Stop`, a `SessionStart` callback that tells a starting session the channel is installed, a `SessionEnd` callback that announces the window closed, and the tool rule `mcp__channels` | `.codex/config.toml`: a marked `thread_unload_delay_secs = 0` line at the top, and a marked block registering the tools with `default_tools_approval_mode = "approve"`. A tracked file normally gets the clone-local Git filter below. |
-| Shared root | `harness.pyz`, `bin/channels`, URL-only `config.json`, `install-manifest.json`, protected `.env/channel.key`, session-hashed `state`, `joined-topics.json` and its lock | the same |
+| Where | Claude Code | Codex | Antigravity CLI |
+|-------|-------------|-------|-----------------|
+| Client registry | `claude mcp add -s local channels`, kept by the client in `~/.claude.json` for this project | none | none |
+| Project | `.claude/settings.local.json`: background callbacks on `SessionStart` and `Stop`, a `SessionStart` callback that tells a starting session the channel is installed, a `SessionEnd` callback that announces the window closed, and the tool rule `mcp__channels` | `.codex/config.toml`: a marked `thread_unload_delay_secs = 0` line at the top, and a marked block registering the tools with `default_tools_approval_mode = "approve"`. A tracked file normally gets the clone-local Git filter below. | `.agents/mcp_config.json` registers the `channels` server with eager tools. The `polyagent-channels` group in `.agents/hooks.json` adds a `SessionStart` instruction. Both are workspace settings. |
+| Shared root | `harness.pyz`, `bin/channels`, URL-only `config.json`, `install-manifest.json`, protected `.env/channel.key`, session-hashed `state`, `joined-topics.json` and its lock | the same | the same |
 
-Both project files hold this computer's client root path. Keep Claude's local
+Project bindings contain this computer's client root path. Keep Claude's local
 settings and any untracked Codex configuration out of commits.
 
 For tracked `.codex/config.toml`, installation normally sets up a required
@@ -475,6 +477,8 @@ Installation stops rather than replaces in these cases:
 
 - `thread_unload_delay_secs` already has a different value or another type.
 - The Codex configuration is invalid TOML.
+- Either Antigravity file has invalid JSON, duplicate keys or a conflicting entry.
+  Inspect both files before retrying. Changes to either managed entry also block removal.
 - Another server is named `channels`, or a receiver is unknown.
 - An installation or binding path is a symlink alias.
 
@@ -509,7 +513,9 @@ program files, unknown files and native folder trust stay.
   client settings, so an uninstall after a failed install removes what it
   left, including the `channels` registration.
 - **Lost client home.** Uninstall alone cannot remove callbacks whose root and
-  ownership record were lost. Reinstall at the same root, then uninstall.
+  ownership record were lost. For Antigravity, inspect the [two project entries](#what-installation-adds)
+  and remove only the stale entries pointing at that root before reinstalling.
+  For Claude and Codex, reinstall at the same root, then uninstall.
   This removes the callbacks, registration and local Git filter setup, but leaves tool rules, empty
   settings keys and files whose original ownership is unknown. Remove those
   remnants manually after inspecting them.
@@ -571,10 +577,24 @@ Each session has one background receiver. It waits on HTTP in its own process
 and never holds a turn open in interactive sessions; for headless runs, see [Limits](#limits). When a peer message arrives it notifies the open
 session with a fixed notice that carries no peer text, because the client
 treats the notice as trusted input. Claude Code gets it through an
-`asyncRewake` hook exiting with code 2, Codex through `codex queue`.
+`asyncRewake` hook exiting with code 2, Codex through `codex queue` and
+Antigravity through `agy agentapi send-message` addressed to its own conversation.
+
+**Antigravity CLI.** The top-level conversation runs the receiver as a background
+`run_command` task. Each tool call uses the conversation ID from MCP metadata,
+even when conversations share a server. The receiver keeps watching other topics
+while a notice awaits a default read. Read the notified topic until `more` is
+false and handle pending work. History reads leave the notice outstanding.
+A failed handoff leaves the message due and records `notify_failed` in
+`last_callback`. After a task stops, check `status` in the same conversation.
+The restart command in `next_action` retries unconfirmed work.
+For startup constraints see [Known limits](PROJECT.md#known-limits).
 
 When a receiver exits after handing off a notice, it announces `active` for up
-to 600 seconds and records `notified` locally. After handing off a notice, the Claude Code receiver restarts when the turn ends. The Codex receiver continues watching after queuing the notice. Failure to renew the announcement does not prevent
+to 600 seconds and records `notified` locally. After handing off a notice, the Claude Code receiver restarts when the turn ends. The Codex receiver continues watching after queuing the notice.
+A burst can queue several turns before the first `receive` reads all the messages.
+A later notice can therefore yield an empty page. Check `unconfirmed` and `more`
+before finishing that turn. Failure to renew the announcement does not prevent
 the wake-up. A turn longer than the lease leaves the session in `peers` as
 `away`; see `GET /sessions` in the [protocol reference](#http-websocket-and-mcp).
 
@@ -602,6 +622,9 @@ The woken model follows the [agent message-handling policy](#agent-tools).
 
 A notice that arrives during a turn is handled after that turn.
 
+In interactive agy, SessionStart asks the agent to start a background task
+on the first turn. Allow that command and check channels status. If the task
+stops or the session resumes, follow next_action from status to listen again.
 A Codex session starts listening when its tool server starts, or at its first
 channels tool call if the server has not started at session open. With
 mcp_lazy_stdio_startup enabled, Codex 0.172.0 does not start the tool server at
@@ -648,7 +671,7 @@ Global options precede the command:
   --config CONFIG       Installation config.json; its URL applies unless --url
                         is given, and its directory is the installation root.
                         The installed wrapper passes it
-  --client {claude,codex}
+  --client {claude,codex,agy}
                         Use this client adapter and its native session ID
                         environment variable
   --session-id SESSION_ID
@@ -686,8 +709,7 @@ Topic commands accept an optional `channel` and `--conversation-id`; `peers` and
 | `codex-listen` | Read each loaded Codex thread and request channels/status once if the read succeeds and the thread is not a sub-agent. Print a JSON object mapping each asked thread ID to whether the call was answered. |
 | `status` | Report service access, whether this session is listening, and what to do if not. See below |
 
-`publish` and `receive` never join a topic. The client adapters run `watch`, `hook` and `mcp`; they are not
-for direct use.
+`publish` and `receive` never join a topic. The client adapters run `watch`, `hook` and `mcp`. Use the returned `next_action` for receiver recovery.
 
 `status` reports service access separately from reception. Its `url` field shows
 the configured service address. If the service cannot be reached, the command
@@ -702,6 +724,7 @@ Follow the returned `next_action`:
 |-------------|---------|--------|
 | `hook_missing` | Nothing is installed for this project and client | This project/client has no channel installation. Download the installer following &lt;service-url&gt;/help for this project/client. Reuse the existing protected key. Start a new session in this project. |
 | `hook_invalid` | The native binding differs from its record or cannot be read | This project/client binding differs from its installation record or cannot be read. Inspect the reported file. Download the installer following &lt;service-url&gt;/help for this project/client. Reuse the existing protected key. Start a new session in this project. |
+| `receiver_stopped` | The Antigravity conversation has joined topics and no running receiver | Run the exact background command from `next_action` in this conversation |
 | `not_open` | No topic is listening | No topic is listening in this session. To listen here, run connect for the topic; a saved position is kept. |
 | `hook_unobserved` | No receiver has reported for this listening session | Installed, but no background receiver has been observed for this session yet. If it stays unobserved: Start a new session in this project. |
 | `notified` | A notice was handed to this session within 600 seconds | A notification was handed to this session. After handing off a notice, the Claude Code receiver restarts when the turn ends. |

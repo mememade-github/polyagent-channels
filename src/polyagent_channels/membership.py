@@ -2,6 +2,7 @@
 import json
 
 from polyagent_channels import exchange, identity
+from polyagent_channels.client_config import SESSION_VARIABLES
 from polyagent_channels.setup import atomic_write
 
 
@@ -40,7 +41,7 @@ def validate_clients(clients):
 
 
 def validate_client(client):
-    if client not in ('claude', 'codex'):
+    if client not in SESSION_VARIABLES:
         raise ValueError('Invalid joined client')
 
 
