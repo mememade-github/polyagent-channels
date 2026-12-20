@@ -5,6 +5,7 @@ import shlex
 
 from polyagent_channels.client_config import json_bytes
 from polyagent_channels.codex_config import SetupError
+from polyagent_channels.native_settings import settings_document
 from polyagent_channels.stdio_tools import TOOLS
 
 MCP_PATH = '.agents/mcp_config.json'
@@ -34,29 +35,6 @@ def registration(wrapper):
     return {'command': str(wrapper), 'args': ['--client', 'agy', 'mcp'], 'tools': eager}
 
 
-def unique_mapping(pairs):
-    result = dict(pairs)
-    if len(pairs) != len(result):
-        raise SetupError('Duplicate Antigravity settings key. Preserving the file.')
-    return result
-
-
-def reject_constant(value):
-    raise SetupError('Invalid Antigravity JSON number. Preserving the file.')
-
-
-def document(path):
-    if path.is_symlink():
-        raise SetupError('Refusing symlink destination')
-    if not path.exists():
-        return {}
-    content = path.read_text(encoding='utf-8')
-    value = json.loads(content, object_pairs_hook=unique_mapping, parse_constant=reject_constant)
-    if not isinstance(value, dict):
-        raise SetupError('Expected an Antigravity JSON object. Preserving the file.')
-    return value
-
-
 def servers(settings):
     entries = settings.get('mcpServers', {})
     if not isinstance(entries, dict):
@@ -66,12 +44,12 @@ def servers(settings):
 
 def mismatch(path, root):
     wrapper = root / 'bin/channels'
-    entries = servers(document(path))
+    entries = servers(settings_document(path))
     expected = signatures(wrapper)
     if fingerprint(entries.get(SERVER)) != expected[SERVER]:
         return 'mcp', 'registration_mismatch'
     try:
-        hooks = document(path.with_name(HOOKS_FILE))
+        hooks = settings_document(path.with_name(HOOKS_FILE))
     except (OSError, ValueError):
         return 'SessionStart', 'binding_unreadable_or_invalid'
     if fingerprint(hooks.get(HOOK_GROUP)) != expected[HOOK_GROUP]:
@@ -312,8 +290,8 @@ def removal_decisions(path, record):
 
 
 def owned_documents(path, record):
-    settings = SettingsDocument(document(path))
-    hooks = HooksDocument(document(hooks_path(path)))
+    settings = SettingsDocument(settings_document(path))
+    hooks = HooksDocument(settings_document(hooks_path(path)))
     workspace = OwnedDocuments((hooks, settings))
     workspace.verify(record)
     return workspace

@@ -1087,6 +1087,41 @@ def test_codex_install_with_broken_legacy_hooks_writes_nothing(artifact, tmp_pat
     assert list((tmp_path / 'root').rglob('*')) == []
 
 
+NATIVE_DOCUMENTS = [
+    ('claude', '.claude/settings.local.json'),
+    ('codex', '.codex/hooks.json'),
+    ('agy', '.agents/hooks.json'),
+    ('agy', '.agents/mcp_config.json'),
+]
+
+
+@pytest.mark.parametrize('client,relative', NATIVE_DOCUMENTS)
+@pytest.mark.parametrize('ambiguous', [
+    b'{"untouched":{"keep":1,"keep":2}}',
+    b'{"untouched":NaN}',
+    b'{"untouched":1e999}',
+])
+def test_install_preserves_ambiguous_native_settings(artifact, tmp_path, client, relative, ambiguous):
+    settings = tmp_path / relative
+    project_directory(settings.parent)
+    settings.write_bytes(ambiguous)
+    result = invoke(artifact, 'install', *args(tmp_path, client), cwd=tmp_path)
+    manifest = tmp_path / 'root/install-manifest.json'
+    assert (result.returncode, read_file_bytes(settings), manifest.exists()) == (1, ambiguous, False)
+
+
+def test_uninstall_preserves_duplicate_claude_settings(artifact, tmp_path, synthetic_claude):
+    arguments = args(tmp_path)
+    installed = invoke(artifact, 'install', *arguments, cwd=tmp_path)
+    installed.check_returncode()
+    settings = tmp_path / '.claude/settings.local.json'
+    ambiguous = b'{"extra":1,"extra":2,' + read_file_bytes(settings)[1:]
+    settings.write_bytes(ambiguous)
+    removal = invoke(artifact, 'uninstall', *arguments, cwd=tmp_path)
+    registry = registered(synthetic_claude)
+    assert (removal.returncode, read_file_bytes(settings), len(registry)) == (1, ambiguous, 1)
+
+
 def test_uninstall_restores_existing_settings_content_and_keeps_user_rule(artifact, tmp_path):
     settings = tmp_path / '.claude/settings.local.json'
     settings.parent.mkdir()

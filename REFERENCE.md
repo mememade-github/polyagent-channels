@@ -496,8 +496,11 @@ Installation stops rather than replaces in these cases:
 
 - `thread_unload_delay_secs` already has a different value or another type.
 - The Codex configuration is invalid TOML.
-- Either Antigravity file has invalid JSON, duplicate keys or a conflicting entry.
-  Inspect both files before retrying. Changes to either managed entry also block removal.
+- Claude settings, legacy Codex hooks or either Antigravity file contains invalid
+  JSON, duplicate keys or a number that becomes non-finite. Correct the affected
+  file before retrying installation or removal.
+- Either managed Antigravity entry conflicts with existing settings. Inspect both
+  files before retrying. Changes to either managed entry also block removal.
 - Another server is named `channels`, or a receiver is unknown.
 - An installation or binding path is a symlink alias.
 

@@ -22,6 +22,7 @@ from polyagent_channels.client_config import (SESSION_RESTART, SESSION_VARIABLES
                                               json_bytes, read_config, service_url)
 from polyagent_channels.exchange import OWNER_LOCK_FILE, RECEPTION_TIMEOUT, STATE_MAX_BYTES
 from polyagent_channels.identity import MAX_MEMBER_LABEL_BYTES, is_identifier, is_session_id
+from polyagent_channels.native_settings import settings_document
 
 from polyagent_channels.codex_config import (CODEX_SETTING, SetupError, codex_block, codex_config,
                                              codex_config_removed, filtered_config, has_registration, is_immediate_unload,
@@ -247,10 +248,6 @@ def add_hook_event(data, event, callbacks, replaceable):
     filtered = [(entry, [hook for hook, owner in hooks if not owned_by_client(owner, client)]) for entry, hooks in classified]
     data.setdefault('hooks', {})[event] = remaining_entries(filtered) + [{'hooks': [callback]} for callback in callbacks]
     return [list(owner) for _, owner in ours]
-
-
-def settings_document(path):
-    return json.loads(path.read_text()) if path.exists() else {}
 
 
 def claude_created_entries(path, data):
@@ -1313,7 +1310,7 @@ def is_bounded_regular_file(path):
 
 def read_diagnostic_document(path):
     try:
-        data = agy_config.document(path)
+        data = settings_document(path)
     except (OSError, ValueError, RecursionError):
         return None
     if not data:
