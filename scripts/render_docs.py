@@ -77,7 +77,7 @@ def definitions():
     values['tools.reply_to'] = properties['reply_to']['description']
     ack = next(tool for tool in stdio_tools.TOOLS if tool['name'] == 'ack')
     values['tools.ack_caveat'] = ack['description'].removeprefix(stdio_tools.ACK_GUIDANCE).strip()
-    values['receive.recovery'] = recovery_action()
+    values['receive.recovery'] = cli.EVICTED_RECOVERY
     values['cli.diagnostics'] = diagnostics()
     values['storage.version'] = re.search(r"if version and version ~= '([^']+)'", persistence.LIFECYCLE)[1]
     values['subscribe.timeout'] = subscription_timeout()
@@ -187,14 +187,6 @@ def subscription_timeout():
     calls = [node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Call)]
     receive = next(call for call in calls if isinstance(call.func, ast.Name) and call.func.id == 'receive')
     return ast.literal_eval(receive.args[2])
-
-
-def recovery_action():
-    source = inspect.getsource(cli.report_page)
-    literals = [node.value for node in ast.walk(ast.parse(source))
-                if isinstance(node, ast.Constant) and isinstance(node.value, str)]
-    recovery = next(value for value in literals if 'were removed from retained history' in value)
-    return recovery.split('. ', 1)[1]
 
 
 def protocol_reference():

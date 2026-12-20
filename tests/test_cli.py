@@ -15,7 +15,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import certifi
 import httpx
@@ -1467,6 +1467,77 @@ def test_failure_while_building_the_result_loses_nothing(connection_client, monk
         session.invoke('receive', '--timeout', '0')
     monkeypatch.setattr(cli, 'read_details', original)
     assert [row['text'] for row in session.invoke('receive', '--timeout', '0')['messages']] == ['work']
+
+
+@pytest.mark.parametrize('target', ['read_details', 'brief_reception'])
+def test_metadata_failure_skips_settlement_and_output(connection_client, monkeypatch, capsys, target):
+    call_count, saved_before, saved_after, output = failed_receive_outcome(connection_client, monkeypatch, capsys, target)
+    assert (call_count, saved_after, output) == (0, saved_before, '')
+
+
+@pytest.mark.parametrize('target', ['mark_redelivered', 'build_page_result'])
+def test_result_construction_failure_skips_settlement_and_output(connection_client, monkeypatch, capsys, target):
+    call_count, saved_before, saved_after, output = failed_receive_outcome(connection_client, monkeypatch, capsys, target)
+    assert (call_count, saved_after, output) == (0, saved_before, '')
+
+
+def failed_receive_outcome(session, monkeypatch, capsys, target):
+    session.invoke('connect')
+    messages = session.messages
+    messages.append({'id': '2-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'work'})
+    directory = session.directory
+    state_path = exchange.owned_state(directory, 'native-self')
+    saved_before = state_path.read_text()
+    settle_spy = Mock(wraps=exchange.settle_read)
+    monkeypatch.setattr(exchange, 'settle_read', settle_spy)
+    monkeypatch.setattr(cli, target, raise_injected)
+    with pytest.raises(RuntimeError, match='injected'):
+        session.invoke('receive', '--timeout', '0')
+    captured = capsys.readouterr()
+    saved_after = state_path.read_text()
+    call_count = settle_spy.call_count
+    output = captured.out
+    return call_count, saved_before, saved_after, output
+
+
+def raise_injected(*arguments):
+    raise RuntimeError('injected')
+
+
+def test_default_read_reports_redelivery_eviction_recovery_and_unconfirmed(connection_client):
+    session = connection_client
+    session.invoke('connect')
+    messages = session.messages
+    messages.append({'id': '2-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'evicted work'})
+    session.invoke('receive', '--timeout', '0')
+    messages[:] = [row for row in messages if row['id'] != '2-0']
+    messages.append({'id': '3-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'kept work'})
+    session.invoke('receive', '--timeout', '0')
+    messages.append({'id': '4-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'new work'})
+    reported = session.invoke('receive', '--timeout', '0')
+    rows = [(row['id'], row['redelivered'], row['for_you']) for row in reported['messages']]
+    expected_recovery = ('Messages 2-0 were removed from retained history before they were confirmed. '
+                         'Ask the peer to send them again, then ack those IDs.')
+    assert (rows, reported['evicted_pending'], reported['recovery'], reported['unconfirmed']) == (
+        [('3-0', True, True), ('4-0', False, True)], ['2-0'], expected_recovery, ['2-0', '3-0', '4-0'])
+
+
+def test_cursor_read_omits_delivery_fields_and_keeps_saved_state(connection_client):
+    session = connection_client
+    session.invoke('connect')
+    messages = session.messages
+    messages.append({'id': '2-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'evicted work'})
+    session.invoke('receive', '--timeout', '0')
+    messages[:] = [row for row in messages if row['id'] != '2-0']
+    messages.append({'id': '3-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'history work'})
+    directory = session.directory
+    state_path = exchange.owned_state(directory, 'native-self')
+    saved_before = state_path.read_text()
+    reported = session.invoke('receive', '--cursor', '0-0', '--timeout', '0')
+    saved_after = state_path.read_text()
+    rows = [(row['id'], 'redelivered' in row) for row in reported['messages']]
+    omitted = {'evicted_pending', 'recovery', 'unconfirmed'} & set(reported)
+    assert (rows, omitted, saved_after) == ([('1-0', False), ('3-0', False)], set(), saved_before)
 
 
 def test_failure_printing_the_result_leaves_the_work_pending(connection_client, monkeypatch):

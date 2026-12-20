@@ -46,6 +46,7 @@ CODEX_LISTEN_HELP = ('Read each loaded Codex thread and request channels/status 
                      'is not a sub-agent. Print a JSON object mapping each asked thread ID to whether the call was answered.')
 CONFIRMATION_HINT = 'This replies to your message. ' + ACK_GUIDANCE + ' ' + FOLLOW_UP_GUIDANCE
 DELIVERY_NOTE = PEER_TRUST + ' ' + CONFIRMATION_RULE
+EVICTED_RECOVERY = 'Ask the peer to send them again, then ack those IDs.'
 RECEIVER_RESTART = 'After handing off a notice, the Claude Code receiver restarts when the turn ends.'
 CURSOR_SELECTION = 'With no cursor, use the saved position, or the current stream end for a new topic.'
 ERROR_RETRY_SECONDS = 15
@@ -1620,30 +1621,75 @@ def recipient_report(options, recipients):
 
 def report_page(options, key, default_read):
     """A default read shows what is new or still unconfirmed; --cursor only reads history and changes nothing."""
-    tracked = default_read and options.conversation_id is not None
-    path = exchange.owned_state(options.state_dir, options.session_id, topic_of(options)) if tracked else None
-    before = exchange.saved_state(path) if path is not None else None
-    deadline = time.monotonic() + options.timeout
+    path, before = None, None
+    if default_read:
+        path, before = tracked_topic_state(options)
+    timeout = options.timeout
+    deadline = time.monotonic() + timeout
     page = read_shown_rows(options, key, before, default_read)
-    # The service ends a wait at any new record, also one this read does not show, so a read that showed nothing
-    # reads on from its end for the whole seconds left, rounded up so that it never ends before its timeout.
-    while not page['messages'] and not page['more'] and (left := math.ceil(deadline - time.monotonic())) > 0:
-        page = read_shown_rows(argparse.Namespace(**{**vars(options), 'cursor': page['cursor'], 'timeout': left}),
-                               key, before, default_read)
-    rows = page['messages']
-    marked, evicted = asyncio.run(read_details(options, key, rows, before)) if options.session_id else (rows, [])
-    result = {**page, 'messages': marked, 'notice': DELIVERY_NOTE, **brief_reception(options)}
-    if evicted:
-        result['evicted_pending'] = evicted
-        result['recovery'] = ('Messages ' + ', '.join(evicted) + ' were removed from retained history before they were confirmed. '
-                              'Ask the peer to send them again, then ack those IDs.')
+    while waiting := remaining_wait_options(options, page, deadline):
+        page = read_shown_rows(waiting, key, before, default_read)
+    marked, evicted, reception = page_metadata(options, key, page['messages'], before)
+    rows = mark_redelivered(marked, before)
+    result = build_page_result(page, rows, evicted, reception)
     # Saving marks work delivered, not done, and comes after the result exists, so a failure before printing loses nothing.
     if before:
-        for row in marked:
-            row['redelivered'] = row['id'] in before['pending']
-        shown = [row['id'] for row in marked if row['for_you']]
-        result['unconfirmed'] = exchange.settle_read(path, page['cursor'], shown)['pending']
+        settle_page_delivery(path, page['cursor'], result)
     print(terminal_json(result))
+
+
+def tracked_topic_state(options):
+    if options.conversation_id is None:
+        return None, None
+    state_directory = options.state_dir
+    session_id = options.session_id
+    path = exchange.owned_state(state_directory, session_id, topic_of(options))
+    if path is None:
+        return None, None
+    return path, exchange.saved_state(path)
+
+
+def remaining_wait_options(options, page, deadline):
+    """The service ends a wait at any new record, also one this read does not show, so a read that showed nothing
+    reads on from its end for the whole seconds left, rounded up so that it never ends before its timeout."""
+    if page['messages'] or page['more']:
+        return None
+    remaining = deadline - time.monotonic()
+    left = math.ceil(remaining)
+    if left <= 0:
+        return None
+    return argparse.Namespace(**{**vars(options), 'cursor': page['cursor'], 'timeout': left})
+
+
+def page_metadata(options, key, rows, before):
+    marked, evicted = rows, []
+    if options.session_id:
+        marked, evicted = asyncio.run(read_details(options, key, rows, before))
+    return marked, evicted, brief_reception(options)
+
+
+def mark_redelivered(rows, before):
+    if before:
+        pending = before['pending']
+        return [{**row, 'redelivered': row['id'] in pending} for row in rows]
+    return rows
+
+
+def build_page_result(page, rows, evicted, reception):
+    result = {**page, 'messages': rows, 'notice': DELIVERY_NOTE, **reception}
+    if evicted:
+        missing = ', '.join(evicted)
+        result['evicted_pending'] = evicted
+        result['recovery'] = ('Messages ' + missing + ' were removed from retained history before they were confirmed. '
+                              + EVICTED_RECOVERY)
+    return result
+
+
+def settle_page_delivery(path, cursor, result):
+    rows = result['messages']
+    shown = [row['id'] for row in rows if row['for_you']]
+    settled = exchange.settle_read(path, cursor, shown)
+    result['unconfirmed'] = settled['pending']
 
 
 async def read_details(options, key, rows, state):
