@@ -93,8 +93,10 @@ PAGE_SIZE = 100
 MAX_SCANNED_PAGES = 50
 MAX_PROCESS_ID_DIGITS = 20
 RECIPIENT_FIELDS = ('name', 'session_id', 'state', 'last_seen_ms')
+SESSION_START_EVENT = 'SessionStart'
+STOP_EVENT = 'Stop'
 WINDOW_END_EVENT = 'SessionEnd'
-HOOK_EVENTS = ('SessionStart', 'Stop', WINDOW_END_EVENT)
+HOOK_EVENTS = (SESSION_START_EVENT, STOP_EVENT, WINDOW_END_EVENT)
 
 
 class HookInputRequired(ValueError):
@@ -1510,37 +1512,66 @@ def run_hook(options):
     interactive turn open."""
     options.session_id = None
     try:
-        event = read_hook_input()
+        event = read_hook_event(options)
     except HookInputRequired as error:
-        print('channel hook failed: ' + str(error), file=sys.stderr)
+        report_hook_failure(str(error))
         return 1
-    try:
-        options.session_id = exchange.validate_session_id(event.get('session_id') if isinstance(event, dict) else None)
     except ValueError:
-        print('channel hook failed: invalid session input', file=sys.stderr)
+        report_hook_failure('invalid session input')
         return 1
-    name = event.get('hook_event_name', 'Stop')
+    return handle_hook_event(options, event)
+
+
+def read_hook_event(options):
+    event = read_hook_input()
+    if not isinstance(event, dict):
+        raise ValueError('session_invalid')
+    options.session_id = exchange.validate_session_id(event.get('session_id'))
+    return event
+
+
+def handle_hook_event(options, event):
+    name = event.get('hook_event_name', STOP_EVENT)
     if name not in HOOK_EVENTS:
         return 0
-    # The event's cwd follows the model's shell; the project stays fixed for the whole session.
-    project = os.environ.get('CLAUDE_PROJECT_DIR') or event.get('cwd')
-    if isinstance(project, str) and Path(project).is_absolute():
-        options.project = Path(project)
+    select_hook_project(options, event)
     if name == WINDOW_END_EVENT:
         return end_window(options)
     try:
-        source = event.get('source') if name == 'SessionStart' else None
-        # Compaction continues a window; announcing it would take the session from a window opened later.
-        window_opened = name == 'SessionStart' and source != 'compact'
-        if window_opened:
-            remember_client_session(options)
-        return run_receiver(options, join_default=window_opened, redeliver=source == 'resume')
-    except Exception:  # noqa: BLE001 - a background callback reports through status and never leaks details
-        with contextlib.suppress(Exception):
-            print('channel hook failed: check key, session input, state and service', file=sys.stderr)
-        with contextlib.suppress(Exception):
-            record_hook(options, 'error')
+        return activate_hook_receiver(options, event)
+    except Exception:  # noqa: BLE001 - never disclose a background callback's error to the session
+        report_hook_runtime_failure(options)
         return 0
+
+
+def select_hook_project(options, event):
+    """The event's cwd follows the model's shell; the project stays fixed for the whole session."""
+    candidate = os.environ.get('CLAUDE_PROJECT_DIR') or event.get('cwd')
+    if not isinstance(candidate, str):
+        return
+    project = Path(candidate)
+    if project.is_absolute():
+        options.project = project
+
+
+def activate_hook_receiver(options, event):
+    source = event.get('source')
+    # Compaction continues an existing window and must not take ownership from a later one.
+    if event.get('hook_event_name') != SESSION_START_EVENT or source == 'compact':
+        return run_receiver(options, join_default=False, redeliver=False)
+    remember_client_session(options)
+    return run_receiver(options, join_default=True, redeliver=source == 'resume')
+
+
+def report_hook_runtime_failure(options):
+    with contextlib.suppress(Exception):  # noqa: BLE001 - a broken stderr must not block error recording
+        report_hook_failure('check key, session input, state and service')
+    with contextlib.suppress(Exception):  # noqa: BLE001 - a background callback never propagates diagnostic failures
+        record_hook(options, 'error')
+
+
+def report_hook_failure(message):
+    print('channel hook failed: ' + message, file=sys.stderr)
 
 
 def end_window(options):
@@ -1556,12 +1587,11 @@ def run_hook_config_error(options, code):
     options.session_id = None
     options.state_dir = options.state_dir or str(installation_root(options) / 'state')
     try:
-        event = read_hook_input()
-        options.session_id = exchange.validate_session_id(event.get('session_id'))
+        read_hook_event(options)
         if Path(options.config).is_file():
             record_hook(options, 'config_error')
     except HookInputRequired as error:
-        print('channel hook failed: ' + str(error), file=sys.stderr)
+        report_hook_failure(str(error))
         return 1
     except Exception:
         pass

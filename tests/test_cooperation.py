@@ -520,6 +520,27 @@ def test_hook_without_topic_records_absent_and_needs_no_key(tmp_path, monkeypatc
     assert diagnostic['state'] == 'absent' and diagnostic['session_id'] == 'new-session'
 
 
+@pytest.mark.parametrize('event_fields, remembered, start_options', [
+    ({'hook_event_name': 'SessionStart', 'source': 'startup'}, ['lifecycle-session'], (True, False)),
+    ({'hook_event_name': 'SessionStart', 'source': 'clear'}, ['lifecycle-session'], (True, False)),
+    ({'hook_event_name': 'SessionStart'}, ['lifecycle-session'], (True, False)),
+    ({'hook_event_name': 'SessionStart', 'source': 'resume'}, ['lifecycle-session'], (True, True)),
+    ({'hook_event_name': 'SessionStart', 'source': 'compact'}, [], (False, False)),
+    ({'hook_event_name': 'Stop', 'source': 'resume'}, [], (False, False)),
+    ({}, [], (False, False)),
+])
+def test_hook_lifecycle_dispatch(tmp_path, monkeypatch, event_fields, remembered, start_options):
+    event = {'session_id': 'lifecycle-session', **event_fields}
+    monkeypatch.setattr('sys.stdin', io.StringIO(json.dumps(event)))
+    sessions = []
+    monkeypatch.setattr(cli, 'remember_client_session', lambda options: sessions.append(options.session_id))
+    with patch.object(cli, 'run_receiver', return_value=2) as receiver:
+        status = cli.run_hook(hook_options(tmp_path))
+    join, replay = start_options
+    expected = {'join_default': join, 'redeliver': replay}
+    assert (status, sessions, receiver.call_count, receiver.call_args.kwargs) == (2, remembered, 1, expected)
+
+
 def test_hook_stdin_owns_the_session_and_other_events_do_nothing(tmp_path, monkeypatch):
     monkeypatch.setattr('sys.stdin', io.StringIO(json.dumps({'session_id': 'stdin-session', 'hook_event_name': 'PreCompact'})))
     assert cli.run_hook(hook_options(tmp_path, '--session-id', 'wrong')) == 0
