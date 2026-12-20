@@ -917,10 +917,13 @@ def queue_notice(options, notices):
 
 
 def deliver_notice(options, text):
-    for attempt in range(NOTICE_ATTEMPTS):
-        if notify_session(options, text):
-            return True
-        time.sleep(ERROR_RETRY_SECONDS)
+    return any(notify_or_wait(options, text) for _ in range(NOTICE_ATTEMPTS))
+
+
+def notify_or_wait(options, text):
+    if notify_session(options, text):
+        return True
+    time.sleep(ERROR_RETRY_SECONDS)
     return False
 
 
