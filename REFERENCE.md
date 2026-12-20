@@ -313,6 +313,16 @@ To update this client after the service is upgraded, remove it with the [removal
 For saved data, see [Retained data](#retained-data). Uninstall removes the saved
 [display name](#display-name), so supply it again.
 
+For Antigravity CLI (`agy`) where continued reception matters, arrange an
+interactive restart and record the conversation ID before
+[removing](#uninstall) a working binding. Uninstall stops the listener and an
+incoming channel message cannot restart it. Wait for the old receiver to exit,
+reinstall and resume the original conversation in a fresh `agy` process to
+reload MCP. Follow the [startup steps](#client-installation) and
+[reception guidance](#reception). Verify a fresh addressed reply with matching
+`reply_to` and resolution of outstanding work before declaring the handoff
+complete.
+
 ### Changing the service address
 
 The URL is shared by every project and client using an installation root, and
