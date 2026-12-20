@@ -127,6 +127,30 @@ def test_publish_tool_maps_recipient_to_one_cli_argument():
     assert (arguments[-1], text) == ('--to=member name', 'hello')
 
 
+@pytest.mark.parametrize('arguments, expected', [
+    ({}, ['receive', 'general', '--conversation-id', 'main', '--timeout', '0']),
+    ({'channel': 'review', 'conversation_id': 'design', 'cursor': '5-0'},
+     ['receive', 'review', '--conversation-id', 'design', '--timeout', '0', '--cursor', '5-0']),
+])
+def test_receive_cli_arguments_cover_default_topic_and_cursor(arguments, expected):
+    assert stdio_tools.cli_arguments('receive', arguments) == (expected, None)
+
+
+@pytest.mark.parametrize('name, arguments, expected', [
+    ('close', {}, ['close', 'general', '--conversation-id', 'main']),
+    ('close', {'channel': 'work', 'conversation_id': 'topic'}, ['close', 'work', '--conversation-id', 'topic']),
+    ('peers', {}, ['peers']),
+    ('status', {}, ['status']),
+])
+def test_close_peers_and_status_cli_arguments(name, arguments, expected):
+    assert stdio_tools.cli_arguments(name, arguments) == (expected, None)
+
+
+def test_cli_arguments_rejects_unknown_tool():
+    with pytest.raises(KeyError):
+        stdio_tools.cli_arguments('unknown', {})
+
+
 def test_publish_tool_refuses_an_empty_recipient(tmp_path, monkeypatch, installed_archive):
     monkeypatch.setenv('CLAUDE_CODE_SESSION_ID', 'session')
     (tmp_path / 'config.json').write_text('{"url":"http://synthetic-service"}')

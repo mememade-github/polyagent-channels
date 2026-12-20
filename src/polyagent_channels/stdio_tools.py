@@ -137,25 +137,70 @@ def session_naming(name):
 
 def cli_arguments(name, values):
     """Return CLI arguments and stdin text; message text never appears on a command line."""
-    topic = [values.get('channel') or identity.DEFAULT_CHANNEL, '--conversation-id', values.get('conversation_id') or identity.DEFAULT_CONVERSATION]
-    if name == 'publish':
-        reply = ['--reply-to', values['reply_to']] if values.get('reply_to') else []
-        recipient = ['--to=' + values['to']] if 'to' in values else []
-        return ['publish', *topic, '--file', '-', *reply, *recipient], values['text']
-    if name == 'receive':
-        history = ['--cursor', values['cursor']] if values.get('cursor') else []
-        return ['receive', *topic, '--timeout', '0', *history], None
-    if name == 'connect':
-        channel = [values['channel']] if 'channel' in values else []
-        conversation = ['--conversation-id', values['conversation_id']] if 'conversation_id' in values else []
-        return ['connect', *channel, *conversation], None
     if name in ('peers', 'status'):
         return [name], None
-    if name == 'ack':
-        return ['ack', *topic, '--message-id', values['message_id']], None
-    if name == 'close':
-        return ['close', *topic], None
-    raise KeyError(name)
+    builder = CLI_BUILDERS[name]
+    return builder(values)
+
+
+def publish_arguments(values):
+    topic = topic_arguments(values)
+    reply = optional_cli_option(values, 'reply_to', '--reply-to')
+    recipient = recipient_arguments(values)
+    return ['publish', *topic, '--file', '-', *reply, *recipient], values['text']
+
+
+def receive_arguments(values):
+    topic = topic_arguments(values)
+    history = optional_cli_option(values, 'cursor', '--cursor')
+    return ['receive', *topic, '--timeout', '0', *history], None
+
+
+def connect_arguments(values):
+    command = ['connect']
+    if 'channel' in values:
+        command.append(values['channel'])
+    if 'conversation_id' in values:
+        command.extend(['--conversation-id', values['conversation_id']])
+    return command, None
+
+
+def ack_arguments(values):
+    topic = topic_arguments(values)
+    return ['ack', *topic, '--message-id', values['message_id']], None
+
+
+def close_arguments(values):
+    topic = topic_arguments(values)
+    return ['close', *topic], None
+
+
+CLI_BUILDERS = {
+    'publish': publish_arguments,
+    'receive': receive_arguments,
+    'connect': connect_arguments,
+    'ack': ack_arguments,
+    'close': close_arguments,
+}
+
+
+def topic_arguments(values):
+    channel = values.get('channel') or identity.DEFAULT_CHANNEL
+    conversation = values.get('conversation_id') or identity.DEFAULT_CONVERSATION
+    return [channel, '--conversation-id', conversation]
+
+
+def optional_cli_option(values, key, option):
+    value = values.get(key)
+    if not value:
+        return []
+    return [option, value]
+
+
+def recipient_arguments(values):
+    if 'to' not in values:
+        return []
+    return ['--to=' + values['to']]
 
 
 class InvalidParams(ValueError):
