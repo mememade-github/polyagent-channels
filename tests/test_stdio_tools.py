@@ -338,6 +338,28 @@ def test_ping_with_omitted_params_uses_defaults():
     assert reply == {'jsonrpc': '2.0', 'id': 1, 'result': {}}
 
 
+def initialized_notification(options, monkeypatch, payload):
+    started = []
+    record = started.append
+    monkeypatch.setattr(stdio_tools, 'start_listener', lambda: record('started'))
+    line = json.dumps({'method': 'notifications/initialized', **payload})
+    reply = stdio_tools.reply_to_line(options, line, None)
+    return reply, started
+
+
+@pytest.mark.parametrize('client, expected', [('codex', ['started']), ('claude', []), ('agy', [])])
+@pytest.mark.parametrize('payload', [{}, {'params': {}}])
+def test_valid_initialized_notification_starts_only_codex_listener(tmp_path, monkeypatch, client, expected, payload):
+    options = adapter_options(tmp_path, client)
+    assert initialized_notification(options, monkeypatch, payload) == (None, expected)
+
+
+@pytest.mark.parametrize('params', [None, [], '', 0, False, 'bad'])
+def test_invalid_initialized_notification_neither_replies_nor_starts_listener(tmp_path, monkeypatch, params):
+    options = adapter_options(tmp_path, 'codex')
+    assert initialized_notification(options, monkeypatch, {'params': params}) == (None, [])
+
+
 def test_unexpected_failure_answers_that_request_without_details(tmp_path, monkeypatch):
     def fail(options, params, receivers):
         raise RuntimeError('synthetic-secret-detail')

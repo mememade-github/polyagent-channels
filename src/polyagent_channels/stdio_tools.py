@@ -354,9 +354,7 @@ def client_process_environment(client):
 
 def respond(options, message, receivers):
     method = message.get('method')
-    params = message.get('params', {})
-    if not isinstance(params, dict):
-        raise InvalidParams()
+    params = message_params(message)
     if method == 'initialize':
         return {'protocolVersion': params.get('protocolVersion', '2025-06-18'), 'capabilities': {'tools': {}},
                 'serverInfo': {'name': 'channels', 'version': '1'}, 'instructions': INSTRUCTIONS}
@@ -396,8 +394,20 @@ def reply_to_line(options, line, receivers):
 
 
 def start_listener_on_initialized(options, message):
-    if message.get('method') == 'notifications/initialized' and options.client == 'codex':
+    try:
+        message_params(message)
+    except InvalidParams:
+        return
+    method = message.get('method')
+    if method == 'notifications/initialized' and options.client == 'codex':
         start_listener()
+
+
+def message_params(message):
+    params = message.get('params', {})
+    if not isinstance(params, dict):
+        raise InvalidParams()
+    return params
 
 
 def start_listener():
