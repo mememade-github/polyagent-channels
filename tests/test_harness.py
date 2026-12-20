@@ -1135,6 +1135,29 @@ def test_uninstall_preserves_duplicate_claude_settings(artifact, tmp_path, synth
     assert (removal.returncode, read_file_bytes(settings), len(registry)) == (1, ambiguous, 1)
 
 
+def test_codex_reinstall_refuses_ambiguous_legacy_hooks_with_healthy_toml(artifact, tmp_path):
+    arguments = args(tmp_path, 'codex')
+    installed = invoke(artifact, 'install', *arguments, cwd=tmp_path)
+    installed.check_returncode()
+    hooks = tmp_path / '.codex/hooks.json'
+    ambiguous = b'{"hooks":{"Stop":[],"Stop":[]}}'
+    hooks.write_bytes(ambiguous)
+    repeated = invoke(artifact, 'install', *arguments, cwd=tmp_path)
+    assert (repeated.returncode, read_file_bytes(hooks)) == (1, ambiguous)
+
+
+def test_codex_reinstall_removes_only_legacy_callback_with_healthy_toml(artifact, tmp_path):
+    project, hooks = legacy_hook_project(tmp_path, {'keep': True})
+    archived = read_file_bytes(hooks)
+    hooks.unlink()
+    arguments = args(tmp_path, 'codex', project)
+    installed = invoke(artifact, 'install', *arguments, cwd=tmp_path)
+    installed.check_returncode()
+    hooks.write_bytes(archived)
+    repeated = invoke(artifact, 'install', *arguments, cwd=tmp_path)
+    assert (repeated.returncode, read_json_file(hooks)) == (0, {'keep': True})
+
+
 def test_uninstall_restores_existing_settings_content_and_keeps_user_rule(artifact, tmp_path):
     settings = tmp_path / '.claude/settings.local.json'
     settings.parent.mkdir()

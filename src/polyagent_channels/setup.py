@@ -730,7 +730,11 @@ def claude_installation_matches(binding, wrapper):
 def codex_installation_matches(binding, wrapper):
     path = Path(binding['path'])
     updated, _ = codex_config(path, wrapper)
-    return updated == path.read_bytes()
+    if updated != path.read_bytes():
+        return False
+    project = Path(binding['project'])
+    executable_directory = wrapper.parent
+    return legacy_hooks_update(project, executable_directory.parent) is None
 
 
 CLIENT_INSTALLATION_MATCHERS = {
