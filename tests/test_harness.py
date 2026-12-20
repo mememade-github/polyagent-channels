@@ -13,6 +13,7 @@ import socket
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 import zipfile
 
 import pytest
@@ -1947,3 +1948,54 @@ def test_served_help_keeps_native_detection_failures(served_install_block, tmp_p
     result = run_install_block(served_install_block, tmp_path, environment)
     assert (result.returncode, result.stderr.strip(), (tmp_path / 'selected').exists()) == (
         1, 'Host client missing/ambiguous. Set CLIENT=codex, CLIENT=claude or CLIENT=agy.', False)
+
+
+def test_install_plan_skips_config_serialization(tmp_path, monkeypatch, capsys):
+    root = tmp_path / 'root'
+    project = project_directory(tmp_path / 'project')
+    monkeypatch.setattr(setup, 'config_content', refuse_config_serialization)
+    setup.install(install_options('plan'), root, project)
+    captured = capsys.readouterr()
+    stdout = captured.out
+    output = json.loads(stdout)
+    binding = str(project / '.codex/config.toml')
+    expected_key = str(root / '.env/channel.key')
+    assert (output['action'], output['root'], output['binding'], output['key'], root.exists()) == (
+        'plan', str(root), binding, expected_key, False)
+
+
+def test_install_validation_failure_stops_before_config_serialization_or_writes(tmp_path, monkeypatch):
+    root = tmp_path / 'root'
+    project = project_directory(tmp_path / 'project')
+    existing_key = private_key_file(root / '.env', 'channel.key', b'existing-secret\n')
+    supplied_key = private_key_file(tmp_path / 'supplied', 'new.key', b'different-secret\n')
+    monkeypatch.setattr(setup, 'config_content', refuse_config_serialization)
+    with pytest.raises(SetupError) as raised:
+        setup.install(install_options('install', supplied_key), root, project)
+    message = str(raised.value)
+    saved = existing_key.read_bytes()
+    untouched = existing_paths([project / '.codex/config.toml', root / 'config.json',
+                                root / 'install-manifest.json', root / 'bin/channels', root / 'harness.pyz'])
+    assert (message, saved, untouched) == ('Existing shared key differs; preserving it', b'existing-secret\n', [])
+
+
+def install_options(action, key_file=None):
+    return SimpleNamespace(action=action, url='http://localhost:18765', client='codex',
+                           name='synthetic', key_file=key_file, replace=False)
+
+
+def refuse_config_serialization(url):
+    raise AssertionError('config_content called before apply: ' + url)
+
+
+def private_key_file(directory, filename, content):
+    directory.mkdir(parents=True, exist_ok=True)
+    directory.chmod(0o700)
+    path = directory / filename
+    path.write_bytes(content)
+    path.chmod(0o600)
+    return path
+
+
+def existing_paths(paths):
+    return [path for path in paths if path.exists()]

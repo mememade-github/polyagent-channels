@@ -736,6 +736,31 @@ def install(options, root, project, git_binding=None, program=None, filter_notic
     binding = native_binding(project, options.client)
     wrapper = canonical_path(root / 'bin/channels')
     manifest = manifest_data(root)
+    record, existing = planned_record(options, root, project, manifest)
+    documents, previous, created = prepare_binding(options, root, record, existing)
+    wrapper_body, key, key_bytes = validated_root_artifacts(root, wrapper, options.key_file)
+    resume = native_resume_command(options.client, project)
+    guidance = next_step(options.client, filter_notice)
+    result = {'action': options.action, 'root': str(root), 'binding': str(binding), 'command': record['command'],
+              'previous_bindings': previous, 'key': str(key), 'resume_command': resume, 'next_step': guidance}
+    if options.action == 'plan':
+        print(json.dumps(result))
+        return
+    install_files(root, manifest, {'config.json': config_content(url), 'bin/channels': wrapper_body}, key_bytes)
+    record_ownership(root, manifest, record)
+    prepare_project(root, record, created)
+    write_project_bindings(root, manifest, record, documents, created)
+    if git_binding:
+        write_filtered_binding(git_binding, program, wrapper, record)
+    if not git_binding:
+        atomic_write(binding, documents[binding])
+    commit_created_ownership(root, manifest, record, created)
+    if git_binding:
+        git_binding.check_driver_config()
+    print(json.dumps(result))
+
+
+def planned_record(options, root, project, manifest):
     earlier = recorded_bindings(manifest, project, options.client)
     existing = next(iter(earlier), {})
     record = binding_record(root, project, options.client)
@@ -745,31 +770,7 @@ def install(options, root, project, git_binding=None, program=None, filter_notic
     if name is not None:
         record['name'] = name
     record['created'] = existing.get('created', [])
-    documents, previous, created = prepare_binding(options, root, record, existing)
-    content = checked_wrapper(root, wrapper)
-    key = canonical_path(root / '.env/channel.key')
-    key_bytes = installation_key(key, options.key_file)
-    result = {'action': options.action, 'root': str(root), 'binding': str(binding), 'command': record['command'],
-              'previous_bindings': previous, 'key': str(key), 'resume_command': native_resume_command(options.client, project),
-              'next_step': next_step(options.client, filter_notice)}
-    if options.action == 'plan':
-        print(json.dumps(result))
-        return
-    install_files(root, manifest, {'config.json': config_content(url), 'bin/channels': content}, key_bytes)
-    record_ownership(root, manifest, record)
-    prepare_project(root, record, created)
-    binding.parent.mkdir(parents=True, exist_ok=True)
-    if options.client == 'agy':
-        install_agy_hooks(root, manifest, record, documents, created)
-    if git_binding:
-        write_filtered_binding(git_binding, program, wrapper, record)
-    if not git_binding:
-        atomic_write(binding, documents[binding])
-    record['created'] = sorted(set(record['created']).union(created))
-    record_ownership(root, manifest, record)
-    if git_binding:
-        git_binding.check_driver_config()
-    print(json.dumps(result))
+    return record, existing
 
 
 def installation_url(root, requested):
@@ -806,6 +807,13 @@ def prepare_binding(options, root, record, existing):
     if claude_tool_registration(project, wrapper) == 'foreign':
         raise SetupError('Another MCP server named channels is configured for this project; inspect it with claude mcp get channels')
     return {binding: body}, previous, created
+
+
+def validated_root_artifacts(root, wrapper, key_file):
+    wrapper_body = checked_wrapper(root, wrapper)
+    key = canonical_path(root / '.env/channel.key')
+    key_bytes = installation_key(key, key_file)
+    return wrapper_body, key, key_bytes
 
 
 def checked_wrapper(root, wrapper):
@@ -857,6 +865,14 @@ def prepare_project(root, record, created):
         created.append('directory')
 
 
+def write_project_bindings(root, manifest, record, documents, created):
+    binding = Path(record['path'])
+    parent = binding.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    if record['client'] == 'agy':
+        install_agy_hooks(root, manifest, record, documents, created)
+
+
 def install_agy_hooks(root, manifest, record, documents, created):
     """Checkpoint the first file before publishing the MCP binding so interrupted installs remain removable."""
     binding = Path(record['path'])
@@ -877,6 +893,12 @@ def write_filtered_binding(git_binding, program, wrapper, record):
     git_binding.cleanup_binding_temps()
     atomic_write(binding, body, prefix=git_binding.binding_prefix)
     git_binding.refresh()
+
+
+def commit_created_ownership(root, manifest, record, created):
+    existing = set(record['created'])
+    record['created'] = sorted(existing.union(created))
+    record_ownership(root, manifest, record)
 
 
 def record_ownership(root, manifest, record):
