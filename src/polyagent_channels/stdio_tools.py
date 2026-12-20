@@ -252,48 +252,88 @@ def argument_problem(tool, values):
     """Check the model's arguments against the published schema; every argument of these tools is a string."""
     if not isinstance(values, dict):
         return 'arguments must be an object'
-    schema = tool['inputSchema']
-    for name in schema['required']:
-        if name not in values:
-            return name + ' is required'
-    for name, value in values.items():
-        if name not in schema['properties']:
-            return 'unknown argument ' + name
-        if not isinstance(value, str):
-            return name + ' must be a string'
-        pattern = schema['properties'][name].get('pattern')
-        if pattern and not re.fullmatch(pattern, value):
-            return name + ' must match ' + pattern
+    input_schema = tool['inputSchema']
+    missing = missing_argument(input_schema['required'], values)
+    if missing:
+        return missing
+    return invalid_argument(input_schema['properties'], values)
+
+
+def missing_argument(required, values):
+    name = next((item for item in required if item not in values), None)
+    if name is None:
+        return None
+    return name + ' is required'
+
+
+def invalid_argument(properties, values):
+    problems = (value_problem(name, value, properties) for name, value in values.items())
+    return next((problem for problem in problems if problem), None)
+
+
+def value_problem(name, value, properties):
+    if name not in properties:
+        return 'unknown argument ' + name
+    if not isinstance(value, str):
+        return name + ' must be a string'
+    pattern = properties[name].get('pattern')
+    if pattern and not re.fullmatch(pattern, value):
+        return name + ' must match ' + pattern
     return None
 
 
 def call(options, params, receivers):
     name = params.get('name')
-    values = params.get('arguments')
-    values = {} if values is None else values
     tool = next((item for item in TOOLS if item['name'] == name), None)
     if tool is None:
         return tool_error('unknown tool')
+    values = params.get('arguments')
+    if values is None:
+        values = {}
     problem = argument_problem(tool, values)
     if problem:
         return tool_error(problem)
-    if not Path(sys.argv[0]).is_file():
+    archive = Path(sys.argv[0])
+    if not archive.is_file():
         return {'content': [{'type': 'text', 'text': REMOVED_NOTICE}], 'isError': True}
     try:
         command, text = cli_arguments(name, values)
-        session = SESSIONS[options.client](options, params)
-        prefix = [sys.executable, sys.argv[0], '--config', options.config, '--client', options.client,
-                  '--session-id', session, '--project', str(Path.cwd())]
-        if options.client == 'codex':
-            receivers.ensure(options, session, prefix)
-        source = {'input': text} if text is not None else {'stdin': subprocess.DEVNULL}
-        # The tool server's parent is the client process, which status needs to tell which window receives.
-        process = client_process_environment(options.client)
-        done = subprocess.run([*prefix, *command], capture_output=True, encoding='utf-8', timeout=CLI_TIMEOUT_SECONDS,
-                              env={**os.environ, 'PYTHONUTF8': '1', **process}, **source)
+        prefix = session_command(options, params, receivers)
+        completed = run_cli(options, [*prefix, *command], text)
     except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as error:
         return tool_error(type(error).__name__)
-    return {'content': [{'type': 'text', 'text': done.stdout or done.stderr}], 'isError': done.returncode != 0}
+    return tool_result(completed)
+
+
+def session_command(options, params, receivers):
+    session = SESSIONS[options.client](options, params)
+    prefix = [sys.executable, sys.argv[0], '--config', options.config, '--client', options.client,
+              '--session-id', session, '--project', str(Path.cwd())]
+    if options.client == 'codex':
+        receivers.ensure(options, session, prefix)
+    return prefix
+
+
+def run_cli(options, command, text):
+    # The tool server's parent is the client process, which status needs to identify the window.
+    process = client_process_environment(options.client)
+    environment = {**os.environ, 'PYTHONUTF8': '1', **process}
+    return subprocess.run(command, capture_output=True, encoding='utf-8', timeout=CLI_TIMEOUT_SECONDS,
+                          env=environment, **cli_input(text))
+
+
+def cli_input(text):
+    if text is None:
+        return {'stdin': subprocess.DEVNULL}
+    return {'input': text}
+
+
+def tool_result(completed):
+    output = completed.stdout
+    if not output:
+        output = completed.stderr
+    failed = completed.returncode != 0
+    return {'content': [{'type': 'text', 'text': output}], 'isError': failed}
 
 
 def client_process_environment(client):
