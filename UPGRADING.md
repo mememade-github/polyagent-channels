@@ -4,6 +4,14 @@ The procedure, backup and rollback are in
 [REFERENCE.md § Upgrade and rollback](REFERENCE.md#upgrade-and-rollback). This
 file lists only what a release needs beyond that procedure.
 
+## 0.4.9
+
+For the updated Codex notification behavior, [update the client](REFERENCE.md#updating-a-client)
+and restart the session. To add Antigravity, follow [client installation](REFERENCE.md#client-installation)
+in each intended project. Before downgrading a shared client root to 0.4.8,
+[uninstall](REFERENCE.md#uninstall) its Antigravity bindings in each project
+with the 0.4.9 installer and `--client agy`. Keep the shared key and pending work.
+
 ## 0.4.8
 
 ### Upgrading from 0.4.7 or earlier
