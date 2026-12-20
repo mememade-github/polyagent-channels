@@ -53,6 +53,7 @@ SESSION_CONTEXT = ('Polyagent Channels is installed in this project. {approval};
 SESSION_NAME = " This session's name on the channel is {name}."
 CONTEXT_TOOLS = ('receive', 'publish', 'ack')
 RECEIVER_START_SECONDS = 3
+CLI_TIMEOUT_SECONDS = 70
 REMOVED_NOTICE = 'channel tool failed: this installation was removed. Install again from the service /help to use the channel.'
 # Identifiers and message IDs go on the CLI command line, so their published patterns are enforced before it runs.
 # Tool identifiers are exchange identifiers without a leading '-', which the CLI would read as an option; the
@@ -214,17 +215,21 @@ class Receivers:
         self.processes = {}
 
     def ensure(self, options, session, prefix):
-        first_sight = session not in self.processes
-        if first_sight:
-            # The thread ID first arrives here, so this first tool call also joins the project's remembered topics.
-            subprocess.run([*prefix, 'connect'], stdin=subprocess.DEVNULL, capture_output=True, timeout=70)
         process = self.processes.get(session)
-        if process is None or process.poll() is not None:
-            # A new adapter means a new or resumed session: unconfirmed work gets one new notice.
-            watch = [*prefix, 'watch', *(['--redeliver'] if first_sight else [])]
-            self.processes[session] = subprocess.Popen(watch, stdin=subprocess.DEVNULL,
-                                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            wait_for_first_report(options, session)
+        if process is None:
+            # Only the first sight of a thread joins its topics and replays unconfirmed work.
+            subprocess.run([*prefix, 'connect'], stdin=subprocess.DEVNULL, capture_output=True,
+                           timeout=CLI_TIMEOUT_SECONDS)
+            self.start_watch(options, session, [*prefix, 'watch', '--redeliver'])
+            return
+        if process.poll() is not None:
+            self.start_watch(options, session, [*prefix, 'watch'])
+
+    def start_watch(self, options, session, watch):
+        discard = subprocess.DEVNULL
+        process = subprocess.Popen(watch, stdin=discard, stdout=discard, stderr=discard)
+        self.processes[session] = process
+        wait_for_first_report(options, session)
 
     def stop(self):
         for process in self.processes.values():
@@ -284,7 +289,7 @@ def call(options, params, receivers):
         source = {'input': text} if text is not None else {'stdin': subprocess.DEVNULL}
         # The tool server's parent is the client process, which status needs to tell which window receives.
         process = client_process_environment(options.client)
-        done = subprocess.run([*prefix, *command], capture_output=True, encoding='utf-8', timeout=70,
+        done = subprocess.run([*prefix, *command], capture_output=True, encoding='utf-8', timeout=CLI_TIMEOUT_SECONDS,
                               env={**os.environ, 'PYTHONUTF8': '1', **process}, **source)
     except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as error:
         return tool_error(type(error).__name__)
