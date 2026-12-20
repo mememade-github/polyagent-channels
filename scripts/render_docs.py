@@ -224,8 +224,13 @@ def diagnostics():
              'Run the exact background command from `next_action` in this conversation'),
             ('not_open', 'No topic is listening', not_open_action())]
     rows.extend(callback_diagnostics())
-    rows.append(('other_process', 'Another live Claude Code process announced this listening session later',
-                 cli.other_process_reception({}, '&lt;process-id&gt;')['next_action']))
+    rows.append(('other_process',
+                 'Another live Claude Code process announced this listening session later, or another Antigravity CLI process owns its active receiver',
+                 'Claude Code: ' + cli.other_process_reception({}, '&lt;process-id&gt;')['next_action']
+                 + ' Antigravity CLI: ' + cli.agy_other_process_reception({}, '&lt;process-id&gt;')['next_action']))
+    rows.append(('owner_unknown',
+                 'An Antigravity receiver holds this conversation, but its owning Antigravity CLI process cannot be verified from an active owner lock and recorded owner PID',
+                 cli.agy_owner_unknown_reception({})['next_action']))
     header = '| `reception` | Meaning | Action |\n|-------------|---------|--------|\n'
     return header + '\n'.join('| `' + name + '` | ' + meaning + ' | ' + action + ' |'
                              for name, meaning, action in rows)

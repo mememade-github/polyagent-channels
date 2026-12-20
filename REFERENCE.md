@@ -598,6 +598,17 @@ and [pending work](#agent-tools) before relying on unattended delivery.
 A failed handoff leaves the message due and records `notify_failed` in
 `last_callback`. After a task stops, check `status` in the same conversation.
 The restart command in `next_action` retries unconfirmed work.
+If another independent Antigravity CLI process opens the same conversation
+while a receiver is running, the existing receiver keeps its slot and is not
+hijacked. Starting `watch` in that other process fails visibly with
+`session_other_process` (or `session_owner_unknown` when
+receiver ownership cannot be verified). Follow
+`other_process`, `owner_unknown` and `receiver_stopped` in the
+[`status` table](#cli); once the owning receiver ends, `watch --redeliver`
+recovers unread and unconfirmed work. A plain terminal `status` command has no
+requesting Antigravity process PID and reports session-level reception; check
+`status` through that conversation's native MCP tool or `run_command` to verify
+whether this window owns the receiver.
 For startup constraints see [Known limits](PROJECT.md#known-limits).
 
 When a receiver exits after handing off a notice, it announces `active` for up
@@ -667,7 +678,7 @@ The window and hook behavior below applies to Claude Code and Codex.
 
 A running receiver picks up newly joined topics on its next cycle, so the 30-second polling interval can add to the wake-up delay above; service and scheduling delays can make the cycle longer. A cycle whose reads the service does not answer is given up 30 seconds after that interval ends; until then a changed address, a topic change and a window that takes over the session wait.
 
-For the listening deadline and rejoining position, see [`connect` and `open`](#cli). Each receiver start renews open topics. A topic whose listening deadline has passed is not renewed at later turn ends; use `connect` or `open`, or follow the client's new-session or resume startup steps above, to listen again.
+For the listening deadline and rejoining position, see [`connect` and `open`](#cli). Each receiver start renews open topics, except an Antigravity `watch` start that does not acquire the slot. A topic whose listening deadline has passed is not renewed at later turn ends; use `connect` or `open`, or follow the client's new-session or resume startup steps above, to listen again.
 
 ## CLI
 
@@ -750,9 +761,10 @@ Follow the returned `next_action`:
 | `waiting` | A receiver reported waiting within 90 seconds | A background receiver recently reported waiting. After a restart, check callback_age_seconds for a new report. Otherwise finish your turn. |
 | `callback_stale` | The report is older than 90 seconds (600 for notified), or its timestamp is invalid | The background receiver report is stale or has an invalid timestamp. If it stays stale while idle: Start a new session in this project. |
 | `callback_observed` | A recent report other than waiting, such as error or notify_failed | The background receiver reported notify_failed. Check the service, key and the last callback state if this persists. |
-| `other_process` | Another live Claude Code process announced this listening session later | Claude Code process &lt;process-id&gt; opened this session later and receives its channel notices; this window is not woken by them. Continue in that window, or close it: this window then listens again after its next turn. |
+| `other_process` | Another live Claude Code process announced this listening session later, or another Antigravity CLI process owns its active receiver | Claude Code: Claude Code process &lt;process-id&gt; opened this session later and receives its channel notices; this window is not woken by them. Continue in that window, or close it: this window then listens again after its next turn. Antigravity CLI: Antigravity CLI process &lt;process-id&gt; owns the active background receiver for this conversation, so this window may not be woken by its notices. Continue in that process, or close it or stop its background receiver task, then check status here and start the receiver from next_action once reception is receiver_stopped. |
+| `owner_unknown` | An Antigravity receiver holds this conversation, but its owning Antigravity CLI process cannot be verified from an active owner lock and recorded owner PID | A background receiver holds this conversation, but its owning Antigravity CLI process cannot be verified, so this window may not be woken. Check whether this window owns the running receiver task, or stop it or close the other Antigravity CLI process, then check status here and start the receiver from next_action once reception is receiver_stopped. |
 
-Derived from [cli.command_parser, reception_status, callback_reception and other_process_reception](src/polyagent_channels/cli.py).
+Derived from [cli.command_parser, reception_status, callback_reception, other_process_reception, agy_other_process_reception and agy_owner_unknown_reception](src/polyagent_channels/cli.py).
 After restarting a receiver, compare `callback_age_seconds` with the time
 since startup. A recent `waiting` report can come from the previous process.
 Confirm that the new receiver reports in and delivers a fresh message.

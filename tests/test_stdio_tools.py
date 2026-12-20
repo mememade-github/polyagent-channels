@@ -69,6 +69,13 @@ def test_claude_commands_name_the_claude_process_that_runs_the_tools(tmp_path, m
     assert executed[0][1]['env']['CLAUDE_PID'] == str(os.getppid())
 
 
+def test_agy_commands_name_the_agy_process_that_runs_the_tools(tmp_path, monkeypatch, executed):
+    monkeypatch.delenv('AGY_PID', raising=False)
+    metadata = {'antigravity.google/conversation_id': 'conversation-a'}
+    stdio_tools.call(adapter_options(tmp_path, 'agy'), {'name': 'status', 'arguments': {}, '_meta': metadata}, None)
+    assert executed[0][1]['env']['AGY_PID'] == str(os.getppid())
+
+
 def test_agy_shared_server_routes_concurrent_messages_by_call_metadata(tmp_path, monkeypatch, executed):
     options = adapter_options(tmp_path, 'agy')
     monkeypatch.setenv('ANTIGRAVITY_CONVERSATION_ID', 'stale')

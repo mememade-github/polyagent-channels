@@ -18,7 +18,7 @@ from pathlib import Path
 
 from polyagent_channels import agy_config
 from polyagent_channels.client_config import SESSION_RESTART, SESSION_VARIABLES, ConfigError, default_root, read_config, service_url
-from polyagent_channels.exchange import RECEPTION_TIMEOUT
+from polyagent_channels.exchange import OWNER_LOCK_FILE, RECEPTION_TIMEOUT
 from polyagent_channels.identity import MAX_MEMBER_LABEL_BYTES, is_identifier
 
 from polyagent_channels.codex_config import (CODEX_SETTING, SetupError, codex_block, codex_config,
@@ -1198,8 +1198,22 @@ def unconfirmed_work(root):
 
 def is_generated_lock(path):
     """The product's locks are empty files with these exact names; any other file is left alone."""
-    return (not path.is_symlink() and path.is_file() and not path.stat().st_size
-            and bool(re.fullmatch(r'(exchange|receiver|connection-probe|topic-[a-f0-9]{64})\.lock', path.name)))
+    if path.is_symlink():
+        return False
+    if not path.is_file():
+        return False
+    details = path.stat()
+    if details.st_size:
+        return False
+    if details.st_nlink != 1:
+        return False
+    return is_generated_lock_name(path.name)
+
+
+def is_generated_lock_name(name):
+    if name in ('exchange.lock', 'receiver.lock', OWNER_LOCK_FILE, 'connection-probe.lock'):
+        return True
+    return bool(re.fullmatch(r'topic-[a-f0-9]{64}\.lock', name))
 
 
 def is_generated_session_file(path):
@@ -1241,15 +1255,23 @@ def valid_diagnostic(path):
         return False
     try:
         data = json.loads(path.read_text())
-        if set(data) - {'callback_id'} != {'timestamp', 'state', 'session_id'}:
+        if set(data) - {'callback_id', 'owner_pid'} != {'timestamp', 'state', 'session_id'}:
             return False
         session_id = validate_session_id(data['session_id'])
         return (digest(session_id.encode('ascii')) == path.parent.name
                 and type(data['timestamp']) in (int, float)
-                and data['state'] in ('absent', 'expired', 'wait', 'waiting', 'callback_observed', 'peer', 'error',
+                and valid_owner_pid(data)
+                and data['state'] in ('absent', 'expired', 'starting', 'wait', 'waiting', 'callback_observed', 'peer', 'error',
                                       'config_error', 'notify_failed', 'notified'))
     except (OSError, ValueError, TypeError, KeyError):
         return False
+
+
+def valid_owner_pid(data):
+    if 'owner_pid' not in data:
+        return True
+    owner = data['owner_pid']
+    return type(owner) is int and owner > 0
 
 
 def remove_generated_state(root, removed):

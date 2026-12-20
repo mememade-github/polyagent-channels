@@ -28,7 +28,8 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidHandshake, InvalidStatus
 
 from polyagent_channels import agy_config, exchange, identity, membership
-from polyagent_channels.client_config import SESSION_RESTART, SESSION_VARIABLES, ConfigError, ConfigMissing, apply_config, read_config
+from polyagent_channels.client_config import (CLIENT_PROCESS_VARIABLES, SESSION_RESTART, SESSION_VARIABLES,
+                                              ConfigError, ConfigMissing, apply_config, read_config)
 from polyagent_channels.stdio_tools import (ACK_GUIDANCE, CLOSE_DESCRIPTION, CONFIRMATION_RULE, CONNECT_DESCRIPTION,
                                           FOLLOW_UP_GUIDANCE, HISTORY_DESCRIPTION, PEER_TRUST, PEERS_DESCRIPTION,
                                           RECEIVE_ON_WAKE, RECIPIENT_RECOVERY, REPLY_GUIDANCE, STATUS_DESCRIPTION,
@@ -59,6 +60,20 @@ OUTAGE_NOTICE = ('Polyagent Channels adapter notice (fixed text, not written by 
 OTHER_PROCESS = ('Claude Code process {process} opened this session later and receives its channel notices; this '
                  'window is not woken by them. Continue in that window, or close it: this window then listens again '
                  'after its next turn.')
+AGY_OTHER_PROCESS_ERROR = 'session_other_process'
+AGY_OWNER_UNKNOWN_ERROR = 'session_owner_unknown'
+AGY_OTHER_PROCESS = ('Antigravity CLI process {process} owns the active background receiver for this conversation, '
+                     'so this window may not be woken by its notices. Continue in that process, or close it or stop '
+                     'its background receiver task, then check status here and start the receiver from next_action '
+                     'once reception is receiver_stopped.')
+AGY_OWNER_UNKNOWN = ('A background receiver holds this conversation, but its owning Antigravity CLI process cannot '
+                     'be verified, so this window may not be woken. Check whether this window owns the running '
+                     'receiver task, or stop it or close the other Antigravity CLI process, then check status here '
+                     'and start the receiver from next_action once reception is receiver_stopped.')
+AGY_OWNER_LOCK_BUSY = ('Cannot verify receiver ownership because ' + exchange.OWNER_LOCK_FILE
+                       + ' is already held by another process; the receiver was not started. '
+                       'Wait for that process to release it, then check status and run the '
+                       'watch --redeliver command from next_action.')
 OBSERVATION_FRESH_SECONDS = 90
 NOTICE_ATTEMPTS = 3
 LIVE_LEASE_SECONDS = 90
@@ -69,6 +84,7 @@ PRESENCE_TIMEOUT_SECONDS = 10
 CLOSED_TIMEOUT_SECONDS = 1
 PAGE_SIZE = 100
 MAX_SCANNED_PAGES = 50
+MAX_PROCESS_ID_DIGITS = 20
 RECIPIENT_FIELDS = ('name', 'session_id', 'state', 'last_seen_ms')
 WINDOW_END_EVENT = 'SessionEnd'
 HOOK_EVENTS = ('SessionStart', 'Stop', WINDOW_END_EVENT)
@@ -701,6 +717,11 @@ def unobserved_action(result):
 
 
 def reception_status(options):
+    status, _ = reception_report(options)
+    return status
+
+
+def reception_report(options):
     result = {'reception_open': False, 'callback_observation': 'hook_unobserved', 'reception': 'not_open',
               'next_action': 'No topic is listening in this session. To listen here, run connect for the topic; '
                              'a saved position is kept.',
@@ -708,35 +729,93 @@ def reception_status(options):
     binding = result.get('hook_binding')
     if binding and binding['status'] != 'installed':
         result.update(reception=binding['status'], next_action=missing_binding_action(options, result, binding))
-        return result
+        return result, session_last_callback(options)
     if not options.session_id:
         result['next_action'] = 'Select --client in its native session, or provide --session-id.'
-        return result
+        return result, None
+    result['reception_open'] = topic_reception_open(options)
+    if binding and binding['client'] == 'agy':
+        return agy_reception_report(options, result)
+    return callback_reception_report(options, result, last_callback(options))
+
+
+def topic_reception_open(options):
     topics = [state for path, state in exchange.read_states(options.state_dir, options.session_id)]
     if getattr(options, 'channel', None) is not None:
         conversation = getattr(options, 'conversation_id', None) or identity.DEFAULT_CONVERSATION
         topics = [topic for topic in topics if (topic['channel'], topic['conversation_id']) == (options.channel, conversation)]
-    result['reception_open'] = any(topic['deadline'] > time.time() for topic in topics)
-    callback = last_callback(options)
-    age = observation_age(callback) if callback else None
-    if callback:
-        result['callback_age_seconds'] = round(age, 3) if age is not None else None
-        result['callback_observation'] = 'callback_observed'
-    if binding and binding['client'] == 'agy' and receiver_needed(options, result):
-        result.update(reception='receiver_stopped', next_action=agy_start_instruction(options))
-        return result
+    return any(topic['deadline'] > time.time() for topic in topics)
+
+
+def session_last_callback(options):
+    if not options.session_id:
+        return None
+    return last_callback(options)
+
+
+def agy_reception_report(options, result):
+    running, verified_owner, callback = agy_receiver_snapshot(options)
+    age = record_callback_age(result, callback)
+    if not running:
+        return agy_stopped_report(options, result), callback
+    diagnosed = agy_running_reception(options, result, verified_owner)
+    if diagnosed is not None:
+        return diagnosed, callback
     if not result['reception_open']:
-        return result
+        return result, callback
+    return callback_reception(result, callback, age), callback
+
+
+def callback_reception_report(options, result, callback):
+    age = record_callback_age(result, callback)
+    if not result['reception_open']:
+        return result, callback
     later = asking_process_superseded(options)
     if later is not None:
-        return other_process_reception(result, later)
-    return callback_reception(result, callback, age)
+        return other_process_reception(result, later), callback
+    return callback_reception(result, callback, age), callback
 
 
-def receiver_needed(options, result):
+def record_callback_age(result, callback):
+    if not callback:
+        return None
+    age = observation_age(callback)
+    result['callback_age_seconds'] = None
+    if age is not None:
+        result['callback_age_seconds'] = round(age, 3)
+    result['callback_observation'] = 'callback_observed'
+    return age
+
+
+def agy_stopped_report(options, result):
     if not result['reception_open'] and not remembered_topics(options):
-        return False
-    return not agy_receiver_running(options)
+        return result
+    result.update(reception='receiver_stopped', next_action=agy_start_instruction(options))
+    return result
+
+
+def agy_running_reception(options, result, owner):
+    if not result['reception_open'] and getattr(options, 'channel', None) is not None:
+        return None
+    asking = agy_asking_process(options)
+    if asking is None:
+        return None
+    if asking <= 0 or owner is None:
+        return agy_owner_unknown_reception(result)
+    if owner != asking:
+        return agy_other_process_reception(result, owner)
+    return None
+
+
+def agy_owner_unknown_reception(result):
+    result.update(reception='owner_unknown', next_action=AGY_OWNER_UNKNOWN)
+    return result
+
+
+def agy_other_process_reception(result, process):
+    action = AGY_OTHER_PROCESS.format(process=process)
+    result.update(reception='other_process', next_action=action)
+    return result
 
 
 def agy_start_instruction(options):
@@ -745,31 +824,144 @@ def agy_start_instruction(options):
 
 
 def agy_receiver_running(options):
+    running, _, _ = agy_receiver_snapshot(options)
+    return running
+
+
+def agy_receiver_snapshot(options):
+    """Return (running, verified_owner, callback) from one locked snapshot."""
     from polyagent_channels.setup import directory_lock
-    directory = exchange.session_directory(options.state_dir, options.session_id)
-    if not (directory / 'receiver.lock').is_file():
-        return False
-    with directory_lock(directory, fcntl.LOCK_EX), exchange.receiver_slot(directory) as free:
-        return not free
+    directory = agy_session_directory(options)
+    lock = directory / 'receiver.lock'
+    if not lock.is_file():
+        return False, None, safe_callback(options)
+    with directory_lock(directory, fcntl.LOCK_EX):
+        return probe_agy_receiver(directory, options)
+
+
+def probe_agy_receiver(directory, options):
+    with exchange.receiver_slot(directory) as free:
+        running = not free
+    callback = safe_callback(options)
+    if not running:
+        return False, None, callback
+    return True, verified_agy_owner(directory, callback), callback
+
+
+def verified_agy_owner(directory, callback):
+    if not exchange.owner_lock_held(directory):
+        return None
+    return callback_owner(callback)
+
+
+def safe_callback(options):
+    try:
+        callback = last_callback(options)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    if isinstance(callback, dict):
+        return callback
+    return None
+
+
+def callback_owner(callback):
+    if callback is None:
+        return None
+    owner = callback.get('owner_pid')
+    if type(owner) is not int or owner <= 0:
+        return None
+    return owner
+
+
+def agy_asking_process(options):
+    variable = CLIENT_PROCESS_VARIABLES['agy']
+    if variable in os.environ:
+        return positive_process_id(os.environ[variable])
+    if not agy_native_conversation(options):
+        return None
+    return max(0, os.getppid())
+
+
+def positive_process_id(value):
+    if not value or len(value) > MAX_PROCESS_ID_DIGITS or value[0] == '0':
+        return 0
+    if not value.isascii():
+        return 0
+    if not value.isdecimal():
+        return 0
+    return int(value)
+
+
+def agy_native_conversation(options):
+    session = options.session_id
+    conversation = os.getenv(SESSION_VARIABLES['agy'])
+    executable = os.getenv('ANTIGRAVITY_AGENTAPI_EXE')
+    return bool(session and session == conversation and executable)
 
 
 @contextlib.contextmanager
-def agy_receiver_slot(directory):
-    """Serialize probes with acquisition, then release the directory while the receiver runs."""
+def agy_receiver_slot(options, owner=None):
+    """Serialize probes with acquisition and kernel-backed owner lock, releasing the directory while watching."""
+    client_owner = owner
+    if client_owner is None:
+        client_owner = receiver_owner(options)
     with contextlib.ExitStack() as lifetime:
-        acquired = acquire_agy_slot(directory, lifetime)
-        yield acquired
+        yield claim_agy_slot(lifetime, options, client_owner)
 
 
-def acquire_agy_slot(directory, lifetime):
+def claim_agy_slot(lifetime, options, owner):
     from polyagent_channels.setup import directory_lock
+    directory = agy_session_directory(options)
     with directory_lock(directory, fcntl.LOCK_EX):
-        return lifetime.enter_context(exchange.receiver_slot(directory))
+        acquired, holder = enter_or_read_agy_slot(lifetime, options, owner)
+    if acquired:
+        return True
+    if holder is not None and holder == owner:
+        return False
+    raise agy_slot_conflict(holder)
+
+
+def enter_or_read_agy_slot(lifetime, options, owner):
+    directory = agy_session_directory(options)
+    receiver = exchange.receiver_slot(directory)
+    if lifetime.enter_context(receiver):
+        acquire_agy_owner_lock(lifetime, directory, owner)
+        record_agy_owner(options, owner)
+        return True, None
+    return False, verified_agy_owner(directory, safe_callback(options))
+
+
+def acquire_agy_owner_lock(lifetime, directory, owner):
+    if owner <= 0:
+        return
+    owner_lock = exchange.owner_slot(directory)
+    if not lifetime.enter_context(owner_lock):
+        raise ValueError(AGY_OWNER_UNKNOWN_ERROR + ': ' + AGY_OWNER_LOCK_BUSY)
+
+
+def agy_slot_conflict(holder):
+    if holder is None:
+        return ValueError(AGY_OWNER_UNKNOWN_ERROR + ': ' + AGY_OWNER_UNKNOWN)
+    return ValueError(AGY_OTHER_PROCESS_ERROR + ': ' + AGY_OTHER_PROCESS.format(process=holder))
+
+
+def record_agy_owner(options, owner):
+    """Record a starting agy receiver on last-hook.json, preserving any outage while clearing prior waiting."""
+    options.agy_owner = None
+    if owner > 0:
+        options.agy_owner = owner
+    write_record(options, {'state': 'starting', **recorded_outage(options)})
+
+
+def agy_session_directory(options):
+    state_dir = options.state_dir
+    session_id = options.session_id
+    return exchange.session_directory(state_dir, session_id)
 
 
 def asking_process_superseded(options):
     """The Claude process that opened this session after the one asking, which then is not woken."""
-    process = os.environ.get('CLAUDE_PID', '')
+    process = os.environ.get(CLIENT_PROCESS_VARIABLES['claude'], '')
     if not process.isdecimal() or selected_adapter(options) != 'claude':
         return None
     return later_process(options, int(process))
@@ -804,7 +996,7 @@ def callback_reception(result, callback, age):
 
 def current_client_session(options):
     """Session this Claude process last announced; /clear replaces it while earlier receivers still run."""
-    pointer = exchange.client_pointer(options.state_dir, os.environ.get('CLAUDE_PID', ''))
+    pointer = exchange.client_pointer(options.state_dir, os.environ.get(CLIENT_PROCESS_VARIABLES['claude'], ''))
     if not pointer or not pointer.is_file() or pointer.is_symlink():
         return None
     return pointer.read_text().strip()
@@ -822,8 +1014,9 @@ def owner_alive(pid):
 
 def receiver_owner(options):
     """A receiver lives only as long as the client (hook) or tool adapter (watch) that started it."""
-    if options.command == 'hook' and os.environ.get('CLAUDE_PID', '').isdecimal():
-        return int(os.environ['CLAUDE_PID'])
+    claude_pid = os.environ.get(CLIENT_PROCESS_VARIABLES['claude'], '')
+    if options.command == 'hook' and claude_pid.isdecimal():
+        return int(claude_pid)
     return os.getppid()
 
 
@@ -1115,9 +1308,9 @@ def record_handoff(options, key):
     record_hook(options, 'notified')
 
 
-def receiver_slot(options, directory):
+def receiver_slot(options, directory, owner=None):
     if options.client == 'agy':
-        return agy_receiver_slot(directory)
+        return agy_receiver_slot(options, owner)
     return exchange.receiver_slot(directory, slot_wait(options))
 
 
@@ -1127,13 +1320,14 @@ def run_receiver(options, join_default=False, redeliver=False):
     if directory.is_symlink() or Path(options.state_dir).is_symlink():
         raise ValueError('session_state_invalid')
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    # A session in use keeps listening: each turn end or receiver start renews its open topics.
-    renew_live_topics(options)
+    # Non-agy starts renew open topics before slot checks; agy defers renewal until it owns the slot.
+    renew_before_slot(options)
     # For watch the owner is the parent at start; after the parent dies os.getppid() names another live process.
     owner = receiver_owner(options)
-    with receiver_slot(options, directory) as sole_receiver:
+    with receiver_slot(options, directory, owner) as sole_receiver:
         if not sole_receiver:
             return 0
+        renew_after_slot(options)
         if redeliver:
             exchange.redeliver_unconfirmed(options.state_dir, options.session_id)
         status = watch_until_window_ends(options, join_default, owner)
@@ -1143,6 +1337,16 @@ def run_receiver(options, join_default=False, redeliver=False):
         from polyagent_channels.setup import finish_removal
         finish_removal(installation_root(options))
     return status
+
+
+def renew_before_slot(options):
+    if options.client != 'agy':
+        renew_live_topics(options)
+
+
+def renew_after_slot(options):
+    if options.client == 'agy':
+        renew_live_topics(options)
 
 
 def watch_until_window_ends(options, join_default, owner):
@@ -1238,13 +1442,20 @@ def write_record(options, details):
     if directory.is_symlink() or Path(options.state_dir).is_symlink():
         raise ValueError('state_invalid')
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    exchange.write_state(directory / 'last-hook.json',
-                         {'timestamp': time.time(), 'session_id': options.session_id, **details})
+    diagnostic = directory / 'last-hook.json'
+    if diagnostic.is_symlink():
+        raise ValueError('state_invalid')
+    now = time.time()
+    record = {'timestamp': now, 'session_id': options.session_id, **details}
+    owner = getattr(options, 'agy_owner', None)
+    if owner is not None:
+        record['owner_pid'] = owner
+    exchange.write_state(diagnostic, record)
 
 
 def remember_client_session(options):
     """Let the long-lived tool adapter find the current Claude session, which /clear replaces."""
-    pid = os.environ.get('CLAUDE_PID', '')
+    pid = os.environ.get(CLIENT_PROCESS_VARIABLES['claude'], '')
     pointer = exchange.client_pointer(options.state_dir, pid)
     if pointer is None:
         return
@@ -1332,6 +1543,7 @@ def client_status(options, key):
               'service': 'ready',
               'session': session_status,
               'key_path': options.key_file, 'exchange': 'absent', 'last_callback': None}
+    reception, callback = reception_report(options)
     if options.session_id:
         directory = exchange.session_directory(options.state_dir, options.session_id)
         result['state_path'] = str(directory)
@@ -1342,8 +1554,8 @@ def client_status(options, key):
         result['topics'] = topics
         if topics:
             result['exchange'] = 'live' if any(topic['state'] == 'live' for topic in topics) else 'not_listening'
-        result['last_callback'] = last_callback(options)
-    print(json.dumps({**result, **reception_status(options)}))
+        result['last_callback'] = callback
+    print(json.dumps({**result, **reception}))
 
 
 def brief_reception(options):
@@ -1471,7 +1683,7 @@ def run_channel_command(options, key):
 
 def watch_agy(options):
     options.session_id = select_session(options)
-    if options.session_id != os.getenv(SESSION_VARIABLES['agy']) or not os.getenv('ANTIGRAVITY_AGENTAPI_EXE'):
+    if not agy_native_conversation(options):
         raise ValueError('session_missing: start the receiver from the current Antigravity run_command tool')
     return run_receiver(options, join_default=True, redeliver=options.redeliver)
 
@@ -1484,8 +1696,10 @@ def print_agy_context(options):
     if event.get('rootConversationId') not in (None, '', conversation):
         print(json.dumps({'injectSteps': []}))
         return 0
-    instruction = ('For interactive sessions, call mcp_channels_status first. If reception is receiver_stopped '
-                   'or tools are still loading, follow this step. ' + agy_start_instruction(options)
+    instruction = ('For interactive sessions, call mcp_channels_status first. If reception is other_process or '
+                   'owner_unknown, report its next_action to the operator and do not start a second receiver. '
+                   'If reception is receiver_stopped or tools are still loading, follow this step. '
+                   + agy_start_instruction(options)
                    + '\nCheck mcp_channels_status after starting. If unavailable, report that status needs a '
                    'new turn without inspecting configuration files. If approval is declined, report that '
                    'reception is off. Use mcp_channels_receive and mcp_channels_ack for notices. '

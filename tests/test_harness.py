@@ -228,7 +228,9 @@ def agy_start_steps(directory, conversation):
 
 def test_agy_parent_gets_receiver_instruction(agy_directory):
     steps = agy_start_steps(agy_directory, 'parent')
-    assert '--client agy watch --redeliver' in steps[0]['systemMessage']['systemMessage']
+    message = steps[0]['systemMessage']['systemMessage']
+    assert ('--client agy watch --redeliver' in message, 'other_process' in message, 'owner_unknown' in message) == (
+        True, True, True)
 
 
 def test_agy_subagent_gets_no_receiver_instruction(agy_directory):
@@ -1366,6 +1368,53 @@ def test_uninstall_removes_a_notification_handoff_diagnostic(artifact, tmp_path)
                          {'timestamp': time.time(), 'state': 'notified', 'session_id': 'notified-session'})
     removed = invoke(artifact, 'uninstall', '--target', root, '--project', tmp_path, cwd=tmp_path)
     assert (removed.returncode, root.exists()) == (0, False)
+
+
+def test_uninstall_removes_valid_agy_owner_state_and_preserves_invalid_or_unrelated_files(artifact, tmp_path):
+    invoke(artifact, 'install', *args(tmp_path, 'agy'), cwd=tmp_path)
+    root = tmp_path / 'root'
+    valid_dir = exchange.session_directory(root / 'state', 'valid-agy')
+    valid_dir.mkdir(parents=True)
+    exchange.write_state(valid_dir / 'last-hook.json',
+                         {'timestamp': time.time(), 'state': 'starting', 'session_id': 'valid-agy', 'owner_pid': 9226})
+    (valid_dir / exchange.OWNER_LOCK_FILE).touch()
+    invalid_dir = exchange.session_directory(root / 'state', 'invalid-agy')
+    invalid_dir.mkdir(parents=True)
+    exchange.write_state(invalid_dir / 'last-hook.json',
+                         {'timestamp': time.time(), 'state': 'waiting', 'session_id': 'invalid-agy', 'owner_pid': True})
+    sentinel = invalid_dir / 'receiver-owner.json'
+    sentinel.write_text('keep-unrelated')
+    non_empty_lock = invalid_dir / exchange.OWNER_LOCK_FILE
+    non_empty_lock.write_text('keep-non-empty-lock')
+    removed = invoke(artifact, 'uninstall', '--target', root, '--project', tmp_path, cwd=tmp_path)
+    assert (removed.returncode, valid_dir.exists(), (invalid_dir / 'last-hook.json').exists(),
+            sentinel.read_text(), non_empty_lock.read_text()) == (0, False, True, 'keep-unrelated', 'keep-non-empty-lock')
+
+
+def prepare_agy_uninstall_session(artifact, tmp_path, session_id):
+    invoke(artifact, 'install', *args(tmp_path, 'agy'), cwd=tmp_path)
+    root = tmp_path / 'root'
+    session_dir = exchange.session_directory(root / 'state', session_id)
+    session_dir.mkdir(parents=True)
+    target = tmp_path / 'owner-lock-target'
+    target.write_bytes(b'')
+    return root, session_dir, target
+
+
+def test_uninstall_preserves_symlink_at_owner_lock_name(artifact, tmp_path):
+    root, session_dir, target = prepare_agy_uninstall_session(artifact, tmp_path, 'symlink-agy')
+    lock = session_dir / exchange.OWNER_LOCK_FILE
+    lock.symlink_to(target)
+    removed = invoke(artifact, 'uninstall', '--target', root, '--project', tmp_path, cwd=tmp_path)
+    assert (removed.returncode, lock.is_symlink(), target.exists()) == (0, True, True)
+
+
+def test_uninstall_preserves_hardlink_at_owner_lock_name(artifact, tmp_path):
+    root, session_dir, target = prepare_agy_uninstall_session(artifact, tmp_path, 'hardlink-agy')
+    lock = session_dir / exchange.OWNER_LOCK_FILE
+    os.link(target, lock)
+    removed = invoke(artifact, 'uninstall', '--target', root, '--project', tmp_path, cwd=tmp_path)
+    assert (removed.returncode, lock.exists(), lock.stat().st_nlink, target.exists()) == (0, True, 2, True)
 
 
 def test_purge_shared_key_refused_before_callback_changes(artifact, tmp_path):

@@ -32,6 +32,7 @@ NOTICE_WINDOW_SECONDS = 30
 ANSWER_GRACE_SECONDS = 30
 SLOT_RETRY_SECONDS = 1
 STATE_MAX_BYTES = 16384
+OWNER_LOCK_FILE = 'receiver-owner.lock'
 STATE_FIELDS = {'session_id', 'channel', 'conversation_id', 'cursor', 'notified', 'delivered', 'deadline', 'errors', 'pending'}
 LARGEST_SEQUENCE = 2**64 - 1
 
@@ -281,6 +282,36 @@ def slot_within(path, deadline):
         time.sleep(SLOT_RETRY_SECONDS)
         descriptor = free_slot(path)
     return descriptor
+
+
+@contextlib.contextmanager
+def owner_slot(directory):
+    """Yield whether this process claimed OWNER_LOCK_FILE without blocking; the kernel frees it at exit."""
+    descriptor = free_slot(directory / OWNER_LOCK_FILE)
+    if descriptor is None:
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        os.close(descriptor)
+
+
+def owner_lock_held(directory):
+    """Return whether a live receiver holds OWNER_LOCK_FILE, preserving symlinks, hardlinks and non-empty files."""
+    path = directory / OWNER_LOCK_FILE
+    if path.is_symlink():
+        return False
+    if not path.is_file():
+        return False
+    try:
+        descriptor = free_slot(path)
+    except (OSError, ValueError):
+        return False
+    if descriptor is None:
+        return True
+    os.close(descriptor)
+    return False
 
 
 def free_slot(path):
