@@ -1050,6 +1050,7 @@ def receiver_during_removal(session, monkeypatch, removed):
     """A joined session's receiver whose watching ends when uninstall removes REMOVED; FINISHED collects removal roots."""
     session.invoke('connect')
     finished = []
+    monkeypatch.setattr(cli.os, 'getppid', cli.os.getpid)
     monkeypatch.setattr(cli.signal, 'signal', lambda *arguments: None)
     monkeypatch.setattr(setup, 'finish_removal', lambda root: finished.append(root))
 

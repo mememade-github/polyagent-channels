@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 from starlette.testclient import TestClient
 
-from polyagent_channels import persistence
+from polyagent_channels import cli, persistence
 from polyagent_channels.auth import CredentialAuth
 
 # The service container exports settings for the live deployment, including the path of its shared key, and client
@@ -52,3 +52,9 @@ def client(server_module):
 @pytest.fixture
 def headers():
     return {'Authorization': 'Bearer synthetic-admin-key'}
+
+
+@pytest.fixture
+def live_receiver_parent(monkeypatch):
+    # Direct container executions (e.g. docker exec) have PPID 0; tests exercising a live receiver need a live owner.
+    monkeypatch.setattr(cli.os, 'getppid', os.getpid)

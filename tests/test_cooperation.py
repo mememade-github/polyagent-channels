@@ -501,6 +501,7 @@ def hook_options(directory, *arguments):
     return selected
 
 
+@pytest.mark.usefixtures('live_receiver_parent')
 def test_hook_without_topic_records_absent_and_needs_no_key(tmp_path, monkeypatch):
     monkeypatch.setattr('sys.stdin', io.StringIO('{"session_id":"new-session"}'))
     monkeypatch.setattr(cli, 'read_secret', lambda path: pytest.fail('must not read a key'))
@@ -534,6 +535,7 @@ def use_transport(monkeypatch, transport):
     monkeypatch.setattr(cli.httpx, 'AsyncClient', lambda **settings: original_async(transport=transport, **settings))
 
 
+@pytest.mark.usefixtures('live_receiver_parent')
 def test_hook_wakes_with_exit_2_and_a_fixed_notice_free_of_peer_text(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, 'read_secret', lambda path: 'synthetic-key')
     monkeypatch.delenv('CLAUDE_PID', raising=False)
@@ -548,6 +550,7 @@ def test_hook_wakes_with_exit_2_and_a_fixed_notice_free_of_peer_text(tmp_path, m
             and (topic['channel'], topic['conversation_id']) == ('general', 'main') and topic['notified'] == '1-0' and topic['cursor'] == '0-0')
 
 
+@pytest.mark.usefixtures('live_receiver_parent')
 @pytest.mark.parametrize('active_status', [200, 503, pytest.param(OSError('synthetic failure'), id='os-error')])
 def test_notification_handoff_records_active_presence_without_blocking_exit(tmp_path, monkeypatch, active_status):
     monkeypatch.setattr(cli, 'read_secret', lambda path: 'synthetic-key')
@@ -582,6 +585,7 @@ def test_turn_end_renews_an_open_topic_and_leaves_a_lapsed_one(tmp_path, monkeyp
             and exchange.read_state(exchange.owned_state(tmp_path, 'native-a', lapsed))['deadline'] < time.time())
 
 
+@pytest.mark.usefixtures('live_receiver_parent')
 def test_failed_claude_notice_keeps_the_message_due(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, 'read_secret', lambda path: 'synthetic-key')
     monkeypatch.delenv('CLAUDE_PID', raising=False)
@@ -589,18 +593,16 @@ def test_failed_claude_notice_keeps_the_message_due(tmp_path, monkeypatch):
     event = json.dumps({'session_id': 'idle-session', 'hook_event_name': 'SessionStart', 'source': 'startup'})
     broken = io.StringIO()
     broken.close()
-    monkeypatch.setattr('sys.stdin', io.StringIO(event))
-    monkeypatch.setattr('sys.stderr', broken)
-    failed = cli.run_hook(hook_options(tmp_path))
-    monkeypatch.undo()
-    monkeypatch.setattr(cli, 'read_secret', lambda path: 'synthetic-key')
-    monkeypatch.delenv('CLAUDE_PID', raising=False)
-    use_transport(monkeypatch, peer_stream([{'id': '1-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'work'}]))
+    with monkeypatch.context() as broken_streams:
+        broken_streams.setattr('sys.stdin', io.StringIO(event))
+        broken_streams.setattr('sys.stderr', broken)
+        failed = cli.run_hook(hook_options(tmp_path))
     monkeypatch.setattr('sys.stdin', io.StringIO(json.dumps({'session_id': 'idle-session', 'hook_event_name': 'Stop'})))
     retried = cli.run_hook(hook_options(tmp_path))
     assert failed == 0 and retried == 2
 
 
+@pytest.mark.usefixtures('live_receiver_parent')
 def test_compacting_does_not_rejoin_a_topic_the_session_left(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, 'read_secret', lambda path: pytest.fail('nothing to wait for'))
     monkeypatch.setattr('sys.stdin', io.StringIO(json.dumps({'session_id': 'left-session', 'hook_event_name': 'SessionStart', 'source': 'compact'})))
@@ -1083,6 +1085,7 @@ def test_codex_receiver_queues_the_outage_notice_until_it_is_taken_and_keeps_ret
         0, [told('no answer from the channel service at http://synthetic-service')] * 2, True)
 
 
+@pytest.mark.usefixtures('live_receiver_parent')
 def test_a_wake_after_an_outage_carries_only_the_wake_notice(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, 'read_secret', lambda path: 'synthetic-key')
     monkeypatch.delenv('CLAUDE_PID', raising=False)
@@ -1232,6 +1235,7 @@ def test_agy_status_detects_receiver_exit_even_with_fresh_callback(tmp_path, mon
         'waiting', 'receiver_stopped', True)
 
 
+@pytest.mark.usefixtures('live_receiver_parent')
 def test_agy_status_probe_cannot_take_the_receivers_place(tmp_path, monkeypatch):
     selected = hook_options(tmp_path, '--client', 'agy', '--session-id', 'native-a')
     directory = opened(tmp_path).parent
@@ -1279,31 +1283,54 @@ def held_agy_receiver(tmp_path, monkeypatch, owner=11111):
         yield path, owner_options
 
 
-def test_agy_status_distinguishes_owner_other_cli_plain_terminal_and_exit(tmp_path, monkeypatch):
+def agy_run_command_status_while_held(tmp_path, monkeypatch, parent_pid):
+    monkeypatch.setenv('ANTIGRAVITY_CONVERSATION_ID', 'native-a')
+    monkeypatch.setenv('ANTIGRAVITY_AGENTAPI_EXE', '/synthetic/agy')
+    return agy_status_while_held(tmp_path, monkeypatch, parent_pid)
+
+
+def agy_status_while_held(tmp_path, monkeypatch, parent_pid=11111):
     with held_agy_receiver(tmp_path, monkeypatch):
-        monkeypatch.setenv('AGY_PID', '11111')
-        as_owner = cli.reception_status(agy_installed_options(tmp_path, monkeypatch))
-        monkeypatch.setenv('AGY_PID', '22222')
-        as_other = cli.reception_status(agy_installed_options(tmp_path, monkeypatch))
-        monkeypatch.delenv('AGY_PID')
-        as_plain = cli.reception_status(agy_installed_options(tmp_path, monkeypatch))
+        monkeypatch.setattr(cli.os, 'getppid', lambda: parent_pid)
+        return cli.reception_status(agy_installed_options(tmp_path, monkeypatch))
+
+
+def test_agy_status_reports_waiting_for_the_owning_cli_process(tmp_path, monkeypatch):
+    monkeypatch.setenv('AGY_PID', '11111')
+    result = agy_status_while_held(tmp_path, monkeypatch)
+    assert result['reception'] == 'waiting'
+
+
+def test_agy_status_reports_other_process_for_another_cli_process(tmp_path, monkeypatch):
     monkeypatch.setenv('AGY_PID', '22222')
-    after_exit = cli.reception_status(agy_installed_options(tmp_path, monkeypatch))
-    assert (as_owner['reception'], as_other['reception'], as_other['next_action'], as_plain['reception'],
-            after_exit['reception'], '--client agy watch --redeliver' in after_exit['next_action']) == (
-        'waiting', 'other_process', cli.AGY_OTHER_PROCESS.format(process=11111), 'waiting',
+    result = agy_status_while_held(tmp_path, monkeypatch)
+    assert (result['reception'], result['next_action']) == (
+        'other_process', cli.AGY_OTHER_PROCESS.format(process=11111))
+
+
+def test_agy_status_keeps_waiting_for_a_plain_terminal(tmp_path, monkeypatch):
+    result = agy_status_while_held(tmp_path, monkeypatch, parent_pid=22222)
+    assert result['reception'] == 'waiting'
+
+
+def test_agy_status_reports_receiver_stopped_after_the_owning_receiver_exits(tmp_path, monkeypatch):
+    with held_agy_receiver(tmp_path, monkeypatch):
+        pass
+    monkeypatch.setenv('AGY_PID', '22222')
+    result = cli.reception_status(agy_installed_options(tmp_path, monkeypatch))
+    assert (result['reception'], '--client agy watch --redeliver' in result['next_action']) == (
         'receiver_stopped', True)
 
 
+def test_agy_status_reports_waiting_for_owner_from_run_command_context(tmp_path, monkeypatch):
+    result = agy_run_command_status_while_held(tmp_path, monkeypatch, parent_pid=11111)
+    assert result['reception'] == 'waiting'
+
+
 def test_agy_status_detects_other_process_from_run_command_context(tmp_path, monkeypatch):
-    monkeypatch.setenv('ANTIGRAVITY_CONVERSATION_ID', 'native-a')
-    monkeypatch.setenv('ANTIGRAVITY_AGENTAPI_EXE', '/synthetic/agy')
-    with held_agy_receiver(tmp_path, monkeypatch):
-        as_owner = cli.reception_status(agy_installed_options(tmp_path, monkeypatch))
-        monkeypatch.setattr(cli.os, 'getppid', lambda: 22222)
-        as_other = cli.reception_status(agy_installed_options(tmp_path, monkeypatch))
-    assert (as_owner['reception'], as_other['reception'], as_other['next_action']) == (
-        'waiting', 'other_process', cli.AGY_OTHER_PROCESS.format(process=11111))
+    result = agy_run_command_status_while_held(tmp_path, monkeypatch, parent_pid=22222)
+    assert (result['reception'], result['next_action']) == (
+        'other_process', cli.AGY_OTHER_PROCESS.format(process=11111))
 
 
 def test_agy_status_reports_owner_unknown_for_native_request_and_keeps_waiting_for_plain_terminal(tmp_path, monkeypatch):
@@ -1506,6 +1533,7 @@ def test_non_agy_watch_renews_open_topic_even_when_slot_is_held(tmp_path):
     assert (codex_status, codex_deadline > short_deadline + 3600) == (0, True)
 
 
+@pytest.mark.usefixtures('live_receiver_parent')
 def test_refused_agy_watch_does_not_renew_open_topic(tmp_path):
     exchange.open_exchange(tmp_path, 'agy-a', exchange.new_state('agy-a', TARGET, 60))
     agy_path = exchange.owned_state(tmp_path, 'agy-a')
@@ -1515,7 +1543,7 @@ def test_refused_agy_watch_does_not_renew_open_topic(tmp_path):
         apply_config(agy_watch, [])
         error = run_watch_expecting_error(agy_watch)
     after_agy = exchange.read_state(agy_path)['deadline']
-    assert (error.startswith(cli.AGY_OWNER_UNKNOWN_ERROR + ':'), after_agy) == (True, before_agy)
+    assert (error, after_agy) == (cli.AGY_OWNER_UNKNOWN_ERROR + ': ' + cli.AGY_OWNER_UNKNOWN, before_agy)
 
 
 def test_agy_watch_refuses_immediately_when_only_owner_lock_is_held_and_releases_receiver_slot(tmp_path, monkeypatch):
