@@ -324,6 +324,20 @@ def test_malformed_requests_get_their_own_error_and_the_connection_survives(tmp_
     assert status == 0 and [reply.get('error', {}).get('code') for reply in replies] == [-32700, -32600, -32602, None]
 
 
+@pytest.mark.parametrize('params', [None, [], '', 0, False, 'bad'])
+@pytest.mark.parametrize('method', ['initialize', 'tools/list', 'tools/call', 'ping'])
+def test_non_object_params_including_null_and_falsy_values_are_invalid_params(tmp_path, executed, method, params):
+    line = json.dumps({'id': 7, 'method': method, 'params': params})
+    receivers = stdio_tools.Receivers()
+    reply = stdio_tools.reply_to_line(adapter_options(tmp_path, 'codex'), line, receivers)
+    assert (reply['error']['code'], executed) == (-32602, [])
+
+
+def test_ping_with_omitted_params_uses_defaults():
+    reply = stdio_tools.reply_to_line(None, '{"id":1,"method":"ping"}', None)
+    assert reply == {'jsonrpc': '2.0', 'id': 1, 'result': {}}
+
+
 def test_unexpected_failure_answers_that_request_without_details(tmp_path, monkeypatch):
     def fail(options, params, receivers):
         raise RuntimeError('synthetic-secret-detail')

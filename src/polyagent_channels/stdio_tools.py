@@ -354,7 +354,7 @@ def client_process_environment(client):
 
 def respond(options, message, receivers):
     method = message.get('method')
-    params = message.get('params') or {}
+    params = message.get('params', {})
     if not isinstance(params, dict):
         raise InvalidParams()
     if method == 'initialize':
