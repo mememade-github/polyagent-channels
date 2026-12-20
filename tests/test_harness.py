@@ -421,17 +421,22 @@ def install_agy_variant(artifact, tmp_path, monkeypatch, timeout, tools):
     return setup_main(['install', *arguments]), arguments
 
 
-def test_agy_retry_after_mcp_write_interruption_completes_and_uninstalls_cleanly(artifact, tmp_path, monkeypatch):
+@pytest.mark.parametrize('before_uninstall', ['direct', 'reinstall'])
+def test_agy_retry_after_mcp_write_interruption_completes_and_uninstalls_cleanly(
+        artifact, tmp_path, monkeypatch, before_uninstall):
     failed, arguments = interrupt_agy_after_write(artifact, tmp_path, monkeypatch, 'mcp_config.json')
     retried = invoke(artifact, 'install', *arguments, cwd=tmp_path)
     record = agy_manifest_record(tmp_path)
+    repeated = 0
+    if before_uninstall == 'reinstall':
+        repeated = invoke(artifact, 'install', *arguments, cwd=tmp_path).returncode
     removed = invoke(artifact, 'uninstall', *arguments, cwd=tmp_path)
     assert (failed, retried.returncode, output_status(retried),
             'agy_pending' in record, 'agy_pending_created' in record, record['created'],
-            removed.returncode,
+            repeated, removed.returncode,
             path_exists(tmp_path / '.agents'), path_exists(tmp_path / 'root')) == (
         1, 0, None, False, False, ['directory', 'file', 'hooks_file', 'mcpServers'],
-        0, False, False)
+        0, 0, False, False)
 
 
 def test_agy_repeat_install_after_mcp_write_interruption_retry_is_idempotent(artifact, tmp_path, monkeypatch):
@@ -548,16 +553,20 @@ def test_agy_pending_creation_intent_requires_verified_matching_entry(
         1, 0, 0, expected, False)
 
 
-def test_agy_fresh_upgrade_preserves_preexisting_empty_mcp_file(artifact, tmp_path, monkeypatch):
+@pytest.mark.parametrize('before_uninstall', ['direct', 'reinstall'])
+def test_agy_fresh_upgrade_preserves_preexisting_empty_mcp_file(artifact, tmp_path, monkeypatch, before_uninstall):
     seed_agy_directory(tmp_path, {'mcp_config.json': '{}'})
     installed, arguments = install_agy_variant(artifact, tmp_path, monkeypatch, 9, [{'name': 'status'}])
     upgraded = invoke(artifact, 'install', *arguments, cwd=tmp_path)
     record = agy_manifest_record(tmp_path)
+    repeated = 0
+    if before_uninstall == 'reinstall':
+        repeated = invoke(artifact, 'install', *arguments, cwd=tmp_path).returncode
     removed = invoke(artifact, 'uninstall', *arguments, cwd=tmp_path)
     assert (installed, upgraded.returncode, output_status(upgraded),
             'agy_pending' in record, 'agy_pending_created' in record, record['created'],
-            removed.returncode, read_agy_directory(tmp_path)) == (
-        0, 0, None, False, False, ['hooks_file', 'mcpServers'], 0, {'mcp_config.json': {}})
+            repeated, removed.returncode, read_agy_directory(tmp_path)) == (
+        0, 0, None, False, False, ['hooks_file', 'mcpServers'], 0, 0, {'mcp_config.json': {}})
 
 
 def test_agy_repeat_install_after_fresh_upgrade_is_idempotent(artifact, tmp_path, monkeypatch):
