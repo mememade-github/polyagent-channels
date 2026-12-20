@@ -1073,6 +1073,19 @@ def test_uninstall_after_failed_install_keeps_settings_the_user_wrote_later(arti
     assert json.loads(settings.read_text())['permissions']['allow'] == [CLAUDE_TOOL_RULE]
 
 
+def test_reinstall_restores_missing_claude_registration_without_changing_hooks(artifact, tmp_path, synthetic_claude):
+    arguments = args(tmp_path)
+    installed = invoke(artifact, 'install', *arguments, cwd=tmp_path)
+    installed.check_returncode()
+    settings = tmp_path / '.claude/settings.local.json'
+    before = read_file_bytes(settings)
+    entry, = registered(synthetic_claude)
+    registration = read_file_bytes(entry)
+    entry.unlink()
+    repaired = invoke(artifact, 'install', *arguments, cwd=tmp_path)
+    assert (repaired.returncode, read_file_bytes(entry), read_file_bytes(settings)) == (0, registration, before)
+
+
 def test_install_after_a_failed_install_succeeds(artifact, tmp_path):
     project, _ = failed_claude_install(artifact, tmp_path)
     assert invoke(artifact, 'install', *args(tmp_path, 'claude', project), cwd=tmp_path).returncode == 0
