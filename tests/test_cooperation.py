@@ -1313,7 +1313,8 @@ def test_failed_codex_queue_stays_due_and_is_reported_until_it_succeeds(tmp_path
     cli.queue_notice(selected, notices)
     failed = json.loads(report.read_text())['state'], exchange.read_state(notices[0]['path'])['notified'], selected.notice_failed
     cli.queue_notice(selected, notices)
-    assert failed == ('notify_failed', '0-0', True) and exchange.read_state(notices[0]['path'])['notified'] == '7-0' and selected.notice_failed is False
+    retried = exchange.read_state(notices[0]['path'])['notified'], selected.notice_failed
+    assert (failed, retried) == (('notify_failed', '0-0', True), ('7-0', False))
 
 
 def test_receiver_retries_a_failed_notice_until_it_is_delivered(tmp_path, monkeypatch):

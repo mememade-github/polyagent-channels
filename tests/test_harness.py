@@ -203,22 +203,36 @@ def test_agy_plan_leaves_the_project_and_root_untouched(artifact, tmp_path, monk
             shlex.split(resume)[-3:]) == (0, False, False, ['agy', '--conversation', 'current'])
 
 
-def test_agy_registers_tools_and_starts_only_the_root_receiver(artifact, tmp_path):
+@pytest.fixture
+def agy_directory(artifact, tmp_path):
     invoke(artifact, 'install', *args(tmp_path, 'agy'), cwd=tmp_path)
-    directory = tmp_path / '.agents'
-    registration = json.loads((directory / 'mcp_config.json').read_text())['mcpServers']['channels']
+    return tmp_path / '.agents'
+
+
+def test_agy_registers_named_tools(agy_directory, tmp_path):
+    configuration = agy_directory / 'mcp_config.json'
+    servers = json.loads(configuration.read_text())['mcpServers']
+    registration = servers['channels']
+    assert (registration['command'], registration['args'], set(registration['tools'])) == (
+        str(tmp_path / 'root/bin/channels'), ['--client', 'agy', 'mcp'],
+        {'publish', 'receive', 'ack', 'peers', 'connect', 'close', 'status'})
+
+
+def agy_start_steps(directory, conversation):
     hooks = json.loads((directory / 'hooks.json').read_text())
     command = shlex.split(hooks['polyagent-channels']['SessionStart'][0]['command'])
-    event = {'hookEventName': 'SessionStart', 'rootConversationId': 'parent'}
-    def start(conversation):
-        body = json.dumps({**event, 'conversationId': conversation})
-        result = subprocess.run(command, cwd=directory, input=body, capture_output=True, text=True, check=True)
-        return json.loads(result.stdout)['injectSteps']
-    message = start('parent')[0]['systemMessage']['systemMessage']
-    assert (registration['command'], registration['args'], set(registration['tools']),
-            '--client agy watch --redeliver' in message, start('child')) == (
-        str(tmp_path / 'root/bin/channels'), ['--client', 'agy', 'mcp'],
-        {'publish', 'receive', 'ack', 'peers', 'connect', 'close', 'status'}, True, [])
+    event = {'hookEventName': 'SessionStart', 'rootConversationId': 'parent', 'conversationId': conversation}
+    result = subprocess.run(command, cwd=directory, input=json.dumps(event), capture_output=True, text=True, check=True)
+    return json.loads(result.stdout)['injectSteps']
+
+
+def test_agy_parent_gets_receiver_instruction(agy_directory):
+    steps = agy_start_steps(agy_directory, 'parent')
+    assert '--client agy watch --redeliver' in steps[0]['systemMessage']['systemMessage']
+
+
+def test_agy_subagent_gets_no_receiver_instruction(agy_directory):
+    assert agy_start_steps(agy_directory, 'child') == []
 
 
 def test_agy_removal_preserves_other_tools_hooks_and_shared_clients(artifact, tmp_path):
