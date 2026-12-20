@@ -2767,6 +2767,22 @@ def test_external_archive_purge_does_not_report_pruned_root_as_kept(artifact, tm
     assert (removed.returncode, purge.returncode, json.loads(purge.stdout)['kept'], root.exists()) == (0, 0, [], False)
 
 
+@pytest.mark.parametrize('ambiguous', [b'{"hooks":{"Stop":[],"Stop":[]}}', b'{"keep":1e999}'])
+def test_uninstall_preflights_legacy_hooks_before_removing_claude(artifact, tmp_path, synthetic_claude, ambiguous):
+    for client in ('claude', 'codex'):
+        installed, root = install_root(artifact, tmp_path, client)
+        installed.check_returncode()
+    hooks = tmp_path / '.codex/hooks.json'
+    hooks.write_bytes(ambiguous)
+    settings = tmp_path / '.claude/settings.local.json'
+    configuration = tmp_path / '.codex/config.toml'
+    paths = [settings, configuration, hooks, root / 'install-manifest.json']
+    before = [read_file_bytes(path) for path in paths]
+    result = uninstall_root(artifact, root, tmp_path)
+    after = [read_file_bytes(path) for path in paths if path.exists()]
+    assert (result.returncode, after, len(registered(synthetic_claude))) == (1, before, 1)
+
+
 def test_uninstall_preflights_both_clients_before_any_write(artifact, tmp_path, synthetic_claude):
     for client in ['claude', 'codex']:
         result = invoke(artifact, 'install', *args(tmp_path, client), cwd=tmp_path)

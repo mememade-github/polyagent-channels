@@ -969,7 +969,7 @@ def record_ownership(root, manifest, record):
 def legacy_hooks_update(project, wrapper):
     """Return the legacy hooks document without this root's old callback, or None when it holds none.
 
-    Install computes it before writing anything, so a file it cannot read stops it with nothing left."""
+    Installation and removal validate the document before any binding changes."""
     path = project / LEGACY_CODEX_HOOKS
     if not path.is_file():
         return None
@@ -1035,6 +1035,7 @@ def codex_removal_plan(root, project, record, legacy, git_binding=None):
     elif git_binding and git_binding.tracked(git_binding.name):
         created = [item for item in created if item not in ('file', 'directory')]
     wrapper = root / 'bin/channels'
+    legacy_hooks_update(project, wrapper)
     content = codex_config_removed(path, wrapper, created) if path.exists() else ''
     changed = path.exists() and content.encode() != path.read_bytes()
     body = content.encode() if content or 'file' not in created else None
