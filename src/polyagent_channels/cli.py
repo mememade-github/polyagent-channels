@@ -776,8 +776,8 @@ def callback_reception(result, callback, age):
                       'If it stays stale while idle: ' + SESSION_RESTART + '.')
         return result
     if callback.get('state') == 'waiting':
-        result.update(reception='waiting', next_action='A background receiver is listening. Finish your turn; '
-                      'a peer message wakes this session and is read with the receive command.')
+        result.update(reception='waiting', next_action='A background receiver recently reported waiting. '
+                      'After a restart, check callback_age_seconds for a new report. Otherwise finish your turn.')
         return result
     result.update(reception='callback_observed', next_action='The background receiver reported ' + str(callback.get('state'))
                   + '. Check the service, key and the last callback state if this persists.')

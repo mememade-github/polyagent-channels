@@ -1769,8 +1769,9 @@ def test_stale_observation_is_distinct_from_listening(connection_client):
     stale = session.invoke('status')
     path.write_text(json.dumps({'timestamp': time.time(), 'state': 'waiting', 'session_id': 'native-self'}))
     listening = session.invoke('status')
-    assert (stale['reception'] == 'callback_stale' and stale['callback_age_seconds'] >= 120
-            and listening['reception'] == 'waiting' and listening['last_callback']['state'] == 'waiting')
+    assert (stale['reception'], stale['callback_age_seconds'] >= 120, listening['reception'],
+            listening['last_callback']['state'], 'recently reported waiting' in listening['next_action']) == (
+        'callback_stale', True, 'waiting', 'waiting', True)
 
 
 @pytest.mark.parametrize('arguments', [('status',), ('publish', '--text', 'working'), ('receive', '--timeout', '0')])
