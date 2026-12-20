@@ -1441,30 +1441,48 @@ def test_agy_clean_exit_releases_owner_lock_so_legacy_takeover_is_owner_unknown(
     assert observed == ('owner_unknown', 'owner_unknown', cli.AGY_OWNER_UNKNOWN_ERROR + ': ' + cli.AGY_OWNER_UNKNOWN)
 
 
+UNREAPED_READY_STATUS = 42
+UNREAPED_WAIT_SECONDS = 10
+UNREAPED_POLL_SECONDS = 0.01
+UNREAPED_RECEIVER_SCRIPT = (
+    'import os, sys\n'
+    'from polyagent_channels import cli\n'
+    'options = cli.command_parser().parse_args('
+    '["--state-dir", sys.argv[1], "--client", "agy", "--session-id", sys.argv[2], "watch"])\n'
+    'with cli.agy_receiver_slot(options, owner=int(sys.argv[3])) as claimed:\n'
+    '    if not claimed:\n'
+    '        raise RuntimeError("agy receiver slot not claimed")\n'
+    '    cli.record_hook(options, "waiting")\n'
+    '    os._exit(int(sys.argv[4]))\n'
+)
+
+
 @contextmanager
 def unreaped_agy_receiver(state_dir, session_id, owner=11111):
-    script = (
-        'import sys; from polyagent_channels import cli; '
-        'options = cli.command_parser().parse_args(["--state-dir", sys.argv[1], "--client", "agy", '
-        '"--session-id", sys.argv[2], "watch"]); '
-        'slot = cli.agy_receiver_slot(options, owner=int(sys.argv[3])); '
-        'slot.__enter__(); '
-        'cli.record_hook(options, "waiting"); '
-        'print("ready", flush=True); '
-        'sys.stdin.read()'
-    )
     source_root = os.path.dirname(os.path.dirname(os.path.abspath(cli.__file__)))
-    env = {**os.environ, 'PYTHONPATH': source_root}
-    child = subprocess.Popen([sys.executable, '-c', script, str(state_dir), session_id, str(owner)],
-                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    environment = {**os.environ, 'PYTHONPATH': source_root}
+    command = [sys.executable, '-c', UNREAPED_RECEIVER_SCRIPT, str(state_dir), session_id, str(owner),
+               str(UNREAPED_READY_STATUS)]
+    child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, env=environment)
     try:
-        if child.stdout.readline().strip() != 'ready':
-            raise RuntimeError(child.stderr.read())
-        child.kill()
-        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+        wait_for_unreaped_receiver(child)
         yield child.pid
     finally:
-        child.wait()
+        child.kill()
+        child.wait(timeout=UNREAPED_WAIT_SECONDS)
+
+
+def wait_for_unreaped_receiver(child):
+    wait_flags = os.WEXITED | os.WNOWAIT | os.WNOHANG
+    deadline = time.monotonic() + UNREAPED_WAIT_SECONDS
+    status = os.waitid(os.P_PID, child.pid, wait_flags)
+    while status is None and time.monotonic() < deadline:
+        time.sleep(UNREAPED_POLL_SECONDS)
+        status = os.waitid(os.P_PID, child.pid, wait_flags)
+    if status is None:
+        raise TimeoutError('unreaped agy receiver did not exit within ' + str(UNREAPED_WAIT_SECONDS) + 's')
+    if (status.si_pid, status.si_code, status.si_status) != (child.pid, os.CLD_EXITED, UNREAPED_READY_STATUS):
+        raise RuntimeError('unexpected agy receiver exit for pid ' + str(child.pid) + ': ' + repr(status))
 
 
 def test_agy_unreaped_zombie_releases_owner_lock_so_legacy_takeover_is_owner_unknown(tmp_path, monkeypatch):
