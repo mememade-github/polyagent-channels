@@ -8,9 +8,64 @@ file lists only what a release needs beyond that procedure.
 
 For the updated Codex notification behavior, [update the client](REFERENCE.md#updating-a-client)
 and restart the session. To add Antigravity, follow [client installation](REFERENCE.md#client-installation)
-in each intended project. Before downgrading a shared client root to 0.4.8,
-[uninstall](REFERENCE.md#uninstall) its Antigravity bindings in each project
-with the 0.4.9 installer and `--client agy`. Keep the shared key and pending work.
+in each intended project.
+
+### Rolling a client root back to 0.4.8
+
+Stop every client and receiver using this root. Make the private [client root
+backup](REFERENCE.md#upgrade-and-rollback) while 0.4.9 is installed. Set
+`ROOT` to the absolute path of the installed root and `BACKUP` to a separate
+private copy of that root including its trusted 0.4.9 archive. Keep this copy
+until the next upgrade. [Uninstall](REFERENCE.md#uninstall) all Antigravity
+bindings in this root with the 0.4.9 installer and `--client agy`. Keep the
+shared key and pending work.
+
+Even an empty Antigravity topic list prevents 0.4.8 from reading the other
+clients' memberships. Before installing 0.4.8, remove just those lists from
+the working copy. Stop on any failure.
+
+```bash
+PYTHONPATH="${BACKUP:?}/harness.pyz" python3 - "${ROOT:?}" "$BACKUP" <<'PY'
+from pathlib import Path
+import sys
+from polyagent_channels import exchange, membership
+
+root, backup = map(Path, sys.argv[1:])
+if root.samefile(backup):
+    raise ValueError('A separate 0.4.9 backup is required')
+with exchange.locked_state(root / 'joined-topics.json'):
+    current = membership.read_memberships(root)
+    if current != membership.read_memberships(backup):
+        raise ValueError('Back up the current memberships before downgrading')
+    for clients in current.values():
+        clients.pop('agy', None)
+    membership.save_topics(root, current)
+PY
+```
+
+When returning to 0.4.9, install it before starting clients. Restore the
+Antigravity lists from the same backup. Preserve subscriptions changed under
+0.4.8 and stop if Antigravity already has conflicting choices.
+
+```bash
+PYTHONPATH="${BACKUP:?}/harness.pyz" python3 - "${ROOT:?}" "$BACKUP" <<'PY'
+from pathlib import Path
+import sys
+from polyagent_channels import exchange, membership
+
+root, backup = map(Path, sys.argv[1:])
+saved = membership.read_memberships(backup)
+with exchange.locked_state(root / 'joined-topics.json'):
+    current = membership.read_memberships(root)
+    for project, clients in saved.items():
+        if 'agy' not in clients:
+            continue
+        active = current.setdefault(project, {})
+        if active.setdefault('agy', clients['agy']) != clients['agy']:
+            raise ValueError('Resolve conflicting Antigravity memberships first')
+    membership.save_topics(root, current)
+PY
+```
 
 ## 0.4.8
 
