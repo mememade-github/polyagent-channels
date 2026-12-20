@@ -268,8 +268,9 @@ def test_changed_agy_entry_blocks_removal_of_both_files(artifact, tmp_path, file
     binding = hook_binding_status(tmp_path / 'root', tmp_path, 'agy')
     removed = invoke(artifact, 'uninstall', *args(tmp_path, 'agy'), cwd=tmp_path)
     after = {entry: entry.read_bytes() for entry in directory.iterdir()}
-    assert (binding['status'], binding['event'], binding['path'], removed.returncode, after) == (
-        'hook_invalid', event, str(path), 1, before)
+    assert (binding['status'], binding['event'], binding['path'], removed.returncode,
+            f'.agents/{file}' in removed.stderr, 'REFERENCE.md#uninstall' in removed.stderr, after) == (
+        'hook_invalid', event, str(path), 1, True, True, before)
 
 
 def test_agy_partial_install_can_be_removed_after_second_write_fails(artifact, tmp_path, monkeypatch):

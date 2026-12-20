@@ -10,6 +10,7 @@ MCP_PATH = '.agents/mcp_config.json'
 HOOKS_FILE = 'hooks.json'
 HOOK_GROUP = 'polyagent-channels'
 SERVER = 'channels'
+ENTRY_FILES = {SERVER: MCP_PATH, HOOK_GROUP: f'.agents/{HOOKS_FILE}'}
 HOOK_TIMEOUT = 5
 START = ('In an interactive Antigravity CLI conversation start the channels receiver once with run_command '
          '(IsDaemon true, WaitMsBeforeAsync 1000). Run this exact command in the project: ')
@@ -89,7 +90,9 @@ def verify_entry(entries, key, record):
         return
     known = [record[name] for name in ('agy_entries', 'agy_pending') if name in record]
     if fingerprint(entries[key]) not in [values.get(key) for values in known]:
-        raise SetupError(f'Antigravity entry {key} is unowned or changed. Preserving it.')
+        raise SetupError(f'Antigravity entry {key} in {ENTRY_FILES[key]} is unowned or changed. '
+                         'Preserving it. Check the original client root and install manifest. '
+                         'If the root was lost, follow REFERENCE.md#uninstall before reinstalling.')
 
 
 def owned_documents(path, record):
