@@ -29,7 +29,6 @@ def rendered_documents():
     reference = FIELD.sub(lambda match: str(values[match[1]]), template.read_text(encoding='utf-8'))
     return {
         ROOT / 'REFERENCE.md': replace_region('REFERENCE.md', 'reference', reference),
-        ROOT / 'UPGRADING.md': replace_region('UPGRADING.md', 'name', values['help.name_required']),
         ROOT / 'DEVCONTAINER-BASE.md': replace_region('DEVCONTAINER-BASE.md', 'shared paths', shared_paths_table()),
     }
 
@@ -60,6 +59,7 @@ def definitions():
     values.update(key_permissions())
     manifest = ROOT / 'pyproject.toml'
     project = tomllib.loads(manifest.read_text(encoding='utf-8'))['project']
+    values['project.version'] = project['version']
     values['project.python_requirement'] = project['requires-python']
     values['project.python_version'] = project['requires-python'].removeprefix('>=')
     for client, step in setup.NEXT_STEP.items():
@@ -123,9 +123,6 @@ def connection_sections(content):
         'help.requirements': between(content, 'Polyagent Channels: first connection\n', 'Read /help'),
         'help.install': between(content, '1. ', 'Set NAME first:'),
         'help.name': 'Set NAME first: ' + name,
-        'help.name_required': '`/help` step 1 now requires a display name for each project and client.\n'
-                              'Set NAME first: ' + name.split('It must be', 1)[0].strip()
-                              + '\nSee [Display name](REFERENCE.md#display-name) before reinstalling.',
         'help.commands': 'SERVICE=' + between(content, '\nSERVICE=', '\nStop on failure.'),
         'help.failure': 'Stop on failure. ' + between(content, 'Stop on failure. ', '\n"$CHANNELS"'),
         'help.key': '"$CHANNELS" ' + between(content, '\n"$CHANNELS"', '\n2. '),

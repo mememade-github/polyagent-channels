@@ -35,7 +35,7 @@ base files, preserving the registration when the new configuration accepts it.
 | `shutdownAction` | Retains `stopCompose` for editor shutdown. |
 | `containerEnv` | Omitted. The base Dockerfile supplies `DEVCONTAINER=true`, `LANG=en_US.UTF-8` and `LC_ALL=en_US.UTF-8` to both entry paths, and startup setup exports the locale for its own commands. Channels runs Python and leaves Node tools on their normal heap defaults, so the upstream `NODE_OPTIONS` override is omitted. |
 | `customizations` | Omitted. Format-on-save, formatter, indentation, encoding, line endings, whitespace and final newline settings, the Bash profile, watcher exclusions, and the ESLint, Prettier, GitLens and Docker extensions are editor choices independent of the service. |
-| `postCreateCommand`, `postStartCommand`, `waitFor` | Omitted. On every start the inherited entrypoint calls `setup-env.sh` before executing the image command. Setup applies `core.filemode=false` to discovered workspace Git repositories. The entrypoint orders setup and Compose tracks HTTP health, so the post-create wait is unnecessary. |
+| `postCreateCommand`, `postStartCommand`, `waitFor` | Omitted. On every start the inherited entrypoint runs `setup-env.sh` before executing the image command ([AGENTS.md](AGENTS.md#context)), and Compose tracks HTTP health, so the post-create wait is unnecessary. |
 | `updateRemoteUserUID` | Omitted as an explicit setting. Automatic UID adjustment follows the DevContainer client's defaults. Plain Compose uses the image's `vscode` identity. |
 | `init` | Declared as `true` in the product Compose service so both entry paths get init. |
 | `mounts` | Omitted so the editor path does not expose host SSH keys. Compose supplies the workspace, host Docker socket and persistent agent and history volumes to both entry paths. |
@@ -82,7 +82,7 @@ The [project rule](.claude/rules/project/polyagent-channels.md) belongs to Chann
 
 ## Update the pin
 
-Updating the pin requires access to the upstream base repository. Start from a clean product branch at the repository root. Set `upstream` to a separate clone of the base repository and `revision` to the desired tag or commit. Fetch the target and the commit recorded in the product lock in that clone if necessary. Run the review and import blocks in the same Bash shell with Python 3.12 and Git available.
+Updating the pin requires access to the upstream base repository. Start from a clean product branch at the repository root. Set `upstream` to a separate clone of the base repository and `revision` to the desired tag or commit. Fetch the target and the commit recorded in the product lock in that clone if necessary. Run the review and import blocks in the same Bash shell with the [required Python](pyproject.toml) and Git available.
 
 ```bash
 # Set upstream and revision before running the block.
@@ -121,13 +121,11 @@ mirror script in the product checkout.
 bash scripts/sync-agents-mirror.sh
 ```
 
-From the product checkout in the Python 3.12 test environment provisioned in
-[Verification](REFERENCE.md#verification), regenerate the documents and run
-the lock and document tests.
+From the product checkout in the test environment provisioned in
+[Verification](REFERENCE.md#verification), run the `scripts/render_docs.py`
+command documented there, then run the lock and document tests:
 
 ```bash
-PYTHONPATH=src PYTHONDONTWRITEBYTECODE=1 \
-  /tmp/channels-test-venv/bin/python scripts/render_docs.py
 PYTHONPATH=src PYTHONDONTWRITEBYTECODE=1 \
   /tmp/channels-test-venv/bin/python -m pytest -p no:cacheprovider tests/test_devcontainer_base.py tests/test_documents.py
 ```

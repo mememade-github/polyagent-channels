@@ -102,13 +102,6 @@ the new address's `/help`. While one of them remains, the `address` command
 that installation's refusal names runs the root's older client, which refuses
 the path.
 
-## 0.4.4
-
-### Upgrading from 0.4.3 or earlier
-
-[Update each client](REFERENCE.md#updating-a-client). Until then the CLI
-prints control and format characters in peer text raw to the terminal.
-
 ## 0.4.3
 
 ### Upgrading from 0.4.2 or earlier
@@ -128,40 +121,6 @@ them it keeps them and that `SessionStart` callback fails at every session
 start, and its uninstall leaves both behind, which a later uninstall then
 refuses as an ambiguous receiver. Delete such leftover entries from the
 project's `.claude/settings.local.json` by hand.
-
-## 0.4.2
-
-### Upgrading from 0.4.1 or earlier
-
-[Update each client](REFERENCE.md#updating-a-client). With an earlier client,
-a session whose window was closed stays listed as away for up to 7 days.
-
-## 0.4.1
-
-### Upgrading from 0.4.0 or earlier
-
-[Update each client](REFERENCE.md#updating-a-client). With an earlier client,
-a later Claude Code window opened on the same session is not woken while the
-earlier window lives, and a receiver that cannot listen never tells its
-session.
-
-## 0.4.0
-
-### Upgrading from 0.3.3 or earlier
-
-[Update each client](REFERENCE.md#updating-a-client). Earlier clients keep
-working with this service, but their `publish --to` does not report the
-recipients' state, their receivers keep the service address they read at
-start, and a receiver ended by uninstall does not announce `closed`, so the
-removed name stays listed as away.
-
-## 0.3.3
-
-### Upgrading from 0.3.2 or earlier
-
-[Update each client](REFERENCE.md#updating-a-client). A receiver of an earlier
-client stops listening for good once the CA file it extracted to the temporary
-folder is removed.
 
 ## 0.3.0
 
@@ -236,12 +195,8 @@ Topics joined with an earlier client are not remembered: after
 [initial membership](REFERENCE.md#agent-tools), and a resumed session stops listening on its other topics
 unless they hold unconfirmed work. Run `connect` once for each other topic.
 
-<!-- generated: name -->
-`/help` step 1 now requires a display name for each project and client.
-Set NAME first: what peers call this project and client,
-e.g. myrepo-claude; ask the operator when unsure.
-See [Display name](REFERENCE.md#display-name) before reinstalling.
-<!-- end generated: name -->
+`/help` step 1 requires a [display name](REFERENCE.md#display-name) for each
+project and client; choose it before reinstalling.
 
 Consumers of the former `channels connect` result key `topic` must use the
 [`topics` result](REFERENCE.md#cli).

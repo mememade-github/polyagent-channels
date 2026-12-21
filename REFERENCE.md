@@ -26,9 +26,9 @@ The service image keeps the inherited Polyagent DevContainer shape:
   latest, unpinned versions, so a rebuild is not reproducible. The service's
   Python dependencies are the exception: `requirements.lock` pins them with
   hashes, and a package whose hash differs stops the build.
-- The service process can write to the repository mounted at `/workspaces`.
-  `setup-env.sh` sets `core.filemode false` in that repository's git config
-  at each start.
+- The service process can write to the repository mounted at `/workspaces`,
+  and startup `setup-env.sh` updates that repository's Git config
+  ([AGENTS.md](AGENTS.md#context)).
 - The service container mounts the Docker socket of its host at
   `/var/run/docker-host.sock`, as the upstream DevContainer does, and startup
   serves it to `vscode` at `/var/run/docker.sock`, through the `docker` group
@@ -624,12 +624,9 @@ conversation's native MCP tool (`mcp_channels_status`), or run `status` as a
 single standalone `run_command`. Avoid pipes or compound shell commands (such as
 `|`, `&&` or `;`) when checking ownership or starting `watch`: an intermediate
 shell can replace the Antigravity CLI process as parent and cause a false
-`other_process` report (or record the wrong receiver owner). A plain terminal
-`status` command has no requesting Antigravity process PID and reports
-session-level reception; in native `status`, `owner_unknown` means either the
-running receiver's owner cannot be verified from an active owner lock and
-positive `owner_pid`, or the requesting Antigravity CLI process PID itself is
-missing, invalid or non-positive.
+`other_process` report (or record the wrong receiver owner). A plain terminal `status` command has no requesting Antigravity process PID and reports
+session-level reception; see `owner_unknown` in the [`status` table](#cli) for
+native ownership checks and recovery.
 For startup constraints see [Known limits](PROJECT.md#known-limits).
 
 When a receiver exits after handing off a notice, it announces `active` for up
@@ -1236,6 +1233,14 @@ database and removes only its own keys.
 ```bash
 REDIS_TEST_URL=redis://<test-redis>:6379/15 PYTHONPATH=src PYTHONDONTWRITEBYTECODE=1 \
   /tmp/channels-test-venv/bin/python -m pytest -p no:cacheprovider tests/test_redis_lifecycle.py
+```
+
+To regenerate derived documentation after editing its sources, run in the same
+environment:
+
+```bash
+PYTHONPATH=src PYTHONDONTWRITEBYTECODE=1 \
+  /tmp/channels-test-venv/bin/python scripts/render_docs.py
 ```
 
 To check HTTP, WebSocket and MCP against a dedicated service, set `CHANNEL_URL`

@@ -1,9 +1,9 @@
 # Change impact
 
 Use the active paths below to find what to rebuild, what to observe and which
-state to preserve. Follow the [change guide](../PROJECT.md#change-guide) for
-the associated operator contracts. Trace inputs from outside the checkout too.
-Never put a running project's installed entries in a release.
+state to preserve. Check the matching operator contract in [REFERENCE.md](../REFERENCE.md)
+and run linked tests in [Verification](../REFERENCE.md#verification). Trace inputs from
+outside the checkout too. Never put a running project's installed entries in a release.
 
 ## Client registration
 

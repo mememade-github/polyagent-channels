@@ -18,7 +18,7 @@ Governance for any coding agent working in this repository. Claude Code loads th
 ## Context
 
 - Code and Compose originate behavior facts from executable definitions through shared run-time text, consuming surfaces, operator docs and entry-point docs. Summaries never supply evidence for their origin. Links serve for navigation only.
-- `scripts/render_docs.py` derives `REFERENCE.md` (`reference`, using `scripts/REFERENCE.md.in`) and `UPGRADING.md` (`name`) from package and Compose defaults. It derives [Shared paths](../../../DEVCONTAINER-BASE.md#shared-paths) in `DEVCONTAINER-BASE.md` from `SHARED_PATHS` in `scripts/update_devcontainer_base.py` only. Edit those sources and regenerate from root with `PYTHONPATH=src PYTHONDONTWRITEBYTECODE=1 python scripts/render_docs.py` in the Verification environment. `tests/test_documents.py` checks committed files. Other docs link rendered facts, and source links give provenance.
+- `scripts/render_docs.py` derives `REFERENCE.md` (`reference`, using `scripts/REFERENCE.md.in`) from package, `pyproject.toml` and Compose defaults. It derives [Shared paths](../../../DEVCONTAINER-BASE.md#shared-paths) in `DEVCONTAINER-BASE.md` from `SHARED_PATHS` in `scripts/update_devcontainer_base.py` only. Edit those sources and regenerate from root using the `scripts/render_docs.py` command in [Verification](../../../REFERENCE.md#verification). `tests/test_documents.py` checks committed files. Other docs link rendered facts, and source links give provenance.
 - Enforcing code owns shared validation limits and defaults. Keep only what readers need now, importing or generating required repetition.
 
 | Owner | Responsibility |

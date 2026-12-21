@@ -1,7 +1,7 @@
 # Channels change index
 
-Start with the [change guide](../PROJECT.md#change-guide) for the operator contract and its owner.
-Use [the impact paths](CONTEXT.md) when a change crosses a component boundary.
+Route a symptom or cross-component change to its [impact path](CONTEXT.md).
+Operator contracts live in [REFERENCE.md](../REFERENCE.md).
 
 | Starting point | Trace |
 | --- | --- |
