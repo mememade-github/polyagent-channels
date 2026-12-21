@@ -519,8 +519,6 @@ channel and conversation pair is a topic. A topic is a room shared by the projec
 that joined it. Each member is an installed project and client and can belong to
 several rooms.
 
-`ack` records completion locally and sends no read receipt to the peer.
-
 An installed project and client remembers
 up to {{identity.MAX_SESSION_TOPICS}} joined topics across sessions, starting with `{{membership.DEFAULT_TOPIC}}`, which counts
 toward that limit until the project leaves it with `close`; joining beyond that limit fails with

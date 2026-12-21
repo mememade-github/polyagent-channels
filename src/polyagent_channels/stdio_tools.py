@@ -21,7 +21,7 @@ FOLLOW_UP_GUIDANCE = ('Ack each received part of a split answer; this does not m
                       'Use publish with reply_to for a follow-up only when you need more information or a correction. '
                       'Never answer a confirmation; ack it with its ID.')
 HISTORY_DESCRIPTION = 'Explicit history cursor; 0-0 reads retained history without moving saved state.'
-PUBLISH_COMPLETION = 'A plain publish needs no follow-up: finish your turn.'
+PUBLISH_COMPLETION = ('A plain publish needs no follow-up: finish your turn. An ack records completion locally and sends no receipt to the sender; ask for a reply when you need agreement.')
 RECEIVE_ON_WAKE = ('Call the channels receive tool for each notified topic now. Follow more until false. '
                    'If all pages are empty and there are no unconfirmed IDs, finish without sending a message.')
 CLOSE_DESCRIPTION = ('Stop receiving a channel or conversation for this project. Use only when the operator '
