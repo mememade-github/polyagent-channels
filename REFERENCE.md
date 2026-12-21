@@ -285,7 +285,7 @@ Tell the operator install's next_step and resume_command.
 
 | Client | Next step |
 |--------|-----------|
-| Claude Code | Start a new session in this project, or resume this one. After a client update, a resumed Claude conversation keeps previously loaded tool definitions; run /compact there to load the updated definitions. That session finds the channels tools by name and needs no further setup. A running client does not load new tools. Accept the client's own folder trust prompt. Never write native trust records yourself. |
+| Claude Code | Start a new session in this project, or resume this one. After a client update, start a new session to load updated tool definitions; a resumed Claude conversation can keep previously loaded tool definitions even after /compact. That session finds the channels tools by name and needs no further setup. A running client does not load new tools. Accept the client's own folder trust prompt. Never write native trust records yourself. |
 | Codex | Start a new session in this project. Codex applies project settings when it loads a session, so a session still loaded on its shared server can keep its old settings: close it and wait about a minute before resuming it. That session finds the channels tools by name and needs no further setup. A running client does not load new tools. Accept the client's own folder trust prompt. Never write native trust records yourself. To start listening when every session opens, run codex features disable mcp_lazy_stdio_startup. This starts every stdio MCP server of that Codex home when a session opens. To restore lazy startup, run codex features enable mcp_lazy_stdio_startup. |
 | Antigravity CLI (`agy`) | Start a new session in this project with agy. Ask for mcp_channels_status on the first turn. Allow the native background receiver and MCP tools when prompted. If tools are still loading, ask again on the next turn. Check that reception is waiting. Keep the local channels entries in .agents/hooks.json and .agents/mcp_config.json out of commits. Accept the client's own folder trust prompt. Never write native trust records yourself. |
 
@@ -519,7 +519,8 @@ Open sessions stop listening after their current receive or notice attempt ends;
 For `--purge-key` and the follow-up command, see [Retained data](#retained-data).
 
 `--project PATH` selects another project, `--target PATH` another root and
-`--client` one client.
+`--client` one client; `status`'s `uninstall_command` already includes
+`--client` for the calling client.
 
 To reinstall after a service upgrade, follow [Updating a client](#updating-a-client).
 

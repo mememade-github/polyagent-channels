@@ -391,7 +391,7 @@ def test_codex_first_call_joins_once_and_keeps_one_receiver_per_thread(tmp_path,
         def poll(self):
             return None
     monkeypatch.setattr(stdio_tools.subprocess, 'Popen', Receiver)
-    monkeypatch.setattr(stdio_tools, 'wait_for_first_report', lambda options, session: None)
+    monkeypatch.setattr(stdio_tools, 'wait_for_first_report', lambda *args: None)
     options = adapter_options(tmp_path, 'codex')
     receivers = stdio_tools.Receivers()
     for name in ('status', 'peers'):
@@ -410,7 +410,7 @@ def test_stopped_receiver_is_restarted_by_the_next_tool_call(tmp_path, monkeypat
         def poll(self):
             return 0
     monkeypatch.setattr(stdio_tools.subprocess, 'Popen', Receiver)
-    monkeypatch.setattr(stdio_tools, 'wait_for_first_report', lambda options, session: None)
+    monkeypatch.setattr(stdio_tools, 'wait_for_first_report', lambda *args: None)
     options = adapter_options(tmp_path, 'codex')
     receivers = stdio_tools.Receivers()
     for ignored in range(2):
@@ -446,3 +446,144 @@ def test_tool_instructions_keep_the_approval_text():
     assert stdio_tools.INSTRUCTIONS.startswith(
         'Polyagent Channels:\nThe operator approved this connection when installing it, so you may read channel messages '
         'and answer them through these tools without asking again. You never supply a key or a session ID. ')
+
+
+def test_codex_connect_from_zero_topics_starts_watch_after_connect_without_duplicate_connect(tmp_path, monkeypatch):
+    events = []
+    class Receiver:
+        def __init__(self, command, **settings):
+            events.append(('popen', command))
+        def poll(self):
+            return None
+    def run(command, **settings):
+        events.append(('run', command))
+        return subprocess.CompletedProcess(command, 0, stdout='{"type": "connected", "topics": [{"channel": "work"}]}', stderr='')
+    monkeypatch.setattr(stdio_tools.subprocess, 'run', run)
+    monkeypatch.setattr(stdio_tools.subprocess, 'Popen', Receiver)
+    monkeypatch.setattr(stdio_tools, 'wait_for_first_report', lambda *args: events.append(('wait', args[1])))
+    result = stdio_tools.call(adapter_options(tmp_path, 'codex'), {
+        'name': 'connect', 'arguments': {'channel': 'work'}, '_meta': {'threadId': 'thread-zero'}}, stdio_tools.Receivers())
+    assert (result['isError'], [kind for kind, _ in events], events[0][1][-2:], events[1][1][-2:]) == (
+        False, ['run', 'popen', 'wait'], ['connect', 'work'], ['watch', '--redeliver'])
+
+
+def test_codex_connect_keeps_live_receiver_holding_slot_even_with_stale_absent_report(tmp_path, monkeypatch):
+    options = adapter_options(tmp_path, 'codex')
+    session_dir = exchange.session_directory(options.state_dir, 'thread-race')
+    session_dir.mkdir(parents=True)
+    (session_dir / 'last-hook.json').write_text(json.dumps({'session_id': 'thread-race', 'state': 'absent'}))
+    old_process = SimpleNamespace(poll=lambda: None)
+    started = []
+    monkeypatch.setattr(stdio_tools.subprocess, 'run', lambda command, **settings: subprocess.CompletedProcess(command, 0, stdout='{"ok": true}', stderr=''))
+    monkeypatch.setattr(stdio_tools.subprocess, 'Popen', lambda command, **settings: started.append(command))
+    receivers = stdio_tools.Receivers()
+    receivers.processes['thread-race'] = (old_process, stdio_tools.REPORT_OBSERVED)
+    with exchange.receiver_slot(session_dir) as held:
+        result = stdio_tools.call(options, {'name': 'connect', 'arguments': {'channel': 'work'}, '_meta': {'threadId': 'thread-race'}}, receivers)
+    assert (held, result['isError'], started, receivers.processes['thread-race'][0] is old_process) == (True, False, [], True)
+
+
+def test_codex_connect_restarts_when_receiver_slot_is_already_free(tmp_path, monkeypatch):
+    options = adapter_options(tmp_path, 'codex')
+    session_dir = exchange.session_directory(options.state_dir, 'thread-slot')
+    session_dir.mkdir(parents=True)
+    (session_dir / 'receiver.lock').write_bytes(b'')
+    old_process = SimpleNamespace(poll=lambda: None)
+    started = []
+    class Receiver:
+        def __init__(self, command, **settings):
+            started.append(command)
+        def poll(self):
+            return None
+    monkeypatch.setattr(stdio_tools.subprocess, 'run', lambda command, **settings: subprocess.CompletedProcess(command, 0, stdout='{"ok": true}', stderr=''))
+    monkeypatch.setattr(stdio_tools.subprocess, 'Popen', Receiver)
+    monkeypatch.setattr(stdio_tools, 'wait_for_first_report', lambda *args: None)
+    receivers = stdio_tools.Receivers()
+    receivers.processes['thread-slot'] = (old_process, stdio_tools.REPORT_OBSERVED)
+    result = stdio_tools.call(options, {'name': 'connect', 'arguments': {'channel': 'work'}, '_meta': {'threadId': 'thread-slot'}}, receivers)
+    assert (result['isError'], len(started), started[0][-1]) == (False, 1, 'watch')
+
+
+def test_wait_for_first_report_waits_past_stale_report_until_refreshed(tmp_path, monkeypatch):
+    import threading
+    import time
+    options = adapter_options(tmp_path, 'codex')
+    report = exchange.session_directory(options.state_dir, 'thread-stale') / 'last-hook.json'
+    report.parent.mkdir(parents=True)
+    exchange.write_state(report, {'session_id': 'thread-stale', 'state': 'absent'})
+    def refresh():
+        time.sleep(0.15)
+        exchange.write_state(report, {'session_id': 'thread-stale', 'state': 'waiting'})
+    class Receiver:
+        def __init__(self, command, **settings):
+            threading.Thread(target=refresh, daemon=True).start()
+        def poll(self):
+            return None
+    monkeypatch.setattr(stdio_tools.subprocess, 'Popen', Receiver)
+    receivers = stdio_tools.Receivers()
+    receivers.start_watch(options, 'thread-stale', ['watch'])
+    assert json.loads(report.read_text())['state'] == 'waiting'
+
+
+def test_local_reception_status_falls_back_on_dash_prefixed_config(capsys):
+    options = SimpleNamespace(config='-bad.json', client='codex')
+    status = stdio_tools.local_reception_status(options, 'thread-dash')
+    assert (status, capsys.readouterr().err) == (None, '')
+
+
+def test_local_reception_status_falls_back_on_cwd_oserror(tmp_path, monkeypatch):
+    options = adapter_options(tmp_path, 'codex')
+    monkeypatch.setattr(stdio_tools.Path, 'cwd', classmethod(lambda cls: (_ for _ in ()).throw(OSError('gone'))))
+    assert stdio_tools.local_reception_status(options, 'thread-cwd') is None
+
+
+@pytest.mark.parametrize('kind', ['missing', 'corrupt', 'dangling_symlink', 'symlink_root'])
+def test_local_reception_status_falls_back_on_unusable_config(tmp_path, kind):
+    config = tmp_path / 'config.json'
+    if kind == 'corrupt':
+        config.write_text('{bad', encoding='utf-8')
+    if kind == 'dangling_symlink':
+        config.symlink_to(tmp_path / 'nowhere.json')
+    if kind == 'symlink_root':
+        real_root = tmp_path / 'real'
+        real_root.mkdir()
+        (real_root / 'config.json').write_text('{"url": "http://127.0.0.1:8788"}\n', encoding='utf-8')
+        link_root = tmp_path / 'link'
+        link_root.symlink_to(real_root)
+        config = link_root / 'config.json'
+    options = SimpleNamespace(config=str(config), client='codex')
+    assert stdio_tools.local_reception_status(options, 'thread-config') is None
+
+
+@pytest.mark.parametrize('error', [OSError('io'), ValueError('bad'), TypeError('type'), KeyError('k'), AttributeError('a')])
+def test_codex_connect_stays_succeeded_when_local_reception_status_raises(tmp_path, monkeypatch, error):
+    from polyagent_channels import cli
+    options = adapter_options(tmp_path, 'codex')
+    (tmp_path / 'config.json').write_text('{"url": "http://127.0.0.1:8788"}\n', encoding='utf-8')
+    stdout = '{"type": "connected", "topics": [{"channel": "work"}], "reception": "absent"}\n'
+    monkeypatch.setattr(stdio_tools.subprocess, 'run',
+                        lambda command, **settings: subprocess.CompletedProcess(command, 0, stdout=stdout, stderr=''))
+    monkeypatch.setattr(stdio_tools.Receivers, 'ensure_after_connect', lambda *args: None)
+    monkeypatch.setattr(cli, 'reception_status', lambda _parsed: (_ for _ in ()).throw(error))
+    result = stdio_tools.call(options, {'name': 'connect', 'arguments': {'channel': 'work'},
+                                        '_meta': {'threadId': 'thread-err'}}, stdio_tools.Receivers())
+    assert (result['isError'], result['content'][0]['text']) == (False, stdout)
+
+
+def test_codex_connect_stays_succeeded_with_non_dict_topic_file(tmp_path, monkeypatch):
+    from polyagent_channels import cli
+    options = adapter_options(tmp_path, 'codex')
+    (tmp_path / 'config.json').write_text('{"url": "http://127.0.0.1:8788"}\n', encoding='utf-8')
+    corrupt = exchange.session_directory(options.state_dir, 'thread-list') / ('topic-' + 'a' * 64 + '.json')
+    corrupt.parent.mkdir(parents=True)
+    corrupt.write_text('[]\n', encoding='utf-8')
+    stdout = '{"type": "connected", "topics": [{"channel": "work"}], "reception": "absent"}\n'
+    monkeypatch.setattr(stdio_tools.subprocess, 'run',
+                        lambda command, **settings: subprocess.CompletedProcess(command, 0, stdout=stdout, stderr=''))
+    monkeypatch.setattr(stdio_tools.Receivers, 'ensure_after_connect', lambda *args: None)
+    monkeypatch.setattr(cli, 'binding_diagnostics', lambda _parsed: {})
+    with pytest.raises(ValueError, match='Invalid exchange state'):
+        exchange.read_state(corrupt)
+    result = stdio_tools.call(options, {'name': 'connect', 'arguments': {'channel': 'work'},
+                                        '_meta': {'threadId': 'thread-list'}}, stdio_tools.Receivers())
+    assert (result['isError'], result['content'][0]['text']) == (False, stdout)

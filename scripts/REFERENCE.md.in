@@ -463,7 +463,8 @@ Run from the project directory, using `ROOT` and `PROJECT` from [Client installa
 For `--purge-key` and the follow-up command, see [Retained data](#retained-data).
 
 `--project PATH` selects another project, `--target PATH` another root and
-`--client` one client.
+`--client` one client; `status`'s `uninstall_command` already includes
+`--client` for the calling client.
 
 To reinstall after a service upgrade, follow [Updating a client](#updating-a-client).
 

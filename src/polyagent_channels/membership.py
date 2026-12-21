@@ -1,4 +1,5 @@
 """Topics remembered by each installed project and client, independently of session state."""
+import contextlib
 import json
 
 from polyagent_channels import exchange, identity
@@ -7,6 +8,16 @@ from polyagent_channels.setup import atomic_write
 
 
 DEFAULT_TOPIC = identity.topic_label(identity.DEFAULT_CHANNEL, identity.DEFAULT_CONVERSATION)
+
+
+@contextlib.contextmanager
+def locked(root, project):
+    """Hold joined-topics.lock when PROJECT is installed; always acquire before any session/topic lock."""
+    if project is None:
+        yield
+        return
+    with exchange.locked_state(root / 'joined-topics.json'):
+        yield
 
 
 def read_memberships(root):
@@ -56,14 +67,42 @@ def project_topics(document, project, client):
     return clients.get(client, [DEFAULT_TOPIC])[:]
 
 
-def remember(root, project, client, label):
-    if project is None:
+def restore_memberships(root, snapshot):
+    path = root / 'joined-topics.json'
+    if snapshot is None:
+        path.unlink(missing_ok=True)
         return
-    with exchange.locked_state(root / 'joined-topics.json'):
-        document = read_memberships(root)
-        labels = project_topics(document, project, client)
-        document.setdefault(str(project), {})[client] = added_topic(labels, label)
-        save_topics(root, document)
+    atomic_write(path, snapshot, mode=0o600)
+
+
+def require_room(root, project, client, label):
+    """Fail before opening a topic when the project/client already remembers the limit."""
+    if project is not None:
+        added_topic(project_topics(read_memberships(root), project, client), label)
+
+
+def remember(root, project, client, label):
+    with locked(root, project):
+        save_added(root, project, client, label)
+
+
+def save_added(root, project, client, label):
+    """Persist LABEL while the caller holds membership.locked(root, project); return (saved, previous_bytes)."""
+    if project is None:
+        return False, None
+    document = read_memberships(root)
+    labels = project_topics(document, project, client)
+    updated = added_topic(labels, label)
+    snapshot = read_snapshot(root / 'joined-topics.json')
+    document.setdefault(str(project), {})[client] = updated
+    save_topics(root, document)
+    return True, snapshot
+
+
+def read_snapshot(path):
+    if not path.exists():
+        return None
+    return path.read_bytes()
 
 
 def added_topic(labels, label):

@@ -438,3 +438,80 @@ async def read_while_publishing(monkeypatch, channels):
         published = await asyncio.gather(*[persistence.publish(channel.removeprefix('channel:'), 'concurrent', 'publisher')
                                            for channel in channels])
         return await asyncio.gather(*readers), published
+
+
+def test_renew_after_lease_expiry_restores_retained_fields_in_live_and_away_lists(database, monkeypatch):
+    from redis.asyncio import Redis as AsyncRedis
+
+    connection, _, _, owned = database
+    session_id = 'renew-test-' + uuid.uuid4().hex
+    owned.update(('channels:session:' + session_id, 'channels:remembered:' + session_id))
+
+    async def exercise():
+        storage = AsyncRedis.from_url(os.environ['REDIS_TEST_URL'], decode_responses=True)
+        monkeypatch.setattr(persistence, 'redis', storage)
+        await persistence.lease_session(session_id, 'waiting', 1, client='codex', name='peer-name',
+                                        topics=['general/main', 'work/main'])
+        await asyncio.sleep(1.2)
+        renewed = await persistence.lease_session(session_id, 'waiting', 1)
+        live = await persistence.list_sessions()
+        await asyncio.sleep(1.2)
+        away = await persistence.list_sessions()
+        await storage.aclose()
+        return renewed, live['sessions'], away['sessions']
+
+    renewed, live, away = asyncio.run(exercise())
+    assert ((renewed['client'], renewed['name'], renewed['topics'], renewed['state']),
+            (live[0]['client'], live[0]['name'], live[0]['topics'], live[0]['state']),
+            (away[0]['client'], away[0]['name'], away[0]['topics'], away[0]['state'])) == (
+        ('codex', 'peer-name', ['general/main', 'work/main'], 'waiting'),
+        ('codex', 'peer-name', ['general/main', 'work/main'], 'waiting'),
+        ('codex', 'peer-name', ['general/main', 'work/main'], 'away'))
+
+
+def test_renew_with_empty_topics_clears_topics_in_live_and_away_lists(database, monkeypatch):
+    from redis.asyncio import Redis as AsyncRedis
+
+    _, _, _, owned = database
+    session_id = 'clear-topics-' + uuid.uuid4().hex
+    owned.update(('channels:session:' + session_id, 'channels:remembered:' + session_id))
+
+    async def exercise():
+        storage = AsyncRedis.from_url(os.environ['REDIS_TEST_URL'], decode_responses=True)
+        monkeypatch.setattr(persistence, 'redis', storage)
+        await persistence.lease_session(session_id, 'waiting', 1, client='codex', name='peer-name',
+                                        topics=['general/main'])
+        renewed = await persistence.lease_session(session_id, 'waiting', 1, topics=[])
+        live = await persistence.list_sessions()
+        await asyncio.sleep(1.2)
+        away = await persistence.list_sessions()
+        await storage.aclose()
+        return renewed['topics'], live['sessions'][0]['topics'], away['sessions'][0]['topics']
+
+    assert asyncio.run(exercise()) == ([], [], [])
+
+
+def test_concurrent_leases_serialize_optional_fields_without_diverging(database, monkeypatch):
+    from redis.asyncio import Redis as AsyncRedis
+
+    connection, _, _, owned = database
+    session_id = 'concurrent-lease-' + uuid.uuid4().hex
+    owned.update(('channels:session:' + session_id, 'channels:remembered:' + session_id))
+
+    async def exercise():
+        storage = AsyncRedis.from_url(os.environ['REDIS_TEST_URL'], decode_responses=True)
+        monkeypatch.setattr(persistence, 'redis', storage)
+        await asyncio.gather(
+            persistence.lease_session(session_id, 'waiting', 90, client='codex'),
+            persistence.lease_session(session_id, 'waiting', 90, name='peer-name'),
+            persistence.lease_session(session_id, 'waiting', 90, topics=['work/main']),
+        )
+        listed = await persistence.list_sessions()
+        await storage.aclose()
+        return listed['sessions'][0]
+
+    listed = asyncio.run(exercise())
+    live_hash = connection.hgetall('channels:session:' + session_id)
+    remembered_hash = connection.hgetall('channels:remembered:' + session_id)
+    assert (live_hash, (listed['client'], listed['name'], listed['topics'])) == (
+        remembered_hash, ('codex', 'peer-name', ['work/main']))

@@ -214,6 +214,8 @@ def owned_state(directory, session_id, target=None):
 def upgrade_state(state):
     """Read earlier state files in place. The single-delivery format left nothing unread before its pending ID;
     the batch format that has notified kept only the newest ID, so its whole range after the cursor stays undelivered."""
+    if not isinstance(state, dict):
+        raise ValueError('Invalid exchange state')
     pending = state.get('pending')
     batch = 'notified' in state
     state['pending'] = [pending] if isinstance(pending, str) else [] if pending is None else pending
@@ -348,30 +350,21 @@ def write_state_text(path, text):
         Path(temporary).unlink(missing_ok=True)
 
 
-def make_room(directory, session_id):
-    """At the topic limit, drop the oldest topic that is neither listening nor holding unconfirmed work.
-
-    Such a state only remembers a position, as publish leaves one; live topics and pending work always stay."""
+def evictable_topic(directory, session_id):
+    """Find the oldest idle topic that can be dropped at the topic limit, or None when room remains."""
     states = read_states(directory, session_id)
+    if len(states) < MAX_SESSION_TOPICS:
+        return None
     idle = sorted((state['deadline'], str(path)) for path, state in states
                   if state['deadline'] <= time.time() and not state['pending'])
-    if len(states) < MAX_SESSION_TOPICS:
-        return
     if not idle:
         raise SessionTopicLimit('session_topic_limit')
-    drop_idle(Path(idle[0][1]))
+    return Path(idle[0][1])
 
 
 def require_idle(state):
     if state is not None and (state['deadline'] > time.time() or state['pending']):
         raise SessionTopicLimit('session_topic_limit')
-
-
-def drop_idle(path):
-    """Check again under the topic's own lock, so a receive recording work there at that moment keeps it."""
-    with (contextlib.nullcontext() if path.name == 'exchange.json' else locked_state(path)):
-        require_idle(saved_state(path))
-        path.unlink(missing_ok=True)
 
 
 def topic_directory(directory, session_id, state):
@@ -384,26 +377,6 @@ def topic_directory(directory, session_id, state):
         raise ValueError('Exchange directory must not be a symlink')
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     return folder
-
-
-def topic_file(directory, session_id, state):
-    """The file of STATE's topic: the one already saved, or a new one once there is room for it."""
-    existing_path = owned_state(directory, session_id, state)
-    if existing_path is None:
-        make_room(directory, session_id)
-    return existing_path or session_directory(directory, session_id) / topic_name(state)
-
-
-@contextlib.contextmanager
-def topic_slot(directory, session_id, state):
-    """Hold the session lock and then the topic's own lock, and yield the topic file."""
-    folder = topic_directory(directory, session_id, state)
-    with contextlib.ExitStack() as locks:
-        locks.enter_context(locked_state(folder / 'exchange.json'))
-        path = topic_file(directory, session_id, state)
-        # The legacy single-topic file is guarded by the session lock already held.
-        locks.enter_context(contextlib.nullcontext() if path.name == 'exchange.json' else locked_state(path))
-        yield path
 
 
 def saved_state(path):
@@ -428,16 +401,90 @@ def save_opened(path, state, existing):
     return state
 
 
+def enter_topic_lock(locks, path):
+    """Guard PATH with its topic lock unless it is the legacy exchange.json already guarded by the session lock."""
+    if path.name != 'exchange.json':
+        locks.enter_context(locked_state(path))
+
+
+def lock_evictable(locks, directory, session_id):
+    evict = evictable_topic(directory, session_id)
+    if evict is None:
+        return None
+    enter_topic_lock(locks, evict)
+    require_idle(saved_state(evict))
+    return evict
+
+
+def acquire_topic_slot(locks, directory, session_id, state):
+    folder = topic_directory(directory, session_id, state)
+    locks.enter_context(locked_state(folder / 'exchange.json'))
+    existing_path = owned_state(directory, session_id, state)
+    if existing_path is None:
+        evict = lock_evictable(locks, directory, session_id)
+        path = folder / topic_name(state)
+        locks.enter_context(locked_state(path))
+        return path, evict, None
+    enter_topic_lock(locks, existing_path)
+    return existing_path, None, saved_state(existing_path)
+
+
+def checked_open_existing(existing, cursor):
+    if existing is None:
+        return None
+    refuse_live(existing)
+    if cursor is None:
+        return existing
+    movable(existing)
+    return {**existing, 'cursor': cursor, 'notified': cursor, 'delivered': cursor}
+
+
+def commit_topic_slot(path, state, existing, evict):
+    """Write the topic and drop any evicted idle slot; on eviction failure, remove the new file inside the locks."""
+    saved = save_opened(path, state, existing)
+    if evict is None:
+        return saved
+    try:
+        evict.unlink(missing_ok=True)
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
+    return saved
+
+
+@contextlib.contextmanager
+def locked_reuse_topic(directory, session_id, state):
+    """Validate room and lock the topic so callers commit membership before mutating topic files."""
+    result = {}
+    with contextlib.ExitStack() as locks:
+        path, evict, existing = acquire_topic_slot(locks, directory, session_id, state)
+        yield result
+        result['state'] = commit_topic_slot(path, state, existing, evict)
+
+
+@contextlib.contextmanager
+def locked_open_topic(directory, session_id, state, cursor=None):
+    """Validate room/openability and lock the topic so callers commit membership before mutating topic files."""
+    result = {}
+    with contextlib.ExitStack() as locks:
+        path, evict, existing = acquire_topic_slot(locks, directory, session_id, state)
+        existing = checked_open_existing(existing, cursor)
+        yield result
+        result['state'] = commit_topic_slot(path, state, existing, evict)
+
+
 def open_exchange(directory, session_id, state):
     """Open a topic for listening; one that is already listening is refused."""
-    with topic_slot(directory, session_id, state) as path:
-        return save_opened(path, state, refuse_live(saved_state(path)))
+    with locked_open_topic(directory, session_id, state) as result:
+        pass
+    return result['state']
 
 
 def reuse_exchange(directory, session_id, state):
     """Open a topic or keep listening on it; rejoining keeps the saved position."""
-    with topic_slot(directory, session_id, state) as path:
-        return save_opened(path, state, saved_state(path))
+    with locked_reuse_topic(directory, session_id, state) as result:
+        pass
+    return result['state']
 
 
 def close_exchange(directory, session_id, target):
@@ -478,13 +525,6 @@ def movable(state):
     if state['pending']:
         raise ValueError('session_pending_ack_required')
     return state
-
-
-def move_position(path, cursor):
-    """An explicit open cursor replaces the position saved earlier, for example by publish."""
-    with locked_state(path):
-        state = movable(read_state(path))
-        write_state(path, {**state, 'cursor': cursor, 'notified': cursor, 'delivered': cursor})
 
 
 def remember_position(directory, session_id, target, cursor):

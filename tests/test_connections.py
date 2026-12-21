@@ -191,9 +191,10 @@ def test_lease_remembers_the_session_in_the_same_transaction(session_storage):
     asyncio.run(persistence.lease_session('synthetic-session', 'waiting', 90, name='peer'))
     record = {'session_id': 'synthetic-session', 'state': 'waiting', 'ttl_seconds': 90, 'name': 'peer'}
     assert (storage.pipeline.call_args.kwargs, [call.args for call in transaction.expire.call_args_list],
-            [call.kwargs['mapping'] for call in transaction.hset.call_args_list]) == (
+            [call.kwargs['mapping'] for call in transaction.hset.call_args_list],
+            [(call.args, call.kwargs) for call in transaction.copy.call_args_list]) == (
         {'transaction': True}, [('channels:remembered:synthetic-session', 604800), ('channels:session:synthetic-session', 90)],
-        [record, record])
+        [record], [(('channels:remembered:synthetic-session', 'channels:session:synthetic-session'), {'replace': True})])
 
 
 @pytest.mark.parametrize('method,path', [('GET', '/channels/general/cursor'), ('GET', '/sessions'), ('POST', '/sessions')])

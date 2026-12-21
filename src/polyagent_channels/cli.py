@@ -135,13 +135,16 @@ def read_hook_input():
             continue
 
 
+DEFAULT_SERVICE_URL = 'http://127.0.0.1:18765'
+
+
 def command_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', help='Installation config.json; its URL applies unless --url is given, and its directory is the installation root. The installed wrapper passes it')
     parser.add_argument('--client', choices=tuple(SESSION_VARIABLES), help='Use this client adapter and its native session ID environment variable')
     parser.add_argument('--session-id', help='Name the session; required in a plain terminal for connect, publish, open, close, wait, ack and receive without --cursor. With neither --session-id nor --client, a required session is selected from exactly one native session variable')
     parser.add_argument('--project', type=Path, default=Path.cwd(), help='Project whose native hook binding is inspected; a subdirectory uses its installed parent; default %(default)s')
-    parser.add_argument('--url', default=os.getenv('CHANNEL_URL', 'http://127.0.0.1:18765'), help='Service address; CHANNEL_URL or default %(default)s')
+    parser.add_argument('--url', default=os.getenv('CHANNEL_URL', DEFAULT_SERVICE_URL), help='Service address; CHANNEL_URL or default %(default)s')
     parser.add_argument('--key-file', default=os.getenv('CHANNEL_KEY_FILE'), help="Shared key; CHANNEL_KEY_FILE or the installation root's .env/channel.key")
     parser.add_argument('--state-dir', default=os.getenv('CHANNEL_STATE_DIR'), help="Session state; CHANNEL_STATE_DIR or the installation root's state directory")
     commands = parser.add_subparsers(dest='command', required=True)
@@ -601,6 +604,13 @@ def remembered_topics(options):
     return membership.topics(*membership_owner(options))
 
 
+def confirmed_remembered_topics(options):
+    """Read committed project memberships under joined-topics.lock, releasing the lock before network I/O."""
+    root, project, client = membership_owner(options)
+    with membership.locked(root, project):
+        return membership.topics(root, project, client)
+
+
 def topic_options(options, label):
     channel, conversation = label.split('/')
     return argparse.Namespace(**{**vars(options), 'channel': channel, 'conversation_id': conversation,
@@ -612,8 +622,51 @@ def connect_topics(options, key):
         return {'topics': join_remembered_topics(options, key)}
     topic = topic_of(options)
     label = identity.topic_label(topic['channel'], topic['conversation_id'])
-    membership.remember(*membership_owner(options), label)
-    return {'topics': [ensure_topic(topic_options(options, label), key)]}
+    selected = topic_options(options, label)
+    cursor = receive_cursor(selected, key)
+    state = exchange.new_state(selected.session_id, {**topic, 'cursor': cursor}, selected.timeout)
+    return {'topics': [commit_reuse_topic(selected, state, label)]}
+
+
+def restore_saved(root, saved):
+    if saved[0]:
+        membership.restore_memberships(root, saved[1])
+
+
+@contextlib.contextmanager
+def membership_rollback(root):
+    saved = [False, None]
+    try:
+        yield saved
+    except (OSError, ValueError):
+        restore_saved(root, saved)
+        raise
+
+
+@contextlib.contextmanager
+def membership_lock_for_add(owner, label):
+    """Acquire joined-topics.lock; if a read-only root refuses the lock file, still report a full list accurately."""
+    with contextlib.ExitStack() as locks:
+        try:
+            locks.enter_context(membership.locked(owner[0], owner[1]))
+        except OSError:
+            membership.require_room(*owner, label)
+            raise
+        yield
+
+
+def commit_reuse_topic(options, state, label):
+    owner = membership_owner(options)
+    with membership_lock_for_add(owner, label):
+        membership.require_room(*owner, label)
+        return save_reused_topic(options, state, owner, label)
+
+
+def save_reused_topic(options, state, owner, label):
+    with membership_rollback(owner[0]) as saved, exchange.locked_reuse_topic(
+            options.state_dir, options.session_id, state) as result:
+        saved[:] = membership.save_added(*owner, label)
+    return result['state']
 
 
 def join_remembered_topics(options, key):
@@ -621,18 +674,25 @@ def join_remembered_topics(options, key):
 
 
 def remembered_topic_options(options):
-    labels = remembered_topics(options)
+    labels = confirmed_remembered_topics(options)
     close_left_topics(options, labels)
     if labels is None:
         labels = [membership.DEFAULT_TOPIC]
     return [topic_options(options, label) for label in labels]
 
 
+def cycle_key(options, key):
+    if key is not None:
+        return key
+    return read_secret(options.key_file)
+
+
 def join_missing_topics(options, key):
-    labels = remembered_topics(options)
+    labels = confirmed_remembered_topics(options)
     close_left_topics(options, labels)
     for label in labels or []:
-        join_missing_topic(topic_options(options, label), key)
+        key = join_missing_topic(topic_options(options, label), key)
+    return key
 
 
 def close_left_topics(options, labels):
@@ -643,13 +703,16 @@ def close_left_topics(options, labels):
 
 
 def close_left_topic(options, path):
-    with exchange.locked_state(path):
+    root, project, _ = membership_owner(options)
+    with membership.locked(root, project), exchange.locked_state(path):
         exchange.close_unremembered_topic(path, remembered_topics(options))
 
 
 def join_missing_topic(options, key):
     if exchange.owned_state(options.state_dir, options.session_id, topic_of(options)) is None:
+        key = cycle_key(options, key)
         join_receiver_topic(options, key)
+    return key
 
 
 def join_receiver_topic(options, key):
@@ -680,9 +743,8 @@ def binding_diagnostics(options):
     binding = hook_binding_status(root, project, adapter)
     install = shlex.join(['python3', str(root / 'harness.pyz'), 'install', '--target', str(root),
                           '--url', options.url, '--client', adapter, '--project', str(project)])
-    uninstall = shlex.join(['python3', str(root / 'harness.pyz'), 'uninstall', '--target', str(root), '--project', str(project)])
-    if adapter == 'agy':
-        uninstall += ' --client agy'
+    uninstall = shlex.join(['python3', str(root / 'harness.pyz'), 'uninstall', '--target', str(root),
+                            '--project', str(project), '--client', adapter])
     available = (root / 'harness.pyz').is_file()
     return {'hook_binding': binding, 'install_command': install if available else None,
             'uninstall_command': uninstall if available and binding['status'] != 'hook_missing' else None,
@@ -708,10 +770,15 @@ def missing_binding_action(options, result, binding):
 def last_callback(options):
     """Return this session's last receiver observation, or None when none was recorded."""
     diagnostic = exchange.session_directory(options.state_dir, options.session_id) / 'last-hook.json'
-    if not diagnostic.exists() or diagnostic.is_symlink():
+    if diagnostic.is_symlink() or not diagnostic.is_file():
         return None
-    callback = json.loads(diagnostic.read_text())
-    return callback if callback.get('session_id') == options.session_id else None
+    try:
+        callback = json.loads(diagnostic.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(callback, dict) or callback.get('session_id') != options.session_id:
+        return None
+    return callback
 
 
 def observation_age(callback):
@@ -847,7 +914,7 @@ def agy_receiver_snapshot(options):
     directory = agy_session_directory(options)
     lock = directory / 'receiver.lock'
     if not lock.is_file():
-        return False, None, safe_callback(options)
+        return False, None, last_callback(options)
     with directory_lock(directory, fcntl.LOCK_EX):
         return probe_agy_receiver(directory, options)
 
@@ -855,7 +922,7 @@ def agy_receiver_snapshot(options):
 def probe_agy_receiver(directory, options):
     with exchange.receiver_slot(directory) as free:
         running = not free
-    callback = safe_callback(options)
+    callback = last_callback(options)
     if not running:
         return False, None, callback
     return True, verified_agy_owner(directory, callback), callback
@@ -865,16 +932,6 @@ def verified_agy_owner(directory, callback):
     if not exchange.owner_lock_held(directory):
         return None
     return callback_owner(callback)
-
-
-def safe_callback(options):
-    try:
-        callback = last_callback(options)
-    except (OSError, ValueError, TypeError, AttributeError):
-        return None
-    if isinstance(callback, dict):
-        return callback
-    return None
 
 
 def callback_owner(callback):
@@ -947,7 +1004,7 @@ def enter_or_read_agy_slot(lifetime, options, owner):
         acquire_agy_owner_lock(lifetime, directory)
         record_agy_owner(options, owner)
         return True, None
-    return False, verified_agy_owner(directory, safe_callback(options))
+    return False, verified_agy_owner(directory, last_callback(options))
 
 
 def acquire_agy_owner_lock(lifetime, directory):
@@ -1252,17 +1309,43 @@ def renew_live_topics(options):
 
 
 def watch_once(options, key):
-    join_missing_topics(options, key)
-    live, known = live_topic_paths(options)
-    if not live and known:
-        record_hook(options, 'expired')
-        return [], False
+    key = join_missing_topics(options, key)
+    live, _ = live_topic_paths(options)
     if not live:
-        record_hook(options, 'absent')
+        live = confirmed_live_or_idle(options)
+    if not live:
         return [], False
+    key = cycle_key(options, key)
     announce_presence(options, key, 'waiting', LIVE_LEASE_SECONDS)
     record_hook(options, waiting_hook_state(options))
     return asyncio.run(poll_live_topics(options, key, live)), True
+
+
+def confirmed_live_or_idle(options):
+    """Commit idle exit and release the receiver slot inside the session lock so a concurrent connect either revives this watch or finds the slot free."""
+    folder = ensure_session_directory(options)
+    with exchange.locked_state(folder / 'exchange.json'):
+        live, known = live_topic_paths(options)
+        if live:
+            return live
+        write_record(options, {'state': idle_hook_state(known)})
+        release_receiver_slot(options)
+        return []
+
+
+def release_receiver_slot(options):
+    slot = getattr(options, 'slot_stack', None)
+    if slot is None:
+        return
+    options.slot_stack = None
+    options.slot_released = True
+    slot.close()
+
+
+def idle_hook_state(known):
+    if known:
+        return 'expired'
+    return 'absent'
 
 
 def waiting_hook_state(options):
@@ -1299,11 +1382,11 @@ def watch_cycle(options, topics, outages):
         follow_configured_url(options)
         key = topics.prepare(options)
         notices, listening = watch_once(options, key)
+        if not listening:
+            return 0
         outages.resolved(options)
     except RECEIVER_CYCLE_ERRORS as failure:
         return outages.recover(options, failure)
-    if not listening:
-        return 0
     if hand_off_notices(options, key, notices):
         return RECEIVER_WAKE_EXIT
     return None
@@ -1346,7 +1429,7 @@ class ReceiverOutages:
 
 def active_cycle_key(options):
     live, _ = live_topic_paths(options)
-    if live or remembered_topics(options):
+    if live or confirmed_remembered_topics(options):
         return read_secret(options.key_file)
     return None
 
@@ -1405,8 +1488,11 @@ def record_told(options, outage):
 def end_outage(options):
     """A completed cycle ends an outage silently; a later one is counted and told anew."""
     callback = last_callback(options)
-    if callback and 'outage' in callback:
-        write_record(options, {'state': callback['state']})
+    if not callback or 'outage' not in callback:
+        return
+    state = callback.get('state')
+    if isinstance(state, str):
+        write_record(options, {'state': state})
 
 
 def recorded_outage(options):
@@ -1429,7 +1515,7 @@ def follow_configured_url(options):
 def record_handoff(options, key):
     """Presence is advisory; a failed announcement must not prevent the notification exit."""
     with contextlib.suppress(httpx.HTTPError, ValueError, OSError):
-        announce_presence(options, key, 'active', ACTIVE_LEASE_SECONDS)
+        announce_presence(options, cycle_key(options, key), 'active', ACTIVE_LEASE_SECONDS)
     record_hook(options, 'notified')
 
 
@@ -1439,31 +1525,44 @@ def receiver_slot(options, directory, owner=None):
     return exchange.receiver_slot(directory, slot_wait(options))
 
 
+def prepare_receiver_directory(options):
+    directory = exchange.session_directory(options.state_dir, options.session_id)
+    if directory.is_symlink() or Path(options.state_dir).is_symlink():
+        raise ValueError('session_state_invalid')
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return directory
+
+
 def run_receiver(options, join_default=False, redeliver=False):
     # For watch the owner is the parent at start; after the parent dies os.getppid() names another live process.
     owner = receiver_owner(options)
     if options.client == 'agy':
         require_agy_owner(owner)
-    directory = exchange.session_directory(options.state_dir, options.session_id)
-    if directory.is_symlink() or Path(options.state_dir).is_symlink():
-        raise ValueError('session_state_invalid')
+    directory = prepare_receiver_directory(options)
     signal.signal(signal.SIGTERM, lambda *ignored: sys.exit(0))
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     # Non-agy starts renew open topics before slot checks; agy defers renewal until it owns the slot.
     renew_before_slot(options)
-    with receiver_slot(options, directory, owner) as sole_receiver:
-        if not sole_receiver:
-            return 0
-        renew_after_slot(options)
-        if redeliver:
-            exchange.redeliver_unconfirmed(options.state_dir, options.session_id)
-        status = watch_until_window_ends(options, join_default, owner)
-    if status == 0 and binding_removed(options):
-        announce_closed(options)
-    if status == 0 and options.config and not Path(options.config).exists():
-        from polyagent_channels.setup import finish_removal
-        finish_removal(installation_root(options))
-    return status
+    try:
+        with contextlib.ExitStack() as slot:
+            if not slot.enter_context(receiver_slot(options, directory, owner)):
+                return 0
+            options.slot_stack = slot
+            renew_after_slot(options)
+            if redeliver:
+                exchange.redeliver_unconfirmed(options.state_dir, options.session_id)
+            status = watch_until_window_ends(options, join_default, owner)
+        if status == 0 and not getattr(options, 'slot_released', False) and binding_removed(options):
+            announce_closed(options)
+        return status
+    finally:
+        finish_removed_installation(options)
+
+
+def finish_removed_installation(options):
+    if not options.config or Path(options.config).exists():
+        return
+    from polyagent_channels.setup import finish_removal_waiting
+    finish_removal_waiting(installation_root(options))
 
 
 def renew_before_slot(options):
@@ -1482,9 +1581,10 @@ def watch_until_window_ends(options, join_default, owner):
     try:
         status = watch_cycles(options, join_default, owner)
     except SystemExit:
-        announce_window_closed(options, owner)
+        if not getattr(options, 'slot_released', False):
+            announce_window_closed(options, owner)
         raise
-    if status == 0 and not owner_alive(owner):
+    if status == 0 and not getattr(options, 'slot_released', False) and not owner_alive(owner):
         announce_window_closed(options, owner)
     return status
 
@@ -1503,19 +1603,32 @@ def announce_closed(options):
         announce_presence(options, read_secret(options.key_file), 'closed', CLOSED_LEASE_SECONDS, timeout=CLOSED_TIMEOUT_SECONDS)
 
 
-def open_topic(options, target):
-    """Open reception; an explicit --cursor also moves a position saved earlier, for example by publish."""
-    path = exchange.owned_state(options.state_dir, options.session_id, target)
-    if path is not None and options.cursor is not None:
-        exchange.move_position(path, options.cursor)
+def open_exchange_command(options, target):
+    label = identity.topic_label(target['channel'], target['conversation_id'])
     state = exchange.new_state(options.session_id, target, options.timeout)
-    return exchange.open_exchange(options.state_dir, options.session_id, state)
+    opened = commit_open_topic(options, state, label)
+    print(json.dumps({'type': 'open', **opened, **reception_status(options)}))
+    return 0
+
+
+def commit_open_topic(options, state, label):
+    owner = membership_owner(options)
+    with membership_lock_for_add(owner, label):
+        membership.require_room(*owner, label)
+        return save_opened_topic(options, state, owner, label)
+
+
+def save_opened_topic(options, state, owner, label):
+    with membership_rollback(owner[0]) as saved, exchange.locked_open_topic(
+            options.state_dir, options.session_id, state, options.cursor) as result:
+        saved[:] = membership.save_added(*owner, label)
+    return result['state']
 
 
 def close_topic(options, target):
     path = exchange.owned_state(options.state_dir, options.session_id, target)
     label = identity.topic_label(target['channel'], target['conversation_id'])
-    if path is None and label not in (remembered_topics(options) or []):
+    if path is None and label not in (confirmed_remembered_topics(options) or []):
         raise exchange.ExchangeMismatch()
     if path is not None:
         exchange.close_state(path, target)
@@ -1546,10 +1659,7 @@ async def run_exchange(options, key):
                 target['cursor'] = response.json()['cursor']
             exchange.validate_cursor(target['cursor'])
     if options.command == 'open':
-        membership.remember(*membership_owner(options), identity.topic_label(target['channel'], target['conversation_id']))
-        state = open_topic(options, target)
-        print(json.dumps({'type': 'open', **state, **reception_status(options)}))
-        return 0
+        return open_exchange_command(options, target)
     close_topic(options, target)
     live = bool(live_topic_paths(options)[0])
     announce_presence(options, key, 'connected' if live else 'closed', LIVE_LEASE_SECONDS if live else CLOSED_LEASE_SECONDS)
@@ -1562,13 +1672,18 @@ def record_hook(options, state):
     write_record(options, {'state': state, **recorded_outage(options)})
 
 
-def write_record(options, details):
-    if not options.session_id:
-        return
+def ensure_session_directory(options):
     directory = exchange.session_directory(options.state_dir, options.session_id)
     if directory.is_symlink() or Path(options.state_dir).is_symlink():
         raise ValueError('state_invalid')
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return directory
+
+
+def write_record(options, details):
+    if not options.session_id:
+        return
+    directory = ensure_session_directory(options)
     diagnostic = directory / 'last-hook.json'
     if diagnostic.is_symlink():
         raise ValueError('state_invalid')

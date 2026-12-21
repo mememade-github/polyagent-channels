@@ -1052,7 +1052,7 @@ def receiver_during_removal(session, monkeypatch, removed):
     finished = []
     monkeypatch.setattr(cli.os, 'getppid', cli.os.getpid)
     monkeypatch.setattr(cli.signal, 'signal', lambda *arguments: None)
-    monkeypatch.setattr(setup, 'finish_removal', lambda root: finished.append(root))
+    monkeypatch.setattr(setup, 'finish_removal_waiting', lambda root: finished.append(root))
 
     def watch_until_removed(options, join_default, owner):
         for name in removed:
@@ -1245,8 +1245,8 @@ def test_status_offers_the_removal_command_only_when_something_is_installed(conn
     installed = session.invoke('status')['uninstall_command']
     manifest = session.root / 'install-manifest.json'
     manifest.write_text(json.dumps({'version': 1, 'files': {}, 'hooks': []}))
-    assert (shlex.split(installed)[2:] == ['uninstall', '--target', str(session.root), '--project', str(session.root)]
-            and session.invoke('status')['uninstall_command'] is None)
+    assert (shlex.split(installed)[2:], session.invoke('status')['uninstall_command']) == (
+        ['uninstall', '--target', str(session.root), '--project', str(session.root), '--client', 'codex'], None)
 
 
 def test_unobserved_receiver_does_not_order_a_restart(connection_client):
@@ -1792,14 +1792,17 @@ def test_listening_topics_keep_their_slots(connection_client):
         connection_client.invoke('connect', '--conversation-id', 'new')
 
 
-def test_topic_that_gained_unconfirmed_work_is_not_replaced(tmp_path):
+def test_topic_that_gained_unconfirmed_work_is_not_replaced(tmp_path, monkeypatch):
     target = {'channel': 'general', 'conversation_id': 'main', 'cursor': '1-0'}
     state = {**exchange.new_state('native-self', target, 60), 'deadline': 1.0}
     exchange.open_exchange(tmp_path, 'native-self', state)
     path = exchange.owned_state(tmp_path, 'native-self')
     exchange.write_state(path, {**state, 'pending': ['2-0']})  # recorded after the replacement candidates were read
+    monkeypatch.setattr(exchange, 'evictable_topic', lambda *_args: path)
+    incoming = exchange.new_state('native-self', {'channel': 'work', 'conversation_id': 'main', 'cursor': '0-0'}, 60)
     with pytest.raises(ValueError, match='session_topic_limit'):
-        exchange.drop_idle(path)
+        exchange.open_exchange(tmp_path, 'native-self', incoming)
+    assert exchange.read_state(path)['pending'] == ['2-0']
 
 
 def test_read_of_a_topic_replaced_meanwhile_names_the_cause(tmp_path):
@@ -2089,3 +2092,177 @@ def test_session_context_opens_no_connection(monkeypatch, capsys):
     with pytest.raises(SystemExit) as ended:
         cli.main()
     assert (ended.value.code, capsys.readouterr()) == (0, (stdio_tools.session_context(None) + '\n', ''))
+
+
+@pytest.mark.parametrize('payload', [b'[]', b'{corrupt', b'"text"', b'123'])
+def test_corrupt_or_non_dict_last_hook_does_not_crash_commands(connection_client, payload):
+    session = connection_client
+    diagnostic = exchange.session_directory(session.directory, 'native-self') / 'last-hook.json'
+    diagnostic.parent.mkdir(parents=True, exist_ok=True)
+    diagnostic.write_bytes(payload)
+    before_open_status = session.invoke('status')
+    opened = session.invoke('open')
+    after_open_status = session.invoke('status')
+    published = session.invoke('publish', '--text', 'hello')
+    connected = session.invoke('connect')
+    received = session.invoke('receive', '--timeout', '0')
+    selected = member_options(session, 'native-self')
+    outage = cli.recorded_outage(selected)
+    cli.end_outage(selected)
+    assert (before_open_status['reception'], after_open_status['reception'], published['reception'],
+            session.messages[-1]['text'], opened['type'], connected['type'], received['messages'],
+            outage, diagnostic.read_bytes()) == (
+        'not_open', 'hook_unobserved', 'hook_unobserved', 'hello', 'open', 'connected', [], {}, payload)
+
+
+def test_end_outage_ignores_partial_callback_without_state(connection_client):
+    session = connection_client
+    diagnostic = exchange.session_directory(session.directory, 'native-self') / 'last-hook.json'
+    diagnostic.parent.mkdir(parents=True, exist_ok=True)
+    partial = json.dumps({'session_id': 'native-self', 'outage': {'since': 1.0, 'told': False, 'cause': 'x'}})
+    diagnostic.write_text(partial)
+    selected = member_options(session, 'native-self')
+    cli.end_outage(selected)
+    assert diagnostic.read_text() == partial
+
+
+def fill_topics(session, count=16):
+    session.invoke('connect', 'general')
+    for number in range(count - 1):
+        session.invoke('connect', f'room-{number}')
+
+
+def joined_snapshot(root):
+    path = root / 'joined-topics.json'
+    return path.read_bytes() if path.exists() else None
+
+
+def test_failed_connect_on_cursor_error_leaves_joined_topics_and_state_unchanged(connection_client):
+    session = connection_client
+    session.invoke('connect', 'general')
+    before_joined = joined_snapshot(session.root)
+    before_states = {path: path.read_bytes() for path in exchange.list_states(session.directory, 'native-self')}
+    session.on_snapshot.append(lambda: (_ for _ in ()).throw(httpx.HTTPStatusError(
+        '503', request=httpx.Request('GET', 'http://synthetic/channels/work/cursor'), response=httpx.Response(503))))
+    with pytest.raises(httpx.HTTPStatusError):
+        session.invoke('connect', 'work')
+    after_states = {path: path.read_bytes() for path in exchange.list_states(session.directory, 'native-self')}
+    assert (joined_snapshot(session.root), after_states) == (before_joined, before_states)
+
+
+def test_failed_connect_at_topic_limit_leaves_joined_topics_and_state_unchanged(connection_client):
+    session = connection_client
+    fill_topics(session)
+    before_joined = joined_snapshot(session.root)
+    before_states = {path: path.read_bytes() for path in exchange.list_states(session.directory, 'native-self')}
+    with pytest.raises(ValueError, match='session_topic_limit'):
+        session.invoke('connect', 'work')
+    after_states = {path: path.read_bytes() for path in exchange.list_states(session.directory, 'native-self')}
+    assert (joined_snapshot(session.root), after_states) == (before_joined, before_states)
+
+
+def test_failed_connect_on_session_topic_limit_leaves_joined_topics_unchanged(connection_client):
+    session = connection_client
+    fill_topics(session, count=15)
+    before_joined = joined_snapshot(session.root)
+    session.invoke('publish', 'extra', '--text', 'hello')
+    path = exchange.owned_state(session.directory, 'native-self', {'channel': 'extra', 'conversation_id': 'main'})
+    exchange.settle_read(path, '3-0', ['3-0'])
+    with pytest.raises(ValueError, match='session_topic_limit'):
+        session.invoke('connect', 'work')
+    assert joined_snapshot(session.root) == before_joined
+
+
+@pytest.mark.parametrize('failure_case', ['live', 'pending'])
+def test_failed_open_with_cursor_leaves_joined_topics_and_saved_position_unchanged(connection_client, failure_case):
+    session = connection_client
+    session.invoke('publish', 'work', '--text', 'hello')
+    before_joined = joined_snapshot(session.root)
+    path = exchange.owned_state(session.directory, 'native-self', {'channel': 'work', 'conversation_id': 'main'})
+    prepare_open_failure(path, failure_case)
+    before_state = exchange.read_state(path)
+    with pytest.raises(ValueError):
+        session.invoke('open', 'work', '--cursor', '0-0')
+    assert (joined_snapshot(session.root), exchange.read_state(path)) == (before_joined, before_state)
+
+
+def test_failed_open_topic_invalid_timeout_leaves_saved_position_unchanged(connection_client):
+    session = connection_client
+    session.invoke('publish', 'work', '--text', 'hello')
+    path = exchange.owned_state(session.directory, 'native-self', {'channel': 'work', 'conversation_id': 'main'})
+    before_state = exchange.read_state(path)
+    selected = options('--config', str(session.root / 'config.json'), '--client', 'codex',
+                       '--session-id', 'native-self', 'open', 'work', '--cursor', '0-0')
+    selected.timeout = 0
+    with pytest.raises(ValueError, match='Timeout must be between'):
+        cli.open_exchange_command(selected, {'channel': 'work', 'conversation_id': 'main', 'cursor': '0-0'})
+    assert exchange.read_state(path) == before_state
+
+
+def prepare_open_failure(path, failure_case):
+    if failure_case == 'live':
+        exchange.write_state(path, {**exchange.read_state(path), 'deadline': time.time() + 600})
+    if failure_case == 'pending':
+        exchange.settle_read(path, '3-0', ['3-0'])
+
+
+def test_failed_open_at_topic_limit_leaves_joined_topics_and_state_unchanged(connection_client):
+    session = connection_client
+    fill_topics(session)
+    before_joined = joined_snapshot(session.root)
+    before_states = {path: path.read_bytes() for path in exchange.list_states(session.directory, 'native-self')}
+    with pytest.raises(ValueError, match='session_topic_limit'):
+        session.invoke('open', 'work', '--cursor', '0-0')
+    after_states = {path: path.read_bytes() for path in exchange.list_states(session.directory, 'native-self')}
+    assert (joined_snapshot(session.root), after_states) == (before_joined, before_states)
+
+
+def fill_inactive_positions(session):
+    for number in range(exchange.MAX_SESSION_TOPICS):
+        target = {'channel': f'send-{number}', 'conversation_id': 'main', 'cursor': f'{number + 1}-0'}
+        state = {**exchange.new_state('native-self', target, 60), 'deadline': 1.0 + number}
+        exchange.open_exchange(session.directory, 'native-self', state)
+
+
+@pytest.mark.parametrize('command', [['connect', 'work'], ['open', 'work', '--cursor', '0-0']])
+def test_failed_eviction_unlink_removes_new_topic_and_keeps_topic_limit(connection_client, monkeypatch, command):
+    session = connection_client
+    fill_inactive_positions(session)
+    before_joined = joined_snapshot(session.root)
+    before_states = {path: path.read_bytes() for path in exchange.list_states(session.directory, 'native-self')}
+    evict_path = exchange.owned_state(session.directory, 'native-self', {'channel': 'send-0', 'conversation_id': 'main'})
+    original_unlink = Path.unlink
+
+    def fail_evict_unlink(self, *args, **kwargs):
+        if self == evict_path:
+            raise PermissionError('evict denied')
+        return original_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'unlink', fail_evict_unlink)
+    with pytest.raises(PermissionError, match='evict denied'):
+        session.invoke(*command)
+    after_states = {path: path.read_bytes() for path in exchange.list_states(session.directory, 'native-self')}
+    assert (joined_snapshot(session.root), len(after_states), after_states) == (
+        before_joined, exchange.MAX_SESSION_TOPICS, before_states)
+
+
+def test_failed_eviction_rollback_surfaces_rollback_error(connection_client, monkeypatch):
+    session = connection_client
+    fill_inactive_positions(session)
+    before_joined = joined_snapshot(session.root)
+    evict_path = exchange.owned_state(session.directory, 'native-self', {'channel': 'send-0', 'conversation_id': 'main'})
+    new_path = exchange.session_directory(session.directory, 'native-self') / exchange.topic_name(
+        {'channel': 'work', 'conversation_id': 'main'})
+    original_unlink = Path.unlink
+
+    def fail_both_unlinks(self, *args, **kwargs):
+        if self == evict_path:
+            raise PermissionError('evict denied')
+        if self == new_path:
+            raise OSError('rollback denied')
+        return original_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'unlink', fail_both_unlinks)
+    with pytest.raises(OSError, match='rollback denied') as caught:
+        session.invoke('connect', 'work')
+    assert (isinstance(caught.value.__context__, PermissionError), joined_snapshot(session.root)) == (True, before_joined)

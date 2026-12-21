@@ -1,4 +1,5 @@
 """Named channel tools for one client session, served over stdio on top of the installed CLI."""
+import argparse
 import atexit
 import json
 import os
@@ -213,6 +214,9 @@ class InvalidParams(ValueError):
     """The JSON-RPC params member is not an object."""
 
 
+REPORT_OBSERVED = object()
+
+
 class Receivers:
     """Codex has no native background event, so this adapter keeps one receiver per thread it has seen."""
 
@@ -220,32 +224,111 @@ class Receivers:
         self.processes = {}
 
     def ensure(self, options, session, prefix):
-        process = self.processes.get(session)
-        if process is None:
+        if session not in self.processes:
             # Only the first sight of a thread joins its topics and replays unconfirmed work.
             subprocess.run([*prefix, 'connect'], stdin=subprocess.DEVNULL, capture_output=True,
                            timeout=CLI_TIMEOUT_SECONDS)
+        self.ensure_after_connect(options, session, prefix)
+
+    def ensure_after_connect(self, options, session, prefix):
+        entry = self.processes.get(session)
+        if entry is None:
             self.start_watch(options, session, [*prefix, 'watch', '--redeliver'])
             return
-        if process.poll() is not None:
+        if self.needs_restart(options, session, entry):
             self.start_watch(options, session, [*prefix, 'watch'])
 
+    def needs_restart(self, options, session, entry):
+        process, before_start = entry
+        if process.poll() is not None:
+            return True
+        if self.awaiting_first_report(options, session, process, before_start):
+            return False
+        return slot_is_free(lock_path(options, session))
+
+    def awaiting_first_report(self, options, session, process, before_start):
+        if before_start is REPORT_OBSERVED:
+            return False
+        report = report_path(options, session)
+        if report is not None and not report_ready(report, before_start, process):
+            return True
+        self.processes[session] = (process, REPORT_OBSERVED)
+        return False
+
     def start_watch(self, options, session, watch):
+        report = report_path(options, session)
+        previous = report_stamp(report)
         discard = subprocess.DEVNULL
         process = subprocess.Popen(watch, stdin=discard, stdout=discard, stderr=discard)
-        self.processes[session] = process
-        wait_for_first_report(options, session)
+        wait_for_first_report(options, session, previous, process)
+        recorded = REPORT_OBSERVED
+        if report is not None and not report_ready(report, previous, process):
+            recorded = previous
+        self.processes[session] = (process, recorded)
 
     def stop(self):
-        for process in self.processes.values():
+        for process, _ in self.processes.values():
             process.terminate()
 
 
-def wait_for_first_report(options, session):
+def session_directory(options, session):
+    state_dir = getattr(options, 'state_dir', None)
+    if state_dir is None:
+        return None
+    return exchange.session_directory(state_dir, session)
+
+
+def report_path(options, session):
+    directory = session_directory(options, session)
+    if directory is None:
+        return None
+    return directory / 'last-hook.json'
+
+
+def lock_path(options, session):
+    directory = session_directory(options, session)
+    if directory is None:
+        return None
+    return directory / 'receiver.lock'
+
+
+def report_stamp(report):
+    if report is None or report.is_symlink() or not report.is_file():
+        return None
+    try:
+        details = report.stat()
+    except OSError:
+        return None
+    return details.st_ino, details.st_mtime_ns
+
+
+def slot_is_free(lock):
+    if lock is None or lock.is_symlink() or not lock.is_file():
+        return False
+    try:
+        descriptor = exchange.free_slot(lock)
+    except (OSError, ValueError):
+        return False
+    if descriptor is None:
+        return False
+    os.close(descriptor)
+    return True
+
+
+def report_ready(report, previous, process):
+    current = report_stamp(report)
+    if current is not None and current != previous:
+        return True
+    return process is not None and process.poll() is not None
+
+
+def wait_for_first_report(options, session, previous=None, process=None):
     """Let this tool call's result say that the session is listening instead of racing the receiver's start."""
-    report = exchange.session_directory(options.state_dir, session) / 'last-hook.json'
+    report = report_path(options, session)
+    if report is None:
+        return
     deadline = time.monotonic() + RECEIVER_START_SECONDS
-    while not report.exists() and time.monotonic() < deadline:
+    while not report_ready(report, previous, process) and time.monotonic() < deadline:
         time.sleep(.1)
 
 
@@ -302,15 +385,61 @@ def call(options, params, receivers):
     if not archive.is_file():
         return {'content': [{'type': 'text', 'text': REMOVED_NOTICE}], 'isError': True}
     try:
-        command, text = cli_arguments(name, values)
-        prefix = session_command(options, params, receivers)
-        completed = run_cli(options, [*prefix, *command], text)
+        completed = run_tool(options, params, receivers, name, values)
     except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as error:
         return tool_error(type(error).__name__)
     return tool_result(completed)
 
 
-def session_command(options, params, receivers):
+def run_tool(options, params, receivers, name, values):
+    command, text = cli_arguments(name, values)
+    session, prefix = session_prefix(options, params)
+    if options.client == 'codex' and name != 'connect':
+        receivers.ensure(options, session, prefix)
+    completed = run_cli(options, [*prefix, *command], text)
+    if options.client == 'codex' and name == 'connect' and completed.returncode == 0:
+        receivers.ensure_after_connect(options, session, prefix)
+        return refreshed_connect_output(options, session, completed)
+    return completed
+
+
+def refreshed_connect_output(options, session, completed):
+    payload = connected_payload(completed.stdout)
+    if payload is None:
+        return completed
+    status = local_reception_status(options, session)
+    if status is None:
+        return completed
+    return subprocess.CompletedProcess(completed.args, completed.returncode,
+                                       stdout=json.dumps({**payload, **status}) + '\n', stderr=completed.stderr)
+
+
+def connected_payload(stdout):
+    try:
+        payload = json.loads(stdout)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict) or payload.get('type') != 'connected':
+        return None
+    return payload
+
+
+def local_reception_status(options, session):
+    from polyagent_channels import cli
+    from polyagent_channels.client_config import apply_config
+
+    try:
+        parsed = argparse.Namespace(
+            config=options.config, client=options.client, session_id=session, project=Path.cwd(),
+            url=os.getenv('CHANNEL_URL', cli.DEFAULT_SERVICE_URL), key_file=os.getenv('CHANNEL_KEY_FILE'),
+            state_dir=os.getenv('CHANNEL_STATE_DIR'), command='status')
+        apply_config(parsed, ())
+        return cli.reception_status(parsed)
+    except Exception:  # noqa: BLE001 - best-effort local refresh must not fail a succeeded connect
+        return None
+
+
+def session_prefix(options, params):
     select_session = SESSIONS[options.client]
     selected = select_session(options, params)
     session = exchange.validate_session_id(selected)
@@ -318,9 +447,7 @@ def session_command(options, params, receivers):
         raise ValueError('session_invalid')
     prefix = [sys.executable, sys.argv[0], '--config', options.config, '--client', options.client,
               '--session-id', session, '--project', str(Path.cwd())]
-    if options.client == 'codex':
-        receivers.ensure(options, session, prefix)
-    return prefix
+    return session, prefix
 
 
 def run_cli(options, command, text):

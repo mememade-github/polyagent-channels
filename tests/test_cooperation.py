@@ -12,6 +12,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from pathlib import Path
 from threading import Barrier, Event
 from unittest.mock import patch
 
@@ -2204,3 +2205,1090 @@ def test_uninstall_during_retry_does_not_retry_or_mark_notified(tmp_path, monkey
     _, _, attempts, _ = retry_codex_queue(tmp_path, monkeypatch, notices, remove_binding)
     state = exchange.read_state(notices[0]['path'])
     assert (len(attempts), state['notified']) == (1, '0-0')
+
+
+def make_synthetic_codex_server(peer_messages, peer_event):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlsplit
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def send_json(self, code, payload):
+            body = json.dumps(payload).encode('utf-8')
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            parsed = urlsplit(self.path)
+            if parsed.path == '/status':
+                self.send_json(200, {'status': 'ready'})
+                return
+            if parsed.path.endswith('/cursor'):
+                self.send_json(200, {'cursor': '0-0', 'time_ms': 1000})
+                return
+            params = parse_qs(parsed.query)
+            cursor = params.get('cursor', ['0-0'])[0]
+            if parsed.path == '/channels/work/messages' and cursor == '0-0':
+                peer_event.wait(timeout=0.3)
+            rows = list(peer_messages) if parsed.path == '/channels/work/messages' and cursor == '0-0' else []
+            self.send_json(200, {'messages': rows, 'cursor': rows[-1]['id'] if rows else cursor})
+
+        def do_POST(self):
+            length = int(self.headers.get('Content-Length', '0'))
+            self.rfile.read(length)
+            self.send_json(200, {'session_id': 'thread-e2e', 'state': 'waiting'})
+
+    return ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+
+
+def prepare_codex_mcp_env(tmp_path, monkeypatch, url):
+    from polyagent_channels import membership, setup
+
+    root = tmp_path / 'root'
+    project = tmp_path / 'project'
+    project.mkdir()
+    secret_dir = root / '.env'
+    secret_dir.mkdir(parents=True, mode=0o700)
+    (secret_dir / 'channel.key').write_text('synthetic-key')
+    (secret_dir / 'channel.key').chmod(0o600)
+    (root / 'config.json').write_text(json.dumps({'url': url}))
+    runner = root / 'harness.pyz'
+    source_root = os.path.dirname(os.path.dirname(os.path.abspath(cli.__file__)))
+    runner.write_text(f'import sys\nsys.path.insert(0, {source_root!r})\nfrom polyagent_channels import cli\ncli.main()\n')
+    wrapper = root / 'bin/channels'
+    wrapper.parent.mkdir()
+    wrapper.write_bytes(setup.wrapper_content(Path(sys.executable), root))
+    binding = setup.native_binding(project, 'codex')
+    binding.parent.mkdir()
+    binding.write_text(setup.CODEX_SETTING + setup.codex_block(wrapper))
+    (root / 'install-manifest.json').write_text(json.dumps({
+        'version': 1, 'files': {}, 'hooks': [setup.binding_record(root, project, 'codex')],
+    }))
+    membership.save_topics(root, {str(setup.canonical_path(project)): {'codex': []}})
+    fake_bin = tmp_path / 'bin'
+    fake_bin.mkdir()
+    queued = tmp_path / 'queued.jsonl'
+    fake_codex = fake_bin / 'codex'
+    fake_codex.write_text(f'#!{sys.executable}\nimport json, sys\nopen({str(queued)!r}, "a").write(json.dumps(sys.argv[1:]) + "\\n")\n')
+    fake_codex.chmod(0o700)
+    monkeypatch.setenv('PATH', str(fake_bin) + os.pathsep + os.environ['PATH'])
+    monkeypatch.setattr(sys, 'argv', [str(runner)])
+    monkeypatch.chdir(project)
+    return root, queued
+
+
+def wait_for_queued(queued):
+    deadline = time.monotonic() + 5
+    while not queued.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return [json.loads(line) for line in queued.read_text().splitlines()] if queued.exists() else []
+
+
+def test_codex_mcp_connect_after_closing_all_topics_wakes_on_peer_message(tmp_path, monkeypatch):
+    from polyagent_channels import stdio_tools
+
+    peer_messages = []
+    peer_event = Event()
+    server = make_synthetic_codex_server(peer_messages, peer_event)
+    port = server.server_address[1]
+    threading = __import__('threading')
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    root, queued = prepare_codex_mcp_env(tmp_path, monkeypatch, f'http://127.0.0.1:{port}')
+    options = argparse.Namespace(client='codex', config=str(root / 'config.json'), state_dir=str(root / 'state'))
+    report = exchange.session_directory(options.state_dir, 'thread-e2e') / 'last-hook.json'
+    report.parent.mkdir(parents=True, exist_ok=True)
+    exchange.write_state(report, {'session_id': 'thread-e2e', 'state': 'absent', 'timestamp': 1.0})
+    receivers = stdio_tools.Receivers()
+    try:
+        connected = stdio_tools.call(options, {
+            'name': 'connect', 'arguments': {'channel': 'work'}, '_meta': {'threadId': 'thread-e2e'}}, receivers)
+        hook_after_connect = json.loads(report.read_text())['state']
+        peer_messages.append({'id': '1-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'wake up'})
+        peer_event.set()
+        notifications = wait_for_queued(queued)
+    finally:
+        receivers.stop()
+        for process, _ in receivers.processes.values():
+            process.wait(timeout=5)
+        server.shutdown()
+        server.server_close()
+    connected_json = json.loads(connected['content'][0]['text'])
+    assert (connected['isError'], connected_json['type'], connected_json['reception'],
+            'absent' in connected_json['next_action'], hook_after_connect, len(notifications),
+            notifications[0][:3]) == (
+        False, 'connected', 'waiting', False, 'waiting', 1, ['queue', '--thread', 'thread-e2e'])
+
+
+def pause_watch_script(source_root, ready, release, pause_point, idle_state):
+    return (
+        f'import sys, time\nfrom pathlib import Path\n'
+        f'sys.path.insert(0, {source_root!r})\n'
+        f'from polyagent_channels import cli\n'
+        f'ready = Path({str(ready)!r}); release = Path({str(release)!r}); paused = [False]\n'
+        f'def gate():\n'
+        f'    if paused[0]: return\n'
+        f'    paused[0] = True; ready.write_text("paused")\n'
+        f'    while not release.exists(): time.sleep(0.01)\n'
+        f'if {pause_point!r} == "before_join_missing":\n'
+        f'    orig = cli.join_missing_topics\n'
+        f'    def wrapped(opts, key):\n'
+        f'        gate(); return orig(opts, key)\n'
+        f'    cli.join_missing_topics = wrapped\n'
+        f'if {pause_point!r} == "before_lock":\n'
+        f'    orig = cli.confirmed_live_or_idle\n'
+        f'    def wrapped(opts):\n'
+        f'        gate(); return orig(opts)\n'
+        f'    cli.confirmed_live_or_idle = wrapped\n'
+        f'if {pause_point!r} == "before_record":\n'
+        f'    orig = cli.write_record\n'
+        f'    def wrapped(opts, details):\n'
+        f'        if details.get("state") == {idle_state!r}: gate()\n'
+        f'        return orig(opts, details)\n'
+        f'    cli.write_record = wrapped\n'
+        f'if {pause_point!r} == "after_record":\n'
+        f'    orig = cli.confirmed_live_or_idle\n'
+        f'    def wrapped(opts):\n'
+        f'        result = orig(opts)\n'
+        f'        if not result: gate()\n'
+        f'        return result\n'
+        f'    cli.confirmed_live_or_idle = wrapped\n'
+        f'if {pause_point!r} == "before_record_delivered":\n'
+        f'    orig = cli.record_delivered\n'
+        f'    def wrapped(opts, notices):\n'
+        f'        gate(); return orig(opts, notices)\n'
+        f'    cli.record_delivered = wrapped\n'
+        f'cli.main()\n'
+    )
+
+
+def stop_watch_processes(receivers, *extra):
+    receivers.stop()
+    tracked = [process for process, _ in receivers.processes.values()]
+    seen = {process for process in [*extra, *tracked] if process is not None}
+    for process in seen:
+        if process.poll() is None and process not in tracked:
+            process.terminate()
+    for process in seen:
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+
+
+@pytest.mark.parametrize('idle_state', ['absent', 'expired'])
+@pytest.mark.parametrize('pause_point', ['before_join_missing', 'before_lock', 'before_record', 'after_record'])
+def test_codex_connect_during_idle_watch_shutdown_still_wakes_on_peer_message(
+        tmp_path, monkeypatch, idle_state, pause_point):
+    from polyagent_channels import stdio_tools
+
+    peer_messages = []
+    peer_event = Event()
+    server = make_synthetic_codex_server(peer_messages, peer_event)
+    port = server.server_address[1]
+    threading = __import__('threading')
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    root, queued = prepare_codex_mcp_env(tmp_path, monkeypatch, f'http://127.0.0.1:{port}')
+    options = argparse.Namespace(client='codex', config=str(root / 'config.json'), state_dir=str(root / 'state'))
+    if idle_state == 'expired':
+        old_target = {'channel': 'old', 'conversation_id': 'main', 'cursor': '1-0'}
+        old_state = {**exchange.new_state('thread-e2e', old_target, 60), 'deadline': 1.0}
+        exchange.open_exchange(options.state_dir, 'thread-e2e', old_state)
+    report = exchange.session_directory(options.state_dir, 'thread-e2e') / 'last-hook.json'
+    report.parent.mkdir(parents=True, exist_ok=True)
+    exchange.write_state(report, {'session_id': 'thread-e2e', 'state': 'waiting', 'timestamp': time.time()})
+    ready = tmp_path / 'ready'
+    release = tmp_path / 'release'
+    old_stderr = tmp_path / 'old_watch.stderr'
+    paused_runner = tmp_path / 'paused_watch.py'
+    source_root = os.path.dirname(os.path.dirname(os.path.abspath(cli.__file__)))
+    paused_runner.write_text(pause_watch_script(source_root, ready, release, pause_point, idle_state))
+    stderr_file = old_stderr.open('w', encoding='utf-8')
+    old_watch = subprocess.Popen(
+        [sys.executable, str(paused_runner), '--config', str(root / 'config.json'), '--client', 'codex',
+         '--session-id', 'thread-e2e', '--project', str(tmp_path / 'project'), 'watch'],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr_file)
+    receivers = stdio_tools.Receivers()
+    receivers.processes['thread-e2e'] = (old_watch, stdio_tools.REPORT_OBSERVED)
+    connected_box = []
+    revives_existing = pause_point in ('before_join_missing', 'before_lock')
+    blocks_on_lock = pause_point == 'before_record'
+    sync_ok = True
+    try:
+        deadline = time.monotonic() + 5
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ready.exists()
+        def run_connect():
+            connected_box.append(stdio_tools.call(options, {
+                'name': 'connect', 'arguments': {'channel': 'work'}, '_meta': {'threadId': 'thread-e2e'}}, receivers))
+        caller = threading.Thread(target=run_connect)
+        caller.start()
+        if blocks_on_lock:
+            time.sleep(0.15)
+            sync_ok = caller.is_alive()
+            release.write_text('go')
+            caller.join(timeout=10)
+        if not blocks_on_lock:
+            caller.join(timeout=10)
+            sync_ok = not caller.is_alive()
+            release.write_text('go')
+        peer_messages.append({'id': '1-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'wake up'})
+        peer_event.set()
+        notifications = wait_for_queued(queued)
+        old_watch_outcome = old_watch.poll() if revives_existing else old_watch.wait(timeout=5)
+    finally:
+        release.write_text('go')
+        stop_watch_processes(receivers, old_watch)
+        stderr_file.close()
+        server.shutdown()
+        server.server_close()
+    connected_json = json.loads(connected_box[0]['content'][0]['text'])
+    expected_old = None if revives_existing else 0
+    assert (connected_box[0]['isError'], connected_json['type'], connected_json['reception'],
+            old_watch_outcome, sync_ok, old_stderr.read_text(), len(notifications),
+            notifications[0][:3]) == (
+        False, 'connected', 'waiting', expected_old, True, '', 1, ['queue', '--thread', 'thread-e2e'])
+
+
+def test_idle_watch_after_slot_release_never_clobbers_new_watch_state_or_announces_closed(tmp_path, monkeypatch):
+    from polyagent_channels import stdio_tools
+
+    peer_messages = []
+    peer_event = Event()
+    announced_states = []
+    server = make_synthetic_codex_server(peer_messages, peer_event)
+
+    def recording_post(handler):
+        length = int(handler.headers.get('Content-Length', '0'))
+        body = json.loads(handler.rfile.read(length).decode('utf-8'))
+        announced_states.append(body.get('state'))
+        handler.send_json(200, {'session_id': 'thread-e2e', 'state': body.get('state', 'waiting')})
+
+    server.RequestHandlerClass.do_POST = recording_post
+    port = server.server_address[1]
+    threading = __import__('threading')
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    root, queued = prepare_codex_mcp_env(tmp_path, monkeypatch, f'http://127.0.0.1:{port}')
+    options = argparse.Namespace(client='codex', config=str(root / 'config.json'), state_dir=str(root / 'state'))
+    report = exchange.session_directory(options.state_dir, 'thread-e2e') / 'last-hook.json'
+    report.parent.mkdir(parents=True, exist_ok=True)
+    exchange.write_state(report, {
+        'session_id': 'thread-e2e', 'state': 'error', 'timestamp': time.time(),
+        'outage': {'since': time.time() - 10, 'told': False, 'cause': 'transient'},
+    })
+    ready = tmp_path / 'ready'
+    release = tmp_path / 'release'
+    paused_runner = tmp_path / 'paused_watch.py'
+    source_root = os.path.dirname(os.path.dirname(os.path.abspath(cli.__file__)))
+    paused_runner.write_text(pause_watch_script(source_root, ready, release, 'after_record', 'absent'))
+    old_watch = subprocess.Popen(
+        [sys.executable, str(paused_runner), '--config', str(root / 'config.json'), '--client', 'codex',
+         '--session-id', 'thread-e2e', '--project', str(tmp_path / 'project'), 'watch'],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    receivers = stdio_tools.Receivers()
+    receivers.processes['thread-e2e'] = (old_watch, stdio_tools.REPORT_OBSERVED)
+    try:
+        deadline = time.monotonic() + 5
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ready.exists()
+        idle_report = json.loads(report.read_text())
+        connected = stdio_tools.call(options, {
+            'name': 'connect', 'arguments': {'channel': 'work'}, '_meta': {'threadId': 'thread-e2e'}}, receivers)
+        returned_while_old_alive = old_watch.poll() is None
+        stamp_after_new_watch = (report.stat().st_ino, report.stat().st_mtime_ns)
+        release.write_text('go')
+        old_watch.terminate()
+        old_rc = old_watch.wait(timeout=5)
+        stamp_after_old_exit = (report.stat().st_ino, report.stat().st_mtime_ns)
+        report_after_old_exit = json.loads(report.read_text())
+        peer_messages.append({'id': '1-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'wake late'})
+        peer_event.set()
+        notifications = wait_for_queued(queued)
+        closed_before_teardown = 'closed' in announced_states
+    finally:
+        release.write_text('go')
+        stop_watch_processes(receivers, old_watch)
+        server.shutdown()
+        server.server_close()
+    connected_json = json.loads(connected['content'][0]['text'])
+    assert (connected['isError'], connected_json['reception'], returned_while_old_alive,
+            idle_report.get('state'), 'outage' in idle_report, old_rc,
+            stamp_after_old_exit == stamp_after_new_watch, report_after_old_exit.get('state'),
+            closed_before_teardown, len(notifications)) == (
+        False, 'waiting', True, 'absent', False, 0, True, 'waiting', False, 1)
+
+
+def test_codex_connect_during_mid_handoff_keeps_watch_without_duplicate_queue(tmp_path, monkeypatch):
+    from polyagent_channels import membership, setup, stdio_tools
+
+    peer_messages = [{'id': '1-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'only once'}]
+    peer_event = Event()
+    peer_event.set()
+    announced_states = []
+    server = make_synthetic_codex_server(peer_messages, peer_event)
+
+    def recording_post(handler):
+        length = int(handler.headers.get('Content-Length', '0'))
+        body = json.loads(handler.rfile.read(length).decode('utf-8'))
+        announced_states.append(body.get('state'))
+        handler.send_json(200, {'session_id': 'thread-e2e', 'state': body.get('state', 'waiting')})
+
+    server.RequestHandlerClass.do_POST = recording_post
+    port = server.server_address[1]
+    threading = __import__('threading')
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    root, queued = prepare_codex_mcp_env(tmp_path, monkeypatch, f'http://127.0.0.1:{port}')
+    membership.save_topics(root, {str(setup.canonical_path(tmp_path / 'project')): {'codex': ['work/main']}})
+    options = argparse.Namespace(client='codex', config=str(root / 'config.json'), state_dir=str(root / 'state'))
+    work_target = {'channel': 'work', 'conversation_id': 'main', 'cursor': '0-0'}
+    exchange.open_exchange(options.state_dir, 'thread-e2e', exchange.new_state('thread-e2e', work_target, 60))
+    ready = tmp_path / 'ready'
+    release = tmp_path / 'release'
+    paused_runner = tmp_path / 'paused_watch.py'
+    source_root = os.path.dirname(os.path.dirname(os.path.abspath(cli.__file__)))
+    paused_runner.write_text(pause_watch_script(source_root, ready, release, 'before_record_delivered', 'absent'))
+    old_watch = subprocess.Popen(
+        [sys.executable, str(paused_runner), '--config', str(root / 'config.json'), '--client', 'codex',
+         '--session-id', 'thread-e2e', '--project', str(tmp_path / 'project'), 'watch'],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    receivers = stdio_tools.Receivers()
+    receivers.processes['thread-e2e'] = (old_watch, stdio_tools.REPORT_OBSERVED)
+    try:
+        deadline = time.monotonic() + 5
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ready.exists()
+        connected = stdio_tools.call(options, {
+            'name': 'connect', 'arguments': {'channel': 'work'}, '_meta': {'threadId': 'thread-e2e'}}, receivers)
+        kept_same_watch = receivers.processes['thread-e2e'][0] is old_watch
+        release.write_text('go')
+        work_path = exchange.owned_state(options.state_dir, 'thread-e2e', {'channel': 'work', 'conversation_id': 'main'})
+        wait_notified = time.monotonic() + 5
+        while exchange.read_state(work_path)['notified'] != '1-0' and time.monotonic() < wait_notified:
+            time.sleep(0.02)
+        time.sleep(0.2)
+        final_notified = exchange.read_state(work_path)['notified']
+        notifications = wait_for_queued(queued)
+        closed_before_teardown = 'closed' in announced_states
+    finally:
+        release.write_text('go')
+        stop_watch_processes(receivers, old_watch)
+        server.shutdown()
+        server.server_close()
+    assert (connected['isError'], kept_same_watch, final_notified, len(notifications),
+            closed_before_teardown) == (False, True, '1-0', 1, False)
+
+
+def test_tool_calls_after_slot_handoff_do_not_duplicate_or_orphan(tmp_path, monkeypatch):
+    from polyagent_channels import stdio_tools
+
+    peer_messages = []
+    peer_event = Event()
+    delay_watch_announce = Event()
+    arm_delay = Event()
+    announce_seen = Event()
+    server = make_synthetic_codex_server(peer_messages, peer_event)
+    original_post = server.RequestHandlerClass.do_POST
+
+    def delayed_post(handler):
+        if arm_delay.is_set() and not announce_seen.is_set():
+            announce_seen.set()
+            delay_watch_announce.wait(timeout=2)
+        return original_post(handler)
+
+    server.RequestHandlerClass.do_POST = delayed_post
+    port = server.server_address[1]
+    threading = __import__('threading')
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    root, queued = prepare_codex_mcp_env(tmp_path, monkeypatch, f'http://127.0.0.1:{port}')
+    options = argparse.Namespace(client='codex', config=str(root / 'config.json'), state_dir=str(root / 'state'))
+    report = exchange.session_directory(options.state_dir, 'thread-e2e') / 'last-hook.json'
+    report.parent.mkdir(parents=True, exist_ok=True)
+    exchange.write_state(report, {'session_id': 'thread-e2e', 'state': 'waiting', 'timestamp': time.time()})
+    ready = tmp_path / 'ready'
+    release = tmp_path / 'release'
+    paused_runner = tmp_path / 'paused_watch.py'
+    source_root = os.path.dirname(os.path.dirname(os.path.abspath(cli.__file__)))
+    paused_runner.write_text(pause_watch_script(source_root, ready, release, 'after_record', 'absent'))
+    old_watch = subprocess.Popen(
+        [sys.executable, str(paused_runner), '--config', str(root / 'config.json'), '--client', 'codex',
+         '--session-id', 'thread-e2e', '--project', str(tmp_path / 'project'), 'watch'],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    spawned = []
+    original_popen = stdio_tools.subprocess.Popen
+
+    def tracking_popen(command, *args, **kwargs):
+        process = original_popen(command, *args, **kwargs)
+        if 'watch' in command:
+            spawned.append(process)
+        return process
+
+    monkeypatch.setattr(stdio_tools.subprocess, 'Popen', tracking_popen)
+    receivers = stdio_tools.Receivers()
+    receivers.processes['thread-e2e'] = (old_watch, stdio_tools.REPORT_OBSERVED)
+    try:
+        deadline = time.monotonic() + 5
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ready.exists()
+        arm_delay.set()
+        threading.Timer(0.1, delay_watch_announce.set).start()
+        first_connect = stdio_tools.call(options, {
+            'name': 'connect', 'arguments': {'channel': 'work'}, '_meta': {'threadId': 'thread-e2e'}}, receivers)
+        first_status = stdio_tools.call(options, {
+            'name': 'status', 'arguments': {}, '_meta': {'threadId': 'thread-e2e'}}, receivers)
+        second_connect = stdio_tools.call(options, {
+            'name': 'connect', 'arguments': {'channel': 'work'}, '_meta': {'threadId': 'thread-e2e'}}, receivers)
+        release.write_text('go')
+        old_watch.wait(timeout=5)
+        tracked = receivers.processes['thread-e2e'][0]
+        peer_messages.append({'id': '1-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'wake once'})
+        peer_event.set()
+        notifications = wait_for_queued(queued)
+        receivers.stop()
+        spawned_rc_after_stop = spawned[0].wait(timeout=5)
+    finally:
+        delay_watch_announce.set()
+        release.write_text('go')
+        stop_watch_processes(receivers, old_watch, *spawned)
+        server.shutdown()
+        server.server_close()
+    assert (len(spawned), tracked is spawned[0], first_connect['isError'], first_status['isError'],
+            second_connect['isError'], json.loads(first_connect['content'][0]['text'])['reception'],
+            json.loads(first_status['content'][0]['text'])['reception'], len(notifications),
+            spawned_rc_after_stop) == (
+        1, True, False, False, False, 'waiting', 'waiting', 1, 0)
+
+
+def test_codex_watch_blocked_before_slot_past_start_timeout_is_not_duplicated_and_stops_cleanly(tmp_path, monkeypatch):
+    import fcntl
+    from polyagent_channels import stdio_tools
+
+    monkeypatch.setattr(stdio_tools, 'RECEIVER_START_SECONDS', 0.25)
+    peer_messages = []
+    peer_event = Event()
+    lock_holder_fd = []
+    lock_armed = Event()
+    server = make_synthetic_codex_server(peer_messages, peer_event)
+    original_post = server.RequestHandlerClass.do_POST
+    root_holder = []
+
+    def lock_on_connect_post(handler):
+        if lock_armed.is_set() and not lock_holder_fd:
+            work_path = exchange.owned_state(
+                str(root_holder[0] / 'state'), 'thread-e2e', {'channel': 'work', 'conversation_id': 'main'})
+            if work_path is not None:
+                fd = os.open(work_path.with_suffix('.lock'), os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                lock_holder_fd.append(fd)
+        return original_post(handler)
+
+    server.RequestHandlerClass.do_POST = lock_on_connect_post
+    port = server.server_address[1]
+    threading = __import__('threading')
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    root, queued = prepare_codex_mcp_env(tmp_path, monkeypatch, f'http://127.0.0.1:{port}')
+    root_holder.append(root)
+    options = argparse.Namespace(client='codex', config=str(root / 'config.json'), state_dir=str(root / 'state'))
+    report = exchange.session_directory(options.state_dir, 'thread-e2e') / 'last-hook.json'
+    report.parent.mkdir(parents=True, exist_ok=True)
+    exchange.write_state(report, {'session_id': 'thread-e2e', 'state': 'waiting', 'timestamp': time.time()})
+    ready = tmp_path / 'ready'
+    release = tmp_path / 'release'
+    paused_runner = tmp_path / 'paused_watch.py'
+    source_root = os.path.dirname(os.path.dirname(os.path.abspath(cli.__file__)))
+    paused_runner.write_text(pause_watch_script(source_root, ready, release, 'after_record', 'absent'))
+    old_watch = subprocess.Popen(
+        [sys.executable, str(paused_runner), '--config', str(root / 'config.json'), '--client', 'codex',
+         '--session-id', 'thread-e2e', '--project', str(tmp_path / 'project'), 'watch'],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    spawned = []
+    original_popen = stdio_tools.subprocess.Popen
+
+    def tracking_popen(command, *args, **kwargs):
+        process = original_popen(command, *args, **kwargs)
+        if 'watch' in command:
+            spawned.append(process)
+        return process
+
+    monkeypatch.setattr(stdio_tools.subprocess, 'Popen', tracking_popen)
+    receivers = stdio_tools.Receivers()
+    receivers.processes['thread-e2e'] = (old_watch, stdio_tools.REPORT_OBSERVED)
+    try:
+        deadline = time.monotonic() + 5
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ready.exists()
+        lock_armed.set()
+        connect_res = stdio_tools.call(options, {
+            'name': 'connect', 'arguments': {'channel': 'work'}, '_meta': {'threadId': 'thread-e2e'}}, receivers)
+        slot_free_before_status = stdio_tools.slot_is_free(stdio_tools.lock_path(options, 'thread-e2e'))
+        status_res = stdio_tools.call(options, {
+            'name': 'status', 'arguments': {}, '_meta': {'threadId': 'thread-e2e'}}, receivers)
+        for fd in lock_holder_fd:
+            os.close(fd)
+        lock_holder_fd.clear()
+        wait_waiting = time.monotonic() + 5
+        while json.loads(report.read_text()).get('state') != 'waiting' and time.monotonic() < wait_waiting:
+            time.sleep(0.02)
+        release.write_text('go')
+        old_watch.wait(timeout=5)
+        tracked_before_stop = receivers.processes['thread-e2e'][0]
+        receivers.stop()
+        watch_rc_after_stop = spawned[0].wait(timeout=5)
+        slot_free_after_stop = stdio_tools.slot_is_free(stdio_tools.lock_path(options, 'thread-e2e'))
+        peer_messages.append({'id': '1-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'after stop'})
+        peer_event.set()
+        time.sleep(0.3)
+        queued_after_stop = [json.loads(line) for line in queued.read_text().splitlines()] if queued.exists() else []
+    finally:
+        for fd in lock_holder_fd:
+            os.close(fd)
+        release.write_text('go')
+        stop_watch_processes(receivers, old_watch, *spawned)
+        server.shutdown()
+        server.server_close()
+    assert (connect_res['isError'], status_res['isError'], slot_free_before_status, len(spawned),
+            tracked_before_stop is spawned[0], watch_rc_after_stop, slot_free_after_stop,
+            queued_after_stop) == (False, False, True, 1, True, 0, True, [])
+
+
+def test_agy_idle_exit_releases_receiver_and_owner_locks_inside_session_lock(tmp_path, monkeypatch):
+    from polyagent_channels import membership, setup
+
+    root = tmp_path / 'root'
+    project = tmp_path / 'project'
+    project.mkdir()
+    secret_dir = root / '.env'
+    secret_dir.mkdir(parents=True, mode=0o700)
+    (secret_dir / 'channel.key').write_text('synthetic-key')
+    (root / 'config.json').write_text('{"url":"http://127.0.0.1:18765"}')
+    (root / 'install-manifest.json').write_text(json.dumps({
+        'version': 1, 'files': {}, 'hooks': [setup.binding_record(root, project, 'agy')],
+    }))
+    membership.save_topics(root, {str(setup.canonical_path(project)): {'agy': []}})
+    monkeypatch.chdir(project)
+    monkeypatch.setenv('POLYAGENT_CHANNELS_AGY_PID', str(os.getpid()))
+    parsed = cli.command_parser().parse_args([
+        '--config', str(root / 'config.json'), '--client', 'agy', '--session-id', 'agy-idle',
+        '--project', str(project), 'watch'])
+    apply_config(parsed, [])
+    observed = {}
+    original_confirmed = cli.confirmed_live_or_idle
+
+    def inspect_after_release(opts):
+        result = original_confirmed(opts)
+        directory = exchange.session_directory(opts.state_dir, opts.session_id)
+        with exchange.receiver_slot(directory) as slot_free:
+            observed['slot_free'] = slot_free
+        observed['owner_held'] = exchange.owner_lock_held(directory)
+        observed['snapshot'] = cli.agy_receiver_snapshot(opts)
+        return result
+
+    monkeypatch.setattr(cli, 'confirmed_live_or_idle', inspect_after_release)
+    status = cli.run_receiver(parsed)
+    running, owner, callback = observed['snapshot']
+    assert (status, observed['slot_free'], observed['owner_held'], running, owner,
+            callback.get('state')) == (0, True, False, False, None, 'absent')
+
+
+@pytest.mark.parametrize('mode', ['connect', 'open'])
+def test_concurrent_connect_and_open_at_15_topics_wait_for_rollback(tmp_path, monkeypatch, mode):
+    from polyagent_channels import identity, membership, setup
+
+    root, project, opts_a = installed_codex_options(tmp_path, monkeypatch, 'session-a', 'connect', 'work')
+    b_command = ('open', 'allowed', '--cursor', '0-0') if mode == 'open' else ('connect', 'allowed')
+    _, _, opts_b = installed_codex_options(tmp_path, monkeypatch, 'session-b', *b_command)
+    canonical = str(setup.canonical_path(project))
+    initial = [f't-{number}/main' for number in range(identity.MAX_SESSION_TOPICS - 1)]
+    membership.save_topics(root, {canonical: {'codex': initial}})
+    monkeypatch.setattr(cli, 'service_cursor', lambda opts, key: '0-0')
+    original_write_state = exchange.write_state
+    b_started = Event()
+    b_done = Event()
+    b_result = []
+    threading = __import__('threading')
+
+    def run_b():
+        b_started.set()
+        try:
+            if mode == 'connect':
+                b_result.append(('ok', cli.connect_topics(opts_b, 'synthetic-key')))
+            if mode == 'open':
+                target = {'channel': 'allowed', 'conversation_id': 'main', 'cursor': '0-0'}
+                state = exchange.new_state('session-b', target, exchange.RECEPTION_TIMEOUT)
+                b_result.append(('ok', cli.commit_open_topic(opts_b, state, 'allowed/main')))
+        except Exception as error:
+            b_result.append(('err', type(error).__name__, str(error)))
+        finally:
+            b_done.set()
+
+    b_thread = []
+    b_blocked_while_a_held_lock = []
+
+    def failing_write_state(path, state):
+        if state.get('session_id') == 'session-a' and state.get('channel') == 'work':
+            worker = threading.Thread(target=run_b)
+            worker.start()
+            b_thread.append(worker)
+            b_started.wait(timeout=5)
+            time.sleep(0.1)
+            b_blocked_while_a_held_lock.append(not b_done.is_set())
+            raise OSError('disk full')
+        return original_write_state(path, state)
+
+    monkeypatch.setattr(exchange, 'write_state', failing_write_state)
+    with pytest.raises(OSError, match='disk full'):
+        cli.connect_topics(opts_a, 'synthetic-key')
+    b_thread[0].join(timeout=5)
+    final_topics = membership.topics(root, setup.canonical_path(project), 'codex')
+    assert (b_blocked_while_a_held_lock, b_result[0][0], 'work/main' in final_topics,
+            'allowed/main' in final_topics, len(final_topics)) == (
+        [True], 'ok', False, True, identity.MAX_SESSION_TOPICS)
+
+
+def test_watch_during_failed_connect_never_joins_failed_topic(tmp_path, monkeypatch):
+    import fcntl
+    from polyagent_channels import membership, setup
+
+    root = tmp_path / 'root'
+    project = tmp_path / 'project'
+    project.mkdir()
+    secret_dir = root / '.env'
+    secret_dir.mkdir(parents=True, mode=0o700)
+    (secret_dir / 'channel.key').write_text('synthetic-key')
+    (root / 'config.json').write_text('{"url":"http://synthetic-service"}')
+    (root / 'install-manifest.json').write_text(json.dumps({
+        'version': 1, 'files': {}, 'hooks': [setup.binding_record(root, project, 'codex')],
+    }))
+    monkeypatch.chdir(project)
+    connect_opts = cli.command_parser().parse_args([
+        '--config', str(root / 'config.json'), '--client', 'codex', '--session-id', 'native-a',
+        '--project', str(project), 'connect', 'work'])
+    apply_config(connect_opts, [])
+    watch_opts = cli.command_parser().parse_args([
+        '--config', str(root / 'config.json'), '--client', 'codex', '--session-id', 'watcher-b',
+        '--project', str(project), 'watch'])
+    apply_config(watch_opts, [])
+    lock_held_during_http = []
+
+    def fake_cursor(opts, key):
+        lock_file = root / 'joined-topics.lock'
+        if lock_file.exists():
+            fd = os.open(lock_file, os.O_RDWR)
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    lock_held_during_http.append(False)
+                except BlockingIOError:
+                    lock_held_during_http.append(True)
+            finally:
+                os.close(fd)
+        return '0-0'
+
+    monkeypatch.setattr(cli, 'service_cursor', fake_cursor)
+    original_write_state = exchange.write_state
+    watcher_started = Event()
+    remembered_during_race = []
+    threading = __import__('threading')
+    watcher_thread = []
+
+    def run_watcher_b():
+        watcher_started.set()
+        cli.join_missing_topics(watch_opts, 'synthetic-key')
+        remembered_during_race.extend(opt.channel for opt in cli.remembered_topic_options(watch_opts))
+
+    def failing_write_state(path, state):
+        if state.get('session_id') == 'native-a' and state.get('channel') == 'work':
+            worker = threading.Thread(target=run_watcher_b)
+            worker.start()
+            watcher_thread.append(worker)
+            watcher_started.wait(timeout=5)
+            time.sleep(0.1)
+            raise OSError('disk full')
+        return original_write_state(path, state)
+
+    monkeypatch.setattr(exchange, 'write_state', failing_write_state)
+    with pytest.raises(OSError, match='disk full'):
+        cli.connect_topics(connect_opts, 'synthetic-key')
+    watcher_thread[0].join(timeout=5)
+    watcher_topics = [state['channel'] for _, state in exchange.read_states(watch_opts.state_dir, 'watcher-b')]
+    assert (watcher_topics, remembered_during_race, (root / 'joined-topics.json').exists(),
+            any(lock_held_during_http)) == (['general'], ['general'], False, False)
+
+
+def installed_codex_options(tmp_path, monkeypatch, session_id, *command):
+    from polyagent_channels import setup
+
+    root = tmp_path / 'root'
+    project = tmp_path / 'project'
+    project.mkdir(exist_ok=True)
+    secret_dir = root / '.env'
+    secret_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    (secret_dir / 'channel.key').write_text('synthetic-key')
+    (root / 'config.json').write_text('{"url":"http://synthetic-service"}')
+    (root / 'install-manifest.json').write_text(json.dumps({
+        'version': 1, 'files': {}, 'hooks': [setup.binding_record(root, project, 'codex')],
+    }))
+    monkeypatch.chdir(project)
+    parsed = cli.command_parser().parse_args([
+        '--config', str(root / 'config.json'), '--client', 'codex', '--session-id', session_id,
+        '--project', str(project), *command])
+    apply_config(parsed, [])
+    return root, project, parsed
+
+
+def test_concurrent_close_left_topic_during_connect_preserves_new_topic(tmp_path, monkeypatch):
+    from polyagent_channels import membership
+
+    root, project, connect_opts = installed_codex_options(tmp_path, monkeypatch, 'native-a', 'connect', 'work')
+    _, _, watch_opts = installed_codex_options(tmp_path, monkeypatch, 'native-a', 'watch')
+    monkeypatch.setattr(cli, 'receive_cursor', lambda opts, key: '0-0')
+    original_save_added = membership.save_added
+    racer = []
+
+    def save_while_watch_closes(root_dir, proj, client, label):
+        saved = original_save_added(root_dir, proj, client, label)
+        target = {'channel': 'work', 'conversation_id': 'main'}
+        path = exchange.session_directory(connect_opts.state_dir, 'native-a') / exchange.topic_name(target)
+        thread = __import__('threading').Thread(target=cli.close_left_topic, args=(watch_opts, path))
+        thread.start()
+        racer.append(thread)
+        time.sleep(0.05)
+        return saved
+
+    monkeypatch.setattr(membership, 'save_added', save_while_watch_closes)
+    joined = cli.connect_topics(connect_opts, 'synthetic-key')
+    racer[0].join(timeout=5)
+    work_path = exchange.owned_state(connect_opts.state_dir, 'native-a', {'channel': 'work', 'conversation_id': 'main'})
+    assert (joined['topics'][0]['channel'], work_path is not None, cli.topic_reception_open(connect_opts),
+            'work/main' in cli.remembered_topics(connect_opts)) == ('work', True, True, True)
+
+
+def connect_attempt(opts, start):
+    start.wait(timeout=5)
+    try:
+        cli.connect_topics(opts, 'synthetic-key')
+    except ValueError as error:
+        return str(error)
+    return 'ok'
+
+
+def test_concurrent_16th_topic_connects_serialize_without_orphaned_topic_file(tmp_path, monkeypatch):
+    from polyagent_channels import membership, setup
+
+    root, project, opts_a = installed_codex_options(tmp_path, monkeypatch, 'session-a', 'connect', 'work-a')
+    _, _, opts_b = installed_codex_options(tmp_path, monkeypatch, 'session-b', 'connect', 'work-b')
+    membership.save_topics(root, {str(setup.canonical_path(project)): {
+        'codex': ['general/main', *(f'room-{number}/main' for number in range(14))],
+    }})
+    monkeypatch.setattr(cli, 'receive_cursor', lambda opts, key: '0-0')
+    start = Barrier(2)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(connect_attempt, [opts_a, opts_b], [start, start]))
+    saved = membership.topics(*cli.membership_owner(opts_a))
+    orphaned_a = exchange.owned_state(opts_a.state_dir, 'session-a', {'channel': 'work-a', 'conversation_id': 'main'})
+    orphaned_b = exchange.owned_state(opts_b.state_dir, 'session-b', {'channel': 'work-b', 'conversation_id': 'main'})
+    winner_path, loser_path = (orphaned_a, orphaned_b) if outcomes[0] == 'ok' else (orphaned_b, orphaned_a)
+    assert (sorted(outcomes), len(saved), winner_path is not None, loser_path is None) == (
+        ['ok', 'session_topic_limit'], 16, True, True)
+
+
+def test_save_topics_oserror_removes_new_topic_file_and_keeps_memberships(tmp_path, monkeypatch):
+    from polyagent_channels import membership, setup
+
+    root, project, connect_opts = installed_codex_options(tmp_path, monkeypatch, 'native-a', 'connect', 'work')
+    membership.save_topics(root, {str(setup.canonical_path(project)): {'codex': ['general/main']}})
+    before_joined = (root / 'joined-topics.json').read_bytes()
+    monkeypatch.setattr(cli, 'receive_cursor', lambda opts, key: '0-0')
+    monkeypatch.setattr(membership, 'save_topics', lambda *args: (_ for _ in ()).throw(OSError('disk full')))
+    with pytest.raises(OSError, match='disk full'):
+        cli.connect_topics(connect_opts, 'synthetic-key')
+    work_path = exchange.owned_state(connect_opts.state_dir, 'native-a', {'channel': 'work', 'conversation_id': 'main'})
+    assert ((root / 'joined-topics.json').read_bytes(), work_path) == (before_joined, None)
+
+
+def test_save_topics_oserror_restores_existing_topic_position_and_keeps_memberships(tmp_path, monkeypatch):
+    from polyagent_channels import membership, setup
+
+    root, project, open_opts = installed_codex_options(
+        tmp_path, monkeypatch, 'native-a', 'open', 'work', '--cursor', '0-0')
+    membership.save_topics(root, {str(setup.canonical_path(project)): {'codex': ['general/main']}})
+    before_joined = (root / 'joined-topics.json').read_bytes()
+    target = {'channel': 'work', 'conversation_id': 'main'}
+    exchange.remember_position(open_opts.state_dir, 'native-a', target, '5-0')
+    path = exchange.owned_state(open_opts.state_dir, 'native-a', target)
+    before_state = exchange.read_state(path)
+    monkeypatch.setattr(membership, 'save_topics', lambda *args: (_ for _ in ()).throw(OSError('disk full')))
+    with pytest.raises(OSError, match='disk full'):
+        cli.open_exchange_command(open_opts, {**target, 'session_id': 'native-a', 'cursor': '0-0'})
+    assert ((root / 'joined-topics.json').read_bytes(), exchange.read_state(path)) == (before_joined, before_state)
+
+
+@pytest.mark.parametrize('outcome', ['normal', 'wake', 'sigterm'])
+def test_receiver_exit_paths_run_finish_removal_after_uninstall(tmp_path, monkeypatch, outcome):
+    root, project, watch_opts = installed_codex_options(tmp_path, monkeypatch, 'native-a', 'watch')
+    state = exchange.new_state('native-a', {'channel': 'general', 'conversation_id': 'main', 'cursor': '0-0'}, 600)
+    exchange.open_exchange(watch_opts.state_dir, 'native-a', state)
+    diagnostic = exchange.session_directory(watch_opts.state_dir, 'native-a') / 'last-hook.json'
+    exchange.write_state(diagnostic, {'timestamp': 1.0, 'session_id': 'native-a', 'state': 'waiting'})
+
+    def end_after_uninstall(options, join_default, owner):
+        (root / 'config.json').unlink()
+        (root / 'install-manifest.json').unlink()
+        (root / '.env/channel.key').unlink()
+        (root / '.env').rmdir()
+        if outcome == 'sigterm':
+            os.kill(os.getpid(), signal.SIGTERM)
+        return cli.RECEIVER_WAKE_EXIT if outcome == 'wake' else 0
+
+    monkeypatch.setattr(cli, 'watch_until_window_ends', end_after_uninstall)
+    if outcome == 'sigterm':
+        with pytest.raises(SystemExit) as exited:
+            cli.run_receiver(watch_opts)
+        assert (exited.value.code, root.exists()) == (0, False)
+        return
+    expected = cli.RECEIVER_WAKE_EXIT if outcome == 'wake' else 0
+    assert (cli.run_receiver(watch_opts), root.exists()) == (expected, False)
+
+
+def test_concurrent_ack_during_connect_save_error_is_never_clobbered(tmp_path, monkeypatch):
+    from polyagent_channels import membership, setup
+
+    root, project, connect_opts = installed_codex_options(tmp_path, monkeypatch, 'native-a', 'connect', 'work')
+    membership.save_topics(root, {str(setup.canonical_path(project)): {'codex': ['general/main']}})
+    target = {'channel': 'work', 'conversation_id': 'main'}
+    exchange.open_exchange(connect_opts.state_dir, 'native-a', exchange.new_state('native-a', {**target, 'cursor': '0-0'}, 600))
+    path = exchange.owned_state(connect_opts.state_dir, 'native-a', target)
+    exchange.settle_read(path, '3-0', ['3-0'])
+    monkeypatch.setattr(cli, 'receive_cursor', lambda opts, key: '3-0')
+    ack_thread = []
+
+    def fail_save_while_ack_waits(*args):
+        thread = __import__('threading').Thread(target=exchange.ack_exchange,
+                                                args=(connect_opts.state_dir, 'native-a', target, '3-0'))
+        thread.start()
+        ack_thread.append(thread)
+        time.sleep(0.05)
+        raise OSError('disk full')
+
+    monkeypatch.setattr(membership, 'save_topics', fail_save_while_ack_waits)
+    with pytest.raises(OSError, match='disk full'):
+        cli.connect_topics(connect_opts, 'synthetic-key')
+    ack_thread[0].join(timeout=5)
+    assert exchange.read_state(path)['pending'] == []
+
+
+def test_save_topics_oserror_with_16_inactive_positions_preserves_oldest_position(tmp_path, monkeypatch):
+    from polyagent_channels import membership, setup
+
+    root, project, connect_opts = installed_codex_options(tmp_path, monkeypatch, 'native-a', 'connect', 'work')
+    membership.save_topics(root, {str(setup.canonical_path(project)): {'codex': ['general/main']}})
+    for index in range(16):
+        exchange.remember_position(connect_opts.state_dir, 'native-a',
+                                   {'channel': f'send-{index}', 'conversation_id': 'main'}, f'{index + 1}-0')
+    before_joined = (root / 'joined-topics.json').read_bytes()
+    monkeypatch.setattr(cli, 'receive_cursor', lambda opts, key: '0-0')
+    monkeypatch.setattr(membership, 'save_topics', lambda *args: (_ for _ in ()).throw(OSError('disk full')))
+    with pytest.raises(OSError, match='disk full'):
+        cli.connect_topics(connect_opts, 'synthetic-key')
+    send0 = exchange.owned_state(connect_opts.state_dir, 'native-a', {'channel': 'send-0', 'conversation_id': 'main'})
+    assert (len(exchange.list_states(connect_opts.state_dir, 'native-a')), send0 is not None,
+            exchange.read_state(send0)['cursor'], (root / 'joined-topics.json').read_bytes()) == (
+        16, True, '1-0', before_joined)
+
+
+@pytest.mark.parametrize('existing', [False, True])
+def test_topic_write_oserror_restores_joined_topics_json(tmp_path, monkeypatch, existing):
+    from polyagent_channels import membership, setup
+
+    root, project, connect_opts = installed_codex_options(tmp_path, monkeypatch, 'native-a', 'connect', 'work')
+    joined_file = root / 'joined-topics.json'
+    if existing:
+        membership.save_topics(root, {str(setup.canonical_path(project)): {'codex': ['general/main']}})
+    before_joined = joined_file.read_bytes() if existing else None
+    monkeypatch.setattr(cli, 'receive_cursor', lambda opts, key: '0-0')
+    monkeypatch.setattr(exchange, 'write_state', lambda *args: (_ for _ in ()).throw(OSError('topic disk full')))
+    with pytest.raises(OSError, match='topic disk full'):
+        cli.connect_topics(connect_opts, 'synthetic-key')
+    after_joined = joined_file.read_bytes() if joined_file.exists() else None
+    assert after_joined == before_joined
+
+
+def test_finish_removal_waits_for_uninstall_lifecycle_lock_and_cleans_root(tmp_path, monkeypatch):
+    from polyagent_channels import setup
+
+    root, _, watch_opts = installed_codex_options(tmp_path, monkeypatch, 'native-a', 'watch')
+    state = exchange.new_state('native-a', {'channel': 'general', 'conversation_id': 'main', 'cursor': '0-0'}, 600)
+    exchange.open_exchange(watch_opts.state_dir, 'native-a', state)
+    finished = Event()
+
+    def run_finish():
+        cli.finish_removed_installation(watch_opts)
+        finished.set()
+
+    with setup.lifecycle_lock(root, exclusive=True):
+        (root / 'config.json').unlink()
+        (root / 'install-manifest.json').unlink()
+        (root / '.env/channel.key').unlink()
+        (root / '.env').rmdir()
+        thread = __import__('threading').Thread(target=run_finish)
+        thread.start()
+        blocked = not finished.wait(timeout=0.15)
+    thread.join(timeout=5)
+    assert (blocked, finished.is_set(), root.exists()) == (True, True, False)
+
+
+def test_finish_removal_preserves_concurrent_reinstall_after_lock_release(tmp_path, monkeypatch):
+    from polyagent_channels import setup
+
+    root, _, watch_opts = installed_codex_options(tmp_path, monkeypatch, 'native-a', 'watch')
+    state = exchange.new_state('native-a', {'channel': 'general', 'conversation_id': 'main', 'cursor': '0-0'}, 600)
+    exchange.open_exchange(watch_opts.state_dir, 'native-a', state)
+    finished = Event()
+
+    def run_finish():
+        cli.finish_removed_installation(watch_opts)
+        finished.set()
+
+    with setup.lifecycle_lock(root, exclusive=True):
+        (root / 'config.json').unlink()
+        (root / 'install-manifest.json').unlink()
+        thread = __import__('threading').Thread(target=run_finish)
+        thread.start()
+        time.sleep(0.1)
+        (root / 'config.json').write_text('{"url":"http://synthetic-service"}')
+        (root / 'install-manifest.json').write_text('{"version": 1, "files": {}, "hooks": []}')
+    thread.join(timeout=5)
+    assert (finished.is_set(), (root / 'config.json').exists(), (root / 'install-manifest.json').exists(),
+            len(exchange.list_states(watch_opts.state_dir, 'native-a'))) == (True, True, True, 1)
+
+
+@pytest.mark.parametrize('symlink_kind', ['parent', 'root'])
+def test_finish_removed_installation_handles_symlinked_path_cleanly(tmp_path, symlink_kind):
+    real_dir = tmp_path / 'real'
+    real_dir.mkdir()
+    link = tmp_path / 'link'
+    link.symlink_to(real_dir)
+    root = link / 'root' if symlink_kind == 'parent' else link
+    root.mkdir(exist_ok=True)
+    config = root / 'config.json'
+    config.write_text('{"url":"http://synthetic-service"}')
+    watch_opts = cli.command_parser().parse_args([
+        '--config', str(config), '--client', 'codex', '--session-id', 'native-a', 'watch'])
+    apply_config(watch_opts, [])
+    config.unlink()
+    cli.finish_removed_installation(watch_opts)
+    assert root.exists() is True
+
+
+def test_finish_removal_waiting_blocks_on_shared_lock_and_cleans_in_same_lock(tmp_path, monkeypatch):
+    from polyagent_channels import setup
+
+    root, _, watch_opts = installed_codex_options(tmp_path, monkeypatch, 'native-a', 'watch')
+    state = exchange.new_state('native-a', {'channel': 'general', 'conversation_id': 'main', 'cursor': '0-0'}, 600)
+    exchange.open_exchange(watch_opts.state_dir, 'native-a', state)
+    finished = Event()
+
+    def run_waiting():
+        setup.finish_removal_waiting(root)
+        finished.set()
+
+    with setup.lifecycle_lock(root, exclusive=False):
+        (root / 'config.json').unlink()
+        (root / 'install-manifest.json').unlink()
+        (root / '.env/channel.key').unlink()
+        (root / '.env').rmdir()
+        thread = __import__('threading').Thread(target=run_waiting)
+        thread.start()
+        blocked = not finished.wait(timeout=0.15)
+    thread.join(timeout=5)
+    assert (blocked, finished.is_set(), root.exists()) == (True, True, False)
+
+
+def test_connect_at_topic_limit_preserves_joined_topics_inode(tmp_path, monkeypatch):
+    from polyagent_channels import membership, setup
+
+    root, project, connect_opts = installed_codex_options(tmp_path, monkeypatch, 'native-a', 'connect', 'work')
+    membership.save_topics(root, {str(setup.canonical_path(project)): {
+        'codex': ['general/main', *(f'room-{index}/main' for index in range(15))],
+    }})
+    before_inode = (root / 'joined-topics.json').stat().st_ino
+    monkeypatch.setattr(cli, 'receive_cursor', lambda opts, key: '0-0')
+    with pytest.raises(ValueError, match='session_topic_limit'):
+        cli.connect_topics(connect_opts, 'synthetic-key')
+    assert (root / 'joined-topics.json').stat().st_ino == before_inode
+
+
+def test_connect_at_topic_limit_on_readonly_root_raises_session_topic_limit(tmp_path, monkeypatch):
+    from polyagent_channels import membership, setup
+
+    root, project, connect_opts = installed_codex_options(tmp_path, monkeypatch, 'native-a', 'connect', 'work')
+    membership.save_topics(root, {str(setup.canonical_path(project)): {
+        'codex': ['general/main', *(f'room-{index}/main' for index in range(15))],
+    }})
+    monkeypatch.setattr(cli, 'receive_cursor', lambda opts, key: '0-0')
+    root.chmod(0o500)
+    try:
+        with pytest.raises(ValueError, match='session_topic_limit'):
+            cli.connect_topics(connect_opts, 'synthetic-key')
+    finally:
+        root.chmod(0o700)
+
+
+def test_connect_with_unreadable_joined_topics_raises_membership_invalid(tmp_path, monkeypatch):
+    from polyagent_channels import membership, setup
+
+    root, project, connect_opts = installed_codex_options(tmp_path, monkeypatch, 'native-a', 'connect', 'work')
+    membership.save_topics(root, {str(setup.canonical_path(project)): {'codex': ['general/main']}})
+    joined = root / 'joined-topics.json'
+    monkeypatch.setattr(cli, 'receive_cursor', lambda opts, key: '0-0')
+    joined.chmod(0o000)
+    try:
+        with pytest.raises(ValueError, match='session_membership_invalid'):
+            cli.connect_topics(connect_opts, 'synthetic-key')
+    finally:
+        joined.chmod(0o600)
+
+
+def test_connect_at_topic_limit_with_symlinked_joined_topics_raises_limit_and_keeps_symlink(tmp_path, monkeypatch):
+    from polyagent_channels import membership, setup
+
+    root, project, connect_opts = installed_codex_options(tmp_path, monkeypatch, 'native-a', 'connect', 'work')
+    target = tmp_path / 'external-joined.json'
+    target.write_text(json.dumps({str(setup.canonical_path(project)): {
+        'codex': ['general/main', *(f'room-{index}/main' for index in range(15))],
+    }}))
+    joined = root / 'joined-topics.json'
+    joined.symlink_to(target)
+    monkeypatch.setattr(cli, 'receive_cursor', lambda opts, key: '0-0')
+    with pytest.raises(ValueError, match='session_topic_limit'):
+        cli.connect_topics(connect_opts, 'synthetic-key')
+    assert joined.is_symlink() is True
+
+
+def test_topic_write_value_error_restores_joined_topics_and_preserves_oldest_position(tmp_path, monkeypatch):
+    from polyagent_channels import membership, setup
+
+    root, project, connect_opts = installed_codex_options(tmp_path, monkeypatch, 'native-a', 'connect', 'work')
+    membership.save_topics(root, {str(setup.canonical_path(project)): {'codex': ['general/main']}})
+    for index in range(16):
+        exchange.remember_position(connect_opts.state_dir, 'native-a',
+                                   {'channel': f'send-{index}', 'conversation_id': 'main'}, f'{index + 1}-0')
+    before_joined = (root / 'joined-topics.json').read_bytes()
+    monkeypatch.setattr(cli, 'receive_cursor', lambda opts, key: '0-0')
+    monkeypatch.setattr(exchange, 'write_state', lambda *args: (_ for _ in ()).throw(ValueError('session_state_full')))
+    with pytest.raises(ValueError, match='session_state_full'):
+        cli.connect_topics(connect_opts, 'synthetic-key')
+    send0 = exchange.owned_state(connect_opts.state_dir, 'native-a', {'channel': 'send-0', 'conversation_id': 'main'})
+    assert ((root / 'joined-topics.json').read_bytes(), send0 is not None, exchange.read_state(send0)['cursor']) == (
+        before_joined, True, '1-0')

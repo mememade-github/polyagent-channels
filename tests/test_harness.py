@@ -2510,8 +2510,39 @@ def test_claude_update_explains_resumed_tool_definitions(artifact, tmp_path):
     assert invoke(artifact, 'uninstall', *args(tmp_path), '--client', 'claude', cwd=tmp_path).returncode == 0
     updated = invoke(artifact, 'install', *args(tmp_path), cwd=tmp_path)
     guidance = json.loads(updated.stdout)['next_step']
-    assert (updated.returncode, 'resumed Claude conversation' in guidance,
-            'keeps previously loaded tool definitions' in guidance, 'run /compact there' in guidance) == (0, True, True, True)
+    assert (updated.returncode, 'start a new session to load updated tool definitions' in guidance,
+            'can keep previously loaded tool definitions even after /compact' in guidance) == (0, True, True)
+
+
+def status_report(root, project, client, session_id='s1'):
+    from polyagent_channels.client_config import apply_config
+    arguments = ['--config', str(root / 'config.json'), '--client', client, '--session-id', session_id,
+                 '--project', str(project), 'status']
+    parsed = cli.command_parser().parse_args(arguments)
+    apply_config(parsed, arguments)
+    return cli.reception_status(parsed)
+
+
+@pytest.mark.parametrize('client', ['claude', 'codex', 'agy'])
+def test_status_scopes_uninstall_command_to_selected_client(artifact, tmp_path, client):
+    assert invoke(artifact, 'install', *args(tmp_path, client), cwd=tmp_path).returncode == 0
+    root = tmp_path / 'root'
+    status = status_report(root, tmp_path, client)
+    assert shlex.split(status['uninstall_command'])[2:] == [
+        'uninstall', '--target', str(root), '--project', str(tmp_path), '--client', client]
+
+
+@pytest.mark.parametrize('kept_client, removed_client', [('claude', 'codex'), ('claude', 'agy'), ('codex', 'agy')])
+def test_running_status_uninstall_command_removes_only_that_client(artifact, tmp_path, kept_client, removed_client):
+    assert invoke(artifact, 'install', *args(tmp_path, kept_client), cwd=tmp_path).returncode == 0
+    assert invoke(artifact, 'install', *args(tmp_path, removed_client), cwd=tmp_path).returncode == 0
+    root = tmp_path / 'root'
+    target_status = status_report(root, tmp_path, removed_client, 's1')
+    removed = subprocess.run(shlex.split(target_status['uninstall_command']), cwd=tmp_path, capture_output=True, text=True)
+    after_removed = status_report(root, tmp_path, removed_client, 's1')
+    after_kept = status_report(root, tmp_path, kept_client, 's2')
+    assert (removed.returncode, after_removed['hook_binding']['status'], after_kept['hook_binding']['status']) == (
+        0, 'hook_missing', 'installed')
 
 
 def test_open_session_receiver_does_not_block_install_of_the_other_client(artifact, tmp_path):
@@ -2912,3 +2943,164 @@ def private_key_file(directory, filename, content):
 
 def existing_paths(paths):
     return [path for path in paths if path.exists()]
+
+
+def test_orphan_joined_topics_lock_removed_on_uninstall_after_default_connect(artifact, tmp_path, monkeypatch):
+    assert invoke(artifact, 'install', *args(tmp_path, 'codex'), cwd=tmp_path).returncode == 0
+    root = tmp_path / 'root'
+    project = setup.canonical_path(tmp_path)
+    target = {'channel': 'general', 'conversation_id': 'main', 'cursor': '1-0'}
+    exchange.remember_position(root / 'state', 's1', target, '1-0')
+    monkeypatch.setattr(cli, 'service_cursor', lambda opts, key: '1-0')
+    parsed = cli.command_parser().parse_args([
+        '--config', str(root / 'config.json'), '--client', 'codex', '--session-id', 's1',
+        '--project', str(project), 'connect'])
+    from polyagent_channels.client_config import apply_config
+    apply_config(parsed, [])
+    cli.connect_topics(parsed, 'synthetic-key')
+    lock_before = (root / 'joined-topics.lock').exists() and not (root / 'joined-topics.json').exists()
+    removed = json.loads(invoke(artifact, 'uninstall', '--target', root, '--project', tmp_path, cwd=tmp_path).stdout)
+    assert (lock_before, removed['kept'], root.exists()) == (True, [], False)
+
+
+def install_with_unconfirmed_and_key(artifact, tmp_path):
+    assert invoke(artifact, 'install', *args(tmp_path, 'claude'), cwd=tmp_path).returncode == 0
+    root = tmp_path / 'root'
+    key_dir = root / '.env'
+    key_dir.mkdir(mode=0o700, exist_ok=True)
+    key = key_dir / 'channel.key'
+    key.write_text('synthetic-key')
+    key.chmod(0o600)
+    state = exchange.new_state('s1', {'channel': 'general', 'conversation_id': 'main', 'cursor': '0-0'}, 600)
+    exchange.open_exchange(root / 'state', 's1', state)
+    path = exchange.owned_state(root / 'state', 's1')
+    exchange.settle_read(path, '1-0', ['1-0'])
+    return root, key
+
+
+def run_shell(command, cwd):
+    return subprocess.run(['/bin/sh', '-c', command], cwd=cwd, capture_output=True, text=True, timeout=15).returncode
+
+
+@pytest.mark.parametrize('order', ['purge_flag_then_discard', 'uninstall_purge_then_discard', 'uninstall_discard_then_purge'])
+def test_discard_unconfirmed_command_removes_empty_root_across_orders(artifact, tmp_path, order):
+    root, key = install_with_unconfirmed_and_key(artifact, tmp_path)
+    extra = ['--purge-key'] if order == 'purge_flag_then_discard' else []
+    removed = json.loads(invoke(artifact, 'uninstall', '--target', root, '--project', tmp_path, *extra, cwd=tmp_path).stdout)
+    if order == 'purge_flag_then_discard':
+        code = run_shell(removed['discard_unconfirmed_command'], tmp_path)
+        assert (code, root.exists()) == (0, False)
+        return
+    if order == 'uninstall_purge_then_discard':
+        purge_code = run_shell(removed['purge_key_command'], tmp_path)
+        discard_code = run_shell(removed['discard_unconfirmed_command'], tmp_path)
+        assert (purge_code, discard_code, root.exists()) == (0, 0, False)
+        return
+    discard_code = run_shell(removed['discard_unconfirmed_command'], tmp_path)
+    kept_key = key.exists()
+    purge_code = run_shell(removed['purge_key_command'], tmp_path)
+    assert (discard_code, kept_key, purge_code, root.exists()) == (0, True, 0, False)
+
+
+def test_discard_unconfirmed_command_keeps_unrelated_root_file(artifact, tmp_path):
+    root, _ = install_with_unconfirmed_and_key(artifact, tmp_path)
+    note = root / 'notes.txt'
+    note.write_text('keep')
+    removed = json.loads(invoke(artifact, 'uninstall', '--target', root, '--project', tmp_path, '--purge-key', cwd=tmp_path).stdout)
+    code = run_shell(removed['discard_unconfirmed_command'], tmp_path)
+    assert (code, root.exists(), note.read_text()) == (0, True, 'keep')
+
+
+def test_discard_unconfirmed_command_fails_explicitly_on_readonly_parent(artifact, tmp_path):
+    parent = tmp_path / 'locked'
+    parent.mkdir()
+    target_args = ['--target', parent / 'root', '--client', 'claude', '--project', tmp_path, '--url', 'http://localhost:18765']
+    assert invoke(artifact, 'install', *target_args, cwd=tmp_path).returncode == 0
+    root = parent / 'root'
+    state = exchange.new_state('s1', {'channel': 'general', 'conversation_id': 'main', 'cursor': '0-0'}, 600)
+    exchange.open_exchange(root / 'state', 's1', state)
+    exchange.settle_read(exchange.owned_state(root / 'state', 's1'), '1-0', ['1-0'])
+    removed = json.loads(invoke(artifact, 'uninstall', '--target', root, '--project', tmp_path, '--purge-key', cwd=tmp_path).stdout)
+    parent.chmod(0o500)
+    try:
+        result = subprocess.run(['/bin/sh', '-c', removed['discard_unconfirmed_command']], cwd=tmp_path,
+                                capture_output=True, text=True, timeout=15)
+    finally:
+        parent.chmod(0o700)
+    assert (result.returncode != 0, 'Permission denied' in result.stderr, root.exists()) == (True, True, True)
+
+
+def test_purge_fallback_command_fails_explicitly_on_readonly_parent(artifact, tmp_path):
+    parent = tmp_path / 'locked'
+    parent.mkdir()
+    target_args = ['--target', parent / 'root', '--client', 'codex', '--project', tmp_path, '--url', 'http://localhost:18765']
+    assert invoke(artifact, 'install', *target_args, cwd=tmp_path).returncode == 0
+    root = parent / 'root'
+    private_key_file(root / '.env', 'channel.key', b'secret')
+    removed = json.loads(invoke(root / 'harness.pyz', 'uninstall', '--target', root, '--project', tmp_path, cwd=tmp_path).stdout)
+    parent.chmod(0o500)
+    try:
+        result = subprocess.run(['/bin/sh', '-c', removed['purge_key_command']], cwd=tmp_path,
+                                capture_output=True, text=True, timeout=15)
+    finally:
+        parent.chmod(0o700)
+    assert (result.returncode != 0, 'Permission denied' in result.stderr, root.exists()) == (True, True, True)
+
+
+def test_purge_fallback_command_keeps_large_non_empty_root_under_pipefail(artifact, tmp_path):
+    assert invoke(artifact, 'install', *args(tmp_path, 'codex'), cwd=tmp_path).returncode == 0
+    root = tmp_path / 'root'
+    private_key_file(root / '.env', 'channel.key', b'secret')
+    for index in range(3000):
+        (root / f'keep-{index:04d}').touch()
+    removed = json.loads(invoke(root / 'harness.pyz', 'uninstall', '--target', root, '--project', tmp_path, cwd=tmp_path).stdout)
+    result = subprocess.run(['bash', '-euo', 'pipefail', '-c', removed['purge_key_command']], cwd=tmp_path,
+                            capture_output=True, text=True, timeout=15)
+    assert (result.returncode, result.stderr, root.exists(), (root / 'keep-2999').exists()) == (0, '', True, True)
+
+
+def test_discard_unconfirmed_command_runs_as_printed(artifact, tmp_path):
+    root, _ = install_with_unconfirmed_and_key(artifact, tmp_path)
+    removed = invoke(artifact, 'uninstall', '--target', root, '--project', tmp_path, '--purge-key', cwd=tmp_path)
+    command = re.search(r'"discard_unconfirmed_command": "([^"]+)"', removed.stdout).group(1)
+    discard = subprocess.run(['/bin/sh', '-c', command], cwd=tmp_path, capture_output=True, text=True, timeout=15)
+    assert (removed.returncode, discard.returncode, discard.stdout, discard.stderr, root.exists(),
+            '\\' in command, '"' in command) == (0, 0, '', '', False, False, False)
+
+
+def git_run(repo, *arguments):
+    return subprocess.run(['git', *arguments], cwd=repo, check=True, capture_output=True, text=True)
+
+
+def test_full_e2e_harness_update_and_uninstall_zero_residue(artifact, tmp_path):
+    project = project_directory(tmp_path / 'repo')
+    git_run(project, 'init', '-q')
+    git_run(project, 'config', 'user.email', 'test@example.com')
+    git_run(project, 'config', 'user.name', 'Test')
+    codex_file = project / '.codex/config.toml'
+    codex_file.parent.mkdir()
+    codex_file.write_text('model = "o3"\n')
+    git_run(project, 'add', '.codex/config.toml')
+    git_run(project, 'commit', '-qm', 'track codex config')
+    root = tmp_path / 'root'
+    codes = [invoke(artifact, 'install', *args(tmp_path, client, project), cwd=project).returncode
+             for client in ('claude', 'codex', 'agy')]
+    private_key_file(root / '.env', 'channel.key', b'secret')
+    from polyagent_channels import membership
+    membership.remember(setup.canonical_path(root), setup.canonical_path(project), 'codex', 'work/main')
+    state = exchange.new_state('s1', {'channel': 'work', 'conversation_id': 'main', 'cursor': '0-0'}, 600)
+    exchange.open_exchange(root / 'state', 's1', state)
+    (exchange.session_directory(root / 'state', 's1') / 'last-hook.json').write_text(json.dumps({
+        'timestamp': 1.0, 'session_id': 's1', 'state': 'waiting',
+    }))
+    for client in ('claude', 'codex', 'agy'):
+        codes.append(invoke(artifact, 'uninstall', '--target', root, '--project', project, '--client', client, cwd=project).returncode)
+        codes.append(invoke(artifact, 'install', *args(tmp_path, client, project), cwd=project).returncode)
+    codes.extend(invoke(artifact, 'uninstall', '--target', root, '--project', project, '--client', client, cwd=project).returncode
+                 for client in ('claude', 'codex'))
+    codes.append(invoke(artifact, 'uninstall', '--target', root, '--project', project, '--client', 'agy',
+                        '--purge-key', cwd=project).returncode)
+    assert (set(codes), root.exists(), (project / '.claude').exists(), codex_file.read_text(),
+            (project / '.codex/.gitattributes').exists(), (project / '.codex/.gitignore').exists(),
+            (project / '.agents').exists(), git_run(project, 'status', '--short').stdout) == (
+        {0}, False, False, 'model = "o3"\n', False, False, False, '')

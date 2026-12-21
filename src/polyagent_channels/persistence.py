@@ -193,7 +193,7 @@ async def lease_session(session_id: str, state: str, ttl_seconds: int,
         # The remembered copy outlives the lease, so a session that stops renewing during a long turn stays addressable.
         transaction.hset(remembered, mapping=record)
         transaction.expire(remembered, REMEMBERED_SESSION_SECONDS)
-        transaction.hset(key, mapping=record)
+        transaction.copy(remembered, key, replace=True)
         transaction.expire(key, ttl_seconds)
         transaction.hgetall(key)
         transaction.pttl(key)

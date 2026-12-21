@@ -31,8 +31,9 @@ from polyagent_channels.codex_git import CodexGit, clone, filter_program
 
 NATIVE_TRUST = "Accept the client's own folder trust prompt. Never write native trust records yourself."
 TOOLS_READY = 'That session finds the channels tools by name and needs no further setup. A running client does not load new tools. '
-NEXT_STEP = {'claude': (SESSION_RESTART + ', or resume this one. After a client update, a resumed Claude conversation '
-                        'keeps previously loaded tool definitions; run /compact there to load the updated definitions. '
+NEXT_STEP = {'claude': (SESSION_RESTART + ', or resume this one. After a client update, start a new session to load '
+                        'updated tool definitions; a resumed Claude conversation can keep previously loaded tool '
+                        'definitions even after /compact. '
                         + TOOLS_READY + NATIVE_TRUST),
              'codex': (SESSION_RESTART + '. Codex applies project settings when it loads a session, so a session '
                        'still loaded on its shared server can keep its old settings: close it and wait about a minute before '
@@ -1172,11 +1173,15 @@ def remove_installation_key(options, root, project, removed):
     return follow_up
 
 
+def remove_if_empty_command(path):
+    quoted = shlex.quote(str(path))
+    return f"if [ -d {quoted} ]; then case $(ls -A -- {quoted}) in '') rmdir -- {quoted};; esac; fi"
+
+
 def purge_fallback_command(root, key):
     remove_files = shlex.join(['rm', '-f', '--', str(key), str(root / 'joined-topics.json'),
                                str(root / 'joined-topics.lock')])
-    remove_directories = shlex.join(['rmdir', '--', str(key.parent), str(root)])
-    return f'{remove_files} && {{ {remove_directories} 2>/dev/null || :; }}'
+    return f'{remove_files} && {remove_if_empty_command(key.parent)} && {remove_if_empty_command(root)}'
 
 
 def purge_joined_topics(root, removed):
@@ -1202,14 +1207,27 @@ def remaining_paths(root):
     return sorted({str(path) for path in paths})
 
 
+def clean_removed_root(root):
+    if (root / 'config.json').exists() or (root / 'install-manifest.json').exists():
+        return
+    remove_generated_state(root, [])
+    prune_empty_directories(root)
+
+
 def finish_removal(root):
     """A receiver that outlived uninstall clears what it held, unless an installation or command is using the root."""
     try:
         with lifecycle_lock(root, exclusive=True):
-            if (root / 'config.json').exists() or (root / 'install-manifest.json').exists():
-                return
-            remove_generated_state(root, [])
-            prune_empty_directories(root)
+            clean_removed_root(root)
+    except (SetupError, OSError):
+        return
+
+
+def finish_removal_waiting(root):
+    """Wait for an active uninstall or command to release the root lock, then clear any removed root residue."""
+    try:
+        with directory_lock(canonical_path(root), fcntl.LOCK_EX):
+            clean_removed_root(root)
     except (SetupError, OSError):
         return
 
@@ -1278,18 +1296,31 @@ def unconfirmed_work(root):
     return work
 
 
-def is_generated_lock(path):
-    """The product's locks are empty files with these exact names; any other file is left alone."""
-    if path.is_symlink():
-        return False
-    if not path.is_file():
+def is_empty_regular_file(path):
+    if path.is_symlink() or not path.is_file():
         return False
     details = path.stat()
-    if details.st_size:
+    return not details.st_size and details.st_nlink == 1
+
+
+def is_generated_lock(path):
+    """The product's locks are empty files with these exact names; any other file is left alone."""
+    return is_empty_regular_file(path) and is_generated_lock_name(path.name)
+
+
+def unlink_idle_lock(lock):
+    """Unlink LOCK only if nobody holds it; every holder re-checks its inode, so exclusion stays intact."""
+    if not is_empty_regular_file(lock):
         return False
-    if details.st_nlink != 1:
+    descriptor = os.open(lock, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock.unlink()
+        return True
+    except BlockingIOError:
         return False
-    return is_generated_lock_name(path.name)
+    finally:
+        os.close(descriptor)
 
 
 def is_generated_lock_name(name):
@@ -1326,8 +1357,16 @@ def discard_command(root, unconfirmed):
     state = root / 'state'
     if all(path in emptied for path in state.iterdir()):
         emptied.append(state)
-    command = shlex.join(['rm', '--', *map(str, files)])
-    return command + ' && ' + shlex.join(['rmdir', '--', *map(str, emptied)]) if emptied else command
+    return shlex.join(['rm', '--', *map(str, files)]) + discard_cleanup(root, state, emptied)
+
+
+def discard_cleanup(root, state, emptied):
+    if not emptied:
+        return ''
+    cleanup = ' && ' + shlex.join(['rmdir', '--', *map(str, emptied)])
+    if state not in emptied:
+        return cleanup
+    return f'{cleanup} && {remove_if_empty_command(root)}'
 
 
 DIAGNOSTIC_REQUIRED_FIELDS = frozenset({'timestamp', 'state', 'session_id'})
@@ -1476,21 +1515,22 @@ def remove_generated_state(root, removed):
         remove_idle_locks(session)
         if not any(session.iterdir()):
             session.rmdir()
+    remove_orphan_membership_lock(root, removed)
+
+
+def remove_orphan_membership_lock(root, removed):
+    if (root / 'joined-topics.json').exists() or (root / 'joined-topics.json').is_symlink():
+        return
+    lock = root / 'joined-topics.lock'
+    if unlink_idle_lock(lock):
+        removed.append(str(lock))
 
 
 def remove_idle_locks(session):
     """Unlink only locks nobody holds; every holder re-checks its inode, so exclusion stays intact."""
     for lock in session.glob('*.lock'):
-        if not is_generated_lock(lock):
-            continue
-        descriptor = os.open(lock, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            lock.unlink()
-        except BlockingIOError:
-            continue
-        finally:
-            os.close(descriptor)
+        if is_generated_lock_name(lock.name):
+            unlink_idle_lock(lock)
 
 
 def valid_connection_probe(path):
