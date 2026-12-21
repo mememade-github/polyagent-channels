@@ -81,11 +81,6 @@ def require_room(root, project, client, label):
         added_topic(project_topics(read_memberships(root), project, client), label)
 
 
-def remember(root, project, client, label):
-    with locked(root, project):
-        save_added(root, project, client, label)
-
-
 def save_added(root, project, client, label):
     """Persist LABEL while the caller holds membership.locked(root, project); return (saved, previous_bytes)."""
     if project is None:
@@ -116,7 +111,7 @@ def added_topic(labels, label):
 def forget(root, project, client, label):
     if project is None:
         return
-    with exchange.locked_state(root / 'joined-topics.json'):
+    with locked(root, project):
         document = read_memberships(root)
         labels = project_topics(document, project, client)
         document.setdefault(str(project), {})[client] = [topic for topic in labels if topic != label]

@@ -903,11 +903,6 @@ def agy_start_instruction(options):
     return agy_config.START + agy_config.receiver_command(wrapper)
 
 
-def agy_receiver_running(options):
-    running, _, _ = agy_receiver_snapshot(options)
-    return running
-
-
 def agy_receiver_snapshot(options):
     """Return (running, verified_owner, callback) from one locked snapshot."""
     from polyagent_channels.setup import directory_lock

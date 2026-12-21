@@ -473,25 +473,11 @@ def locked_open_topic(directory, session_id, state, cursor=None):
         result['state'] = commit_topic_slot(path, state, existing, evict)
 
 
-def open_exchange(directory, session_id, state):
-    """Open a topic for listening; one that is already listening is refused."""
-    with locked_open_topic(directory, session_id, state) as result:
-        pass
-    return result['state']
-
-
 def reuse_exchange(directory, session_id, state):
     """Open a topic or keep listening on it; rejoining keeps the saved position."""
     with locked_reuse_topic(directory, session_id, state) as result:
         pass
     return result['state']
-
-
-def close_exchange(directory, session_id, target):
-    path = owned_state(directory, session_id, target)
-    if path is None:
-        raise ExchangeMismatch()
-    close_state(path, target)
 
 
 def close_state(path, target):

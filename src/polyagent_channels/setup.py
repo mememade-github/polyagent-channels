@@ -1201,9 +1201,9 @@ def remaining_paths(root):
     if not root.is_dir():
         return []
     paths = [*root.iterdir()]
-    for directory in (root / '.env', root / 'credentials'):
-        if directory.is_dir() and not directory.is_symlink():
-            paths.extend(directory.iterdir())
+    env = root / '.env'
+    if env.is_dir() and not env.is_symlink():
+        paths.extend(env.iterdir())
     return sorted({str(path) for path in paths})
 
 
@@ -1212,15 +1212,6 @@ def clean_removed_root(root):
         return
     remove_generated_state(root, [])
     prune_empty_directories(root)
-
-
-def finish_removal(root):
-    """A receiver that outlived uninstall clears what it held, unless an installation or command is using the root."""
-    try:
-        with lifecycle_lock(root, exclusive=True):
-            clean_removed_root(root)
-    except (SetupError, OSError):
-        return
 
 
 def finish_removal_waiting(root):

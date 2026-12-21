@@ -25,7 +25,18 @@ from polyagent_channels import agy_config, cli, exchange, membership, setup
 from polyagent_channels.stdio_tools import session_context
 from polyagent_channels.setup import main as setup_main
 from polyagent_channels.setup import (CLAUDE_TOOL_RULE, CODEX_SETTING, NEXT_STEP, PLAIN_CALLBACK_SECONDS, SetupError, codex_block,
-                                      finish_removal, hook_binding_status, installed_project, lifecycle_lock, wrapper_content)
+                                      finish_removal_waiting, hook_binding_status, installed_project, lifecycle_lock, wrapper_content)
+
+
+def open_exchange(directory, session_id, state):
+    with exchange.locked_open_topic(directory, session_id, state) as result:
+        pass
+    return result['state']
+
+
+def remember_topic(root, project, client, label):
+    with membership.locked(root, project):
+        membership.save_added(root, project, client, label)
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE_CLAUDE = """#!/usr/bin/env python3
@@ -251,7 +262,7 @@ def test_agy_removal_preserves_other_tools_hooks_and_shared_clients(artifact, tm
     hooks.write_text('{"existing": {}}')
     invoke(artifact, 'install', *args(tmp_path, 'codex'), cwd=tmp_path)
     invoke(artifact, 'install', *args(tmp_path, 'agy'), cwd=tmp_path)
-    membership.remember(tmp_path / 'root', tmp_path, 'agy', 'review/main')
+    remember_topic(tmp_path / 'root', tmp_path, 'agy', 'review/main')
     removed = invoke(artifact, 'uninstall', *args(tmp_path, 'agy'), cwd=tmp_path)
     codex = hook_binding_status(tmp_path / 'root', tmp_path, 'codex')
     assert (removed.returncode, json.loads(tools.read_text()), json.loads(hooks.read_text()), codex['status'],
@@ -1607,7 +1618,6 @@ def test_second_exclusive_lock_is_refused_while_the_first_is_held(tmp_path):
              'with lifecycle_lock(Path(sys.argv[1]), exclusive=True):\n    print("acquired")')
     environment = {**os.environ, 'PYTHONPATH': str(ROOT / 'src')}
     with lifecycle_lock(root, exclusive=True):
-        finish_removal(root)
         during = subprocess.run([sys.executable, '-c', probe, str(root)], env=environment, capture_output=True, text=True, timeout=15)
     after = subprocess.run([sys.executable, '-c', probe, str(root)], env=environment, capture_output=True, text=True, timeout=15)
     assert (during.returncode, 'Installation in use' in during.stderr, after.stdout.strip(), root.exists()) == (1, True, 'acquired', True)
@@ -1636,9 +1646,9 @@ def test_late_receiver_cleanup_leaves_a_reinstall_alone(artifact, tmp_path):
     assert invoke(artifact, 'install', *args(tmp_path, 'codex'), cwd=tmp_path).returncode == 0
     root = tmp_path / 'root'
     state = exchange.new_state('new-session', {'channel': 'general', 'conversation_id': 'main', 'cursor': '0-0'}, 60)
-    exchange.open_exchange(root / 'state', 'new-session', state)
+    open_exchange(root / 'state', 'new-session', state)
     path = exchange.owned_state(root / 'state', 'new-session', state)
-    finish_removal(root)
+    finish_removal_waiting(root)
     assert path.exists() and (root / 'harness.pyz').exists()
 
 
@@ -1723,7 +1733,7 @@ def test_bundle_is_client_only_and_carries_the_tool_adapter(artifact):
 def test_uninstall_keeps_joined_topics(artifact, tmp_path):
     installed = invoke(artifact, 'install', *args(tmp_path, 'codex'), cwd=tmp_path)
     root = tmp_path / 'root'
-    membership.remember(root, tmp_path, 'codex', 'review/main')
+    remember_topic(root, tmp_path, 'codex', 'review/main')
     removed = invoke(artifact, 'uninstall', '--target', root, '--project', tmp_path, cwd=tmp_path)
     output = json.loads(removed.stdout)
     assert (installed.returncode, removed.returncode, str(root / 'joined-topics.json') in output['kept'],
@@ -1734,7 +1744,7 @@ def test_uninstall_keeps_joined_topics(artifact, tmp_path):
 def test_purge_removes_joined_topics_and_lock(artifact, tmp_path, purge):
     installed = invoke(artifact, 'install', *args(tmp_path, 'codex'), cwd=tmp_path)
     root = tmp_path / 'root'
-    membership.remember(root, tmp_path, 'codex', 'review/main')
+    remember_topic(root, tmp_path, 'codex', 'review/main')
     arguments = ['--purge-key'] if purge == 'option' else []
     removed = invoke(root / 'harness.pyz', 'uninstall', '--target', root, '--project', tmp_path, *arguments, cwd=tmp_path)
     result = removed
@@ -1750,7 +1760,7 @@ def test_uninstall_only_valid_generated_session_state(artifact, tmp_path):
     root = tmp_path / 'root'
     state = exchange.new_state('synthetic-session',
                                {'channel': 'general', 'conversation_id': 'main', 'cursor': '0-0'}, 60)
-    exchange.open_exchange(root / 'state', 'synthetic-session', state)
+    open_exchange(root / 'state', 'synthetic-session', state)
     state_path = exchange.owned_state(root / 'state', 'synthetic-session', state)
     unknown = root / 'state/manual'
     unknown.mkdir()
@@ -1817,8 +1827,8 @@ def test_final_uninstall_leaves_only_the_key_and_unknown_files(artifact, tmp_pat
     root = tmp_path / 'root'
     session_id = 'closed-synthetic'
     state = exchange.new_state(session_id, {'channel': 'general', 'conversation_id': 'main', 'cursor': '0-0'}, 60)
-    exchange.open_exchange(root / 'state', session_id, state)
-    exchange.close_exchange(root / 'state', session_id, state)
+    open_exchange(root / 'state', session_id, state)
+    exchange.close_state(exchange.owned_state(root / 'state', session_id, state), state)
     directory = exchange.session_directory(root / 'state', session_id)
     exchange.write_state(directory / 'last-hook.json', {'timestamp': time.time(), 'state': 'waiting', 'session_id': session_id})
     exchange.write_state(directory / 'connection-probe.json', {'session_id': session_id})
@@ -2241,7 +2251,7 @@ def test_finish_removal_cleans_up_valid_outage_diagnostic_after_receiver_stops(a
         cli.record_agy_owner(options, 4242)
         removed = uninstall_root(artifact, root, tmp_path)
         record_synthetic_outage(options)
-    finish_removal(root)
+    finish_removal_waiting(root)
     assert (installed.returncode, removed.returncode, root.exists()) == (0, 0, False)
 
 
@@ -2329,7 +2339,7 @@ def test_purge_shared_key_refused_before_callback_changes(artifact, tmp_path):
 
 def pending_session(root, session, topic='work', message='3-0'):
     state = exchange.new_state(session, {'channel': 'general', 'conversation_id': topic, 'cursor': '0-0'}, 60)
-    exchange.open_exchange(root / 'state', session, {**state, 'pending': [message], 'delivered': message})
+    open_exchange(root / 'state', session, {**state, 'pending': [message], 'delivered': message})
     return exchange.owned_state(root / 'state', session, state)
 
 
@@ -2558,12 +2568,12 @@ def test_uninstall_proceeds_while_a_session_listens_and_the_receiver_cleans_up(a
     assert invoke(artifact, 'install', *args(tmp_path), cwd=tmp_path).returncode == 0
     root = tmp_path / 'root'
     state = exchange.new_state('listening', {'channel': 'general', 'conversation_id': 'main', 'cursor': '0-0'}, 600)
-    exchange.open_exchange(root / 'state', 'listening', state)
+    open_exchange(root / 'state', 'listening', state)
     directory = exchange.session_directory(root / 'state', 'listening')
     with exchange.receiver_slot(directory) as held:
         removed = invoke(artifact, 'uninstall', '--target', root, '--project', tmp_path, cwd=tmp_path)
         during = sorted(path.name for path in directory.iterdir())
-    finish_removal(root)
+    finish_removal_waiting(root)
     assert (held, removed.returncode, during, root.exists(), list(tmp_path.glob('.claude/*'))) == (True, 0, ['receiver.lock'], False, [])
 
 
@@ -2723,7 +2733,7 @@ def test_old_release_pending_topic_is_preserved_with_unknown_files(artifact, tmp
     root = tmp_path / 'root'
     topic = exchange.new_state('pending-synthetic',
                                {'channel': 'general', 'conversation_id': 'work', 'cursor': '0-0'}, 60)
-    exchange.open_exchange(root / 'state', 'pending-synthetic', topic)
+    open_exchange(root / 'state', 'pending-synthetic', topic)
     path = exchange.owned_state(root / 'state', 'pending-synthetic', topic)
     document = json.loads(path.read_text())
     path.write_text(json.dumps({key: value for key, value in {**document, 'pending': '3-0', 'deadline': 1}.items() if key != 'delivered'}))
@@ -2768,7 +2778,7 @@ def install_codex_with_saved_key(artifact, project, root):
 def test_self_archive_purge_runs_as_printed(artifact, tmp_path):
     root = tmp_path / 'root'
     install_codex_with_saved_key(artifact, tmp_path, root)
-    membership.remember(root, tmp_path, 'codex', 'review/main')
+    remember_topic(root, tmp_path, 'codex', 'review/main')
     removed = invoke(root / 'harness.pyz', 'uninstall', '--target', root, '--project', tmp_path, cwd=tmp_path)
     command = re.search(r'"purge_key_command": "((?:\\.|[^"\\])*)"', removed.stdout)[1]
     purge = subprocess.run(['/bin/sh', '-c', command], cwd=tmp_path, capture_output=True, text=True, timeout=15)
@@ -2781,7 +2791,7 @@ def test_self_archive_purge_removes_root(artifact, tmp_path, topic):
     root = tmp_path / "root with 'quotes' and $(touch injected)"
     source = install_codex_with_saved_key(artifact, tmp_path, root)
     if topic:
-        membership.remember(root, tmp_path, 'codex', topic)
+        remember_topic(root, tmp_path, 'codex', topic)
     removed = invoke(root / 'harness.pyz', 'uninstall', '--target', root, '--project', tmp_path, cwd=tmp_path)
     purge = subprocess.run(['/bin/sh', '-c', json.loads(removed.stdout)['purge_key_command']],
                            cwd=tmp_path, capture_output=True, text=True, timeout=15)
@@ -2972,7 +2982,7 @@ def install_with_unconfirmed_and_key(artifact, tmp_path):
     key.write_text('synthetic-key')
     key.chmod(0o600)
     state = exchange.new_state('s1', {'channel': 'general', 'conversation_id': 'main', 'cursor': '0-0'}, 600)
-    exchange.open_exchange(root / 'state', 's1', state)
+    open_exchange(root / 'state', 's1', state)
     path = exchange.owned_state(root / 'state', 's1')
     exchange.settle_read(path, '1-0', ['1-0'])
     return root, key
@@ -3018,7 +3028,7 @@ def test_discard_unconfirmed_command_fails_explicitly_on_readonly_parent(artifac
     assert invoke(artifact, 'install', *target_args, cwd=tmp_path).returncode == 0
     root = parent / 'root'
     state = exchange.new_state('s1', {'channel': 'general', 'conversation_id': 'main', 'cursor': '0-0'}, 600)
-    exchange.open_exchange(root / 'state', 's1', state)
+    open_exchange(root / 'state', 's1', state)
     exchange.settle_read(exchange.owned_state(root / 'state', 's1'), '1-0', ['1-0'])
     removed = json.loads(invoke(artifact, 'uninstall', '--target', root, '--project', tmp_path, '--purge-key', cwd=tmp_path).stdout)
     parent.chmod(0o500)
@@ -3087,9 +3097,9 @@ def test_full_e2e_harness_update_and_uninstall_zero_residue(artifact, tmp_path):
              for client in ('claude', 'codex', 'agy')]
     private_key_file(root / '.env', 'channel.key', b'secret')
     from polyagent_channels import membership
-    membership.remember(setup.canonical_path(root), setup.canonical_path(project), 'codex', 'work/main')
+    remember_topic(setup.canonical_path(root), setup.canonical_path(project), 'codex', 'work/main')
     state = exchange.new_state('s1', {'channel': 'work', 'conversation_id': 'main', 'cursor': '0-0'}, 600)
-    exchange.open_exchange(root / 'state', 's1', state)
+    open_exchange(root / 'state', 's1', state)
     (exchange.session_directory(root / 'state', 's1') / 'last-hook.json').write_text(json.dumps({
         'timestamp': 1.0, 'session_id': 's1', 'state': 'waiting',
     }))

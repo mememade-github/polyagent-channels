@@ -32,6 +32,17 @@ from polyagent_channels import cli, exchange, membership, setup, stdio_tools
 from polyagent_channels.client_config import apply_config
 
 
+def open_exchange(directory, session_id, state):
+    with exchange.locked_open_topic(directory, session_id, state) as result:
+        pass
+    return result['state']
+
+
+def remember_topic(root, project, client, label):
+    with membership.locked(root, project):
+        membership.save_added(root, project, client, label)
+
+
 def options(*arguments):
     result = cli.command_parser().parse_args(list(arguments))
     apply_config(result, list(arguments))
@@ -880,7 +891,7 @@ def test_connect_with_topic_returns_only_that_topic(connection_client):
 def test_membership_limit_refuses_before_session_state_changes(connection_client):
     session = connection_client
     for number in range(15):
-        membership.remember(session.root, session.root, 'codex', f'room-{number}/main')
+        remember_topic(session.root, session.root, 'codex', f'room-{number}/main')
     before = list(session.directory.glob('**/*'))
     with pytest.raises(ValueError, match='session_topic_limit'):
         session.invoke('connect', 'overflow')
@@ -1795,20 +1806,20 @@ def test_listening_topics_keep_their_slots(connection_client):
 def test_topic_that_gained_unconfirmed_work_is_not_replaced(tmp_path, monkeypatch):
     target = {'channel': 'general', 'conversation_id': 'main', 'cursor': '1-0'}
     state = {**exchange.new_state('native-self', target, 60), 'deadline': 1.0}
-    exchange.open_exchange(tmp_path, 'native-self', state)
+    open_exchange(tmp_path, 'native-self', state)
     path = exchange.owned_state(tmp_path, 'native-self')
     exchange.write_state(path, {**state, 'pending': ['2-0']})  # recorded after the replacement candidates were read
     monkeypatch.setattr(exchange, 'evictable_topic', lambda *_args: path)
     incoming = exchange.new_state('native-self', {'channel': 'work', 'conversation_id': 'main', 'cursor': '0-0'}, 60)
     with pytest.raises(ValueError, match='session_topic_limit'):
-        exchange.open_exchange(tmp_path, 'native-self', incoming)
+        open_exchange(tmp_path, 'native-self', incoming)
     assert exchange.read_state(path)['pending'] == ['2-0']
 
 
 def test_read_of_a_topic_replaced_meanwhile_names_the_cause(tmp_path):
     for number in range(exchange.MAX_SESSION_TOPICS + 1):
         target = {'channel': 'general', 'conversation_id': f'sent-{number}', 'cursor': '1-0'}
-        exchange.open_exchange(tmp_path, 'native-self', {**exchange.new_state('native-self', target, 60), 'deadline': 1.0 + number})
+        open_exchange(tmp_path, 'native-self', {**exchange.new_state('native-self', target, 60), 'deadline': 1.0 + number})
     replaced = exchange.session_directory(tmp_path, 'native-self') / exchange.topic_name(
         {'channel': 'general', 'conversation_id': 'sent-0'})
     with pytest.raises(ValueError, match='session_topic_replaced'):
@@ -1914,18 +1925,18 @@ def longest_state(pending_count):
 
 def test_two_pages_of_unconfirmed_work_with_the_longest_names_stay_readable(tmp_path):
     state = longest_state(200)
-    exchange.open_exchange(tmp_path, state['session_id'], state)
+    open_exchange(tmp_path, state['session_id'], state)
     assert exchange.read_state(exchange.owned_state(tmp_path, state['session_id']))['pending'] == state['pending']
 
 
 def test_state_too_large_to_read_back_is_refused(tmp_path):
-    exchange.open_exchange(tmp_path, 's' * 256, longest_state(1))
+    open_exchange(tmp_path, 's' * 256, longest_state(1))
     with pytest.raises(ValueError, match='session_state_full'):
         exchange.write_state(exchange.owned_state(tmp_path, 's' * 256), longest_state(1000))
 
 
 def test_refused_state_leaves_the_saved_one_readable(tmp_path):
-    exchange.open_exchange(tmp_path, 's' * 256, longest_state(1))
+    open_exchange(tmp_path, 's' * 256, longest_state(1))
     path = exchange.owned_state(tmp_path, 's' * 256)
     with contextlib.suppress(ValueError):
         exchange.write_state(path, longest_state(1000))
@@ -2221,7 +2232,7 @@ def fill_inactive_positions(session):
     for number in range(exchange.MAX_SESSION_TOPICS):
         target = {'channel': f'send-{number}', 'conversation_id': 'main', 'cursor': f'{number + 1}-0'}
         state = {**exchange.new_state('native-self', target, 60), 'deadline': 1.0 + number}
-        exchange.open_exchange(session.directory, 'native-self', state)
+        open_exchange(session.directory, 'native-self', state)
 
 
 @pytest.mark.parametrize('command', [['connect', 'work'], ['open', 'work', '--cursor', '0-0']])

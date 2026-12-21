@@ -36,12 +36,18 @@ def restore_sigterm_handler():
         signal.signal(signal.SIGTERM, previous)
 
 
+def open_exchange(directory, session_id, state):
+    with exchange.locked_open_topic(directory, session_id, state) as result:
+        pass
+    return result['state']
+
+
 def state(session='native-a', timeout=600):
     return exchange.new_state(session, TARGET, timeout)
 
 
 def opened(directory, session='native-a'):
-    exchange.open_exchange(directory, session, state(session))
+    open_exchange(directory, session, state(session))
     return exchange.owned_state(directory, session)
 
 
@@ -64,7 +70,7 @@ def notice(path, rows, session='native-a'):
 
 def test_shared_key_sessions_have_independent_state(tmp_path):
     for session in ('native-a', 'native-b'):
-        exchange.open_exchange(tmp_path, session, state(session))
+        open_exchange(tmp_path, session, state(session))
     assert exchange.owned_state(tmp_path, 'native-a') != exchange.owned_state(tmp_path, 'native-b')
 
 
@@ -72,7 +78,7 @@ def test_shared_key_sessions_have_independent_state(tmp_path):
 def test_list_states_skips_a_topic_removed_before_read(tmp_path, monkeypatch, read_step):
     removed = opened(tmp_path)
     remaining = {**TARGET, 'conversation_id': 'remaining'}
-    exchange.open_exchange(tmp_path, 'native-a', exchange.new_state('native-a', remaining, 600))
+    open_exchange(tmp_path, 'native-a', exchange.new_state('native-a', remaining, 600))
     kept = exchange.owned_state(tmp_path, 'native-a', remaining)
     original = getattr(type(removed), read_step)
 
@@ -109,7 +115,7 @@ def test_duplicate_open_serialized(tmp_path):
     def open_once():
         barrier.wait()
         try:
-            exchange.open_exchange(tmp_path, 'native-a', state())
+            open_exchange(tmp_path, 'native-a', state())
             return 'opened'
         except FileExistsError:
             return 'duplicate'
@@ -119,11 +125,12 @@ def test_duplicate_open_serialized(tmp_path):
 
 def test_expiry_reopen_and_close_target(tmp_path):
     expired = {**state(), 'deadline': time.time() - 1}
-    exchange.open_exchange(tmp_path, 'native-a', expired)
-    exchange.open_exchange(tmp_path, 'native-a', state())
+    open_exchange(tmp_path, 'native-a', expired)
+    open_exchange(tmp_path, 'native-a', state())
+    path = exchange.owned_state(tmp_path, 'native-a', TARGET)
     with pytest.raises(exchange.ExchangeMismatch):
-        exchange.close_exchange(tmp_path, 'native-a', {**TARGET, 'conversation_id': 'other'})
-    exchange.close_exchange(tmp_path, 'native-a', TARGET)
+        exchange.close_state(path, {**TARGET, 'conversation_id': 'other'})
+    exchange.close_state(path, TARGET)
     assert exchange.owned_state(tmp_path, 'native-a') is None
 
 
@@ -285,15 +292,15 @@ def test_reply_confirms_only_the_message_it_answers(tmp_path):
 def test_two_topics_redeliver_and_confirm_independently(tmp_path):
     first = state()
     second = exchange.new_state('native-a', {**TARGET, 'conversation_id': 'second'}, 600)
-    exchange.open_exchange(tmp_path, 'native-a', first)
-    exchange.open_exchange(tmp_path, 'native-a', second)
+    open_exchange(tmp_path, 'native-a', first)
+    open_exchange(tmp_path, 'native-a', second)
     paths = [exchange.owned_state(tmp_path, 'native-a', topic) for topic in (first, second)]
     for path in paths:
         exchange.settle_read(path, '9-0', ['9-0'])
     exchange.ack_exchange(tmp_path, 'native-a', second, '9-0')
-    exchange.close_exchange(tmp_path, 'native-a', second)
+    exchange.close_state(paths[1], second)
     with pytest.raises(ValueError, match='pending_ack_required'):
-        exchange.close_exchange(tmp_path, 'native-a', first)
+        exchange.close_state(paths[0], first)
     assert exchange.list_states(tmp_path, 'native-a') == [paths[0]] and exchange.read_state(paths[0])['pending'] == ['9-0']
 
 
@@ -321,9 +328,9 @@ def test_pending_message_blocks_close_until_confirmed(tmp_path):
     path = opened(tmp_path)
     exchange.settle_read(path, '2-0', ['2-0'])
     with pytest.raises(ValueError, match='pending_ack_required'):
-        exchange.close_exchange(tmp_path, 'native-a', TARGET)
+        exchange.close_state(path, TARGET)
     exchange.confirm_processed(path, '2-0')
-    exchange.close_exchange(tmp_path, 'native-a', TARGET)
+    exchange.close_state(path, TARGET)
     assert not path.exists()
 
 
@@ -340,7 +347,7 @@ def test_topic_closed_during_poll_gives_no_notice(tmp_path):
     path = opened(tmp_path)
     async def run():
         def handler(request):
-            exchange.close_exchange(tmp_path, 'native-a', TARGET)
+            exchange.close_state(path, TARGET)
             return httpx.Response(200, json={'messages': [{'id': '1-0', 'session_id': 'native-b'}], 'cursor': '1-0'})
         async with httpx.AsyncClient(base_url='http://synthetic/', transport=httpx.MockTransport(handler)) as client:
             return await exchange.next_notice(client, path, {'session_id': 'native-a', 'name': None}, 0)
@@ -351,7 +358,7 @@ def test_quiet_topic_does_not_delay_another(tmp_path, monkeypatch):
     paths = []
     for name in ('slow', 'fast'):
         topic = exchange.new_state('native-a', {**TARGET, 'conversation_id': name}, 600)
-        exchange.open_exchange(tmp_path, 'native-a', topic)
+        open_exchange(tmp_path, 'native-a', topic)
         paths.append(exchange.owned_state(tmp_path, 'native-a', topic))
     cancelled = []
     async def poll(client, path, reader, duration):
@@ -375,7 +382,7 @@ def test_topic_keeps_polling_after_a_page_without_a_notice(tmp_path, first_page)
     paths = []
     for channel in ('quiet', 'busy'):
         topic = exchange.new_state('native-a', {**TARGET, 'channel': channel}, 600)
-        exchange.open_exchange(tmp_path, 'native-a', topic)
+        open_exchange(tmp_path, 'native-a', topic)
         paths.append(exchange.owned_state(tmp_path, 'native-a', topic))
     pages = iter([first_page, {'messages': [{'id': '2-0', 'session_id': 'peer', 'to': 'native-a'}], 'cursor': '2-0'}])
     cursors = []
@@ -449,7 +456,7 @@ def test_two_topics_due_at_once_are_both_returned_and_neither_recorded(tmp_path)
     paths = []
     for name in ('first', 'second'):
         topic = exchange.new_state('native-a', {**TARGET, 'conversation_id': name}, 600)
-        exchange.open_exchange(tmp_path, 'native-a', topic)
+        open_exchange(tmp_path, 'native-a', topic)
         paths.append(exchange.owned_state(tmp_path, 'native-a', topic))
     async def run():
         async with client_for([{'id': '1-0', 'session_id': 'native-b', 'text': 'work'}]) as client:
@@ -494,10 +501,10 @@ def test_open_timeout_bounded(timeout):
 
 def test_topic_path_validation_and_small_bound(tmp_path):
     for number in range(16):
-        exchange.open_exchange(tmp_path, 'native-a', exchange.new_state(
+        open_exchange(tmp_path, 'native-a', exchange.new_state(
             'native-a', {**TARGET, 'conversation_id': 'topic_' + str(number)}, 600))
     with pytest.raises(ValueError, match='topic_limit'):
-        exchange.open_exchange(tmp_path, 'native-a', exchange.new_state(
+        open_exchange(tmp_path, 'native-a', exchange.new_state(
             'native-a', {**TARGET, 'conversation_id': 'overflow'}, 600))
     path = exchange.list_states(tmp_path, 'native-a')[0]
     wrong = path.with_name('topic-' + '0' * 64 + '.json')
@@ -609,7 +616,7 @@ def test_turn_end_renews_an_open_topic_and_leaves_a_lapsed_one(tmp_path, monkeyp
     live = exchange.new_state('native-a', {**TARGET, 'conversation_id': 'live'}, 60)
     lapsed = {**exchange.new_state('native-a', {**TARGET, 'conversation_id': 'lapsed'}, 60), 'deadline': time.time() - 1}
     for topic in (live, lapsed):
-        exchange.open_exchange(tmp_path, 'native-a', topic)
+        open_exchange(tmp_path, 'native-a', topic)
     selected = hook_options(tmp_path)
     selected.session_id = 'native-a'
     cli.renew_live_topics(selected)
@@ -705,7 +712,7 @@ def test_only_the_later_window_is_woken(tmp_path, two_windows, monkeypatch, caps
     earlier, later = two_windows
     monkeypatch.setattr(cli, 'read_secret', lambda path: 'synthetic-key')
     use_transport(monkeypatch, peer_stream([{'id': '1-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'work'}]))
-    exchange.open_exchange(tmp_path, 'shared-session', exchange.new_state('shared-session', {**TARGET, 'conversation_id': 'main'}, 600))
+    open_exchange(tmp_path, 'shared-session', exchange.new_state('shared-session', {**TARGET, 'conversation_id': 'main'}, 600))
     statuses = []
     for window in (earlier, later):
         monkeypatch.setattr('sys.stdin', io.StringIO(json.dumps({'session_id': 'shared-session', 'hook_event_name': 'Stop'})))
@@ -761,7 +768,7 @@ def window_reception(directory, window):
 
 def test_status_in_the_earlier_window_names_the_process_that_receives(tmp_path, two_windows):
     earlier, later = two_windows
-    exchange.open_exchange(tmp_path, 'shared-session', exchange.new_state('shared-session', TARGET, 600))
+    open_exchange(tmp_path, 'shared-session', exchange.new_state('shared-session', TARGET, 600))
     cli.record_hook(window_options(tmp_path, later), 'waiting')
     assert (window_reception(tmp_path, earlier), window_reception(tmp_path, later)[0]) == (
         ('other_process', cli.OTHER_PROCESS.format(process=later.pid)), 'waiting')
@@ -977,7 +984,7 @@ def test_clear_unlists_the_earlier_session_and_its_receiver_never_lists_it_again
     window = subprocess.Popen(['sleep', '600'])
     monkeypatch.setenv('CLAUDE_PID', str(window.pid))
     cli.remember_client_session(argparse.Namespace(state_dir=str(tmp_path), session_id='session-before-clear'))
-    exchange.open_exchange(tmp_path, 'session-before-clear',
+    open_exchange(tmp_path, 'session-before-clear',
                            exchange.new_state('session-before-clear', {**TARGET, 'conversation_id': 'main'}, 600))
     stream = peer_stream([{'id': '1-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'work'}])
     record = presence_handler(presence)
@@ -999,7 +1006,7 @@ def test_clear_unlists_the_earlier_session_and_its_receiver_never_lists_it_again
 
 
 def test_receiver_retries_after_service_failure_without_waking(tmp_path, monkeypatch, capsys):
-    exchange.open_exchange(tmp_path, 'native-a', exchange.new_state('native-a', {**TARGET, 'conversation_id': 'main'}, 600))
+    open_exchange(tmp_path, 'native-a', exchange.new_state('native-a', {**TARGET, 'conversation_id': 'main'}, 600))
     monkeypatch.setattr(cli, 'read_secret', lambda path: 'synthetic-key')
     monkeypatch.setattr(cli, 'ERROR_RETRY_SECONDS', 0)
     def refuse(request):
@@ -1151,7 +1158,7 @@ def test_watch_cycles_retries_initial_join_until_it_succeeds_then_keeps_it_clear
 
 def test_watch_once_records_expired_when_no_topic_is_live(tmp_path):
     expired = {**state(), 'deadline': time.time() - 1}
-    exchange.open_exchange(tmp_path, 'native-a', expired)
+    open_exchange(tmp_path, 'native-a', expired)
     selected = hook_options(tmp_path)
     selected.session_id = 'native-a'
     notices, listening = cli.watch_once(selected, 'synthetic-key')
@@ -1171,7 +1178,7 @@ def test_a_wake_after_an_outage_carries_only_the_wake_notice(tmp_path, monkeypat
         return stream.handle_request(request)
     use_transport(monkeypatch, httpx.MockTransport(handler))
     monkeypatch.setattr(cli.time, 'sleep', lambda delay: down.__setitem__(0, False))
-    exchange.open_exchange(tmp_path, 'idle-session', exchange.new_state('idle-session', {**TARGET, 'conversation_id': 'main'}, 600))
+    open_exchange(tmp_path, 'idle-session', exchange.new_state('idle-session', {**TARGET, 'conversation_id': 'main'}, 600))
     monkeypatch.setattr('sys.stdin', io.StringIO(json.dumps({'session_id': 'idle-session', 'hook_event_name': 'Stop'})))
     status = cli.run_hook(hook_options(tmp_path))
     assert (status, capsys.readouterr().err.strip()) == (2, cli.WAKE_NOTICE.format(topics='channel general conversation_id main'))
@@ -1238,7 +1245,7 @@ def due_notices(directory, *conversations):
     notices = []
     for name in conversations:
         topic = exchange.new_state('thread-under-test', {**TARGET, 'conversation_id': name}, 600)
-        exchange.open_exchange(directory, 'thread-under-test', topic)
+        open_exchange(directory, 'thread-under-test', topic)
         notices.append({'path': exchange.owned_state(directory, 'thread-under-test', topic), 'channel': 'general',
                         'conversation_id': name, 'through': '7-0'})
     return notices
@@ -1331,12 +1338,12 @@ def test_agy_status_probe_cannot_take_the_receivers_place(tmp_path, monkeypatch)
 
     monkeypatch.setattr(exchange, 'receiver_slot', paused_probe)
     with ThreadPoolExecutor(max_workers=2) as workers:
-        probe = workers.submit(cli.agy_receiver_running, selected)
+        probe = workers.submit(cli.agy_receiver_snapshot, selected)
         active = entered.wait(5)
         start = workers.submit(start_receiver)
         time.sleep(.05)
         release.set()
-    assert (active, probe.result(), start.result()) == (True, False, True)
+    assert (active, probe.result()[0], start.result()) == (True, False, True)
 
 
 def agy_installed_options(tmp_path, monkeypatch, command='status', *extra):
@@ -1468,7 +1475,7 @@ def test_agy_watch_refuses_another_process_without_hijacking_or_redelivering(tmp
         monkeypatch.setattr(cli.os, 'getppid', lambda: 22222)
         second = agy_installed_options(tmp_path, monkeypatch, 'watch', '--redeliver')
         error = run_agy_watch_expecting_error(second)
-        still_running = cli.agy_receiver_running(owner_options)
+        still_running = cli.agy_receiver_snapshot(owner_options)[0]
         saved_topic = exchange.read_state(path)
         saved_callback = cli.last_callback(owner_options)
     assert (error, still_running, saved_topic['notified'], saved_topic['delivered'],
@@ -1659,7 +1666,7 @@ def test_agy_legacy_takeover_refuses_original_caller_watch_redeliver(tmp_path, m
 
 def test_non_agy_watch_renews_open_topic_even_when_slot_is_held(tmp_path):
     short_deadline = time.time() + 60
-    exchange.open_exchange(tmp_path, 'codex-a', exchange.new_state('codex-a', TARGET, 60))
+    open_exchange(tmp_path, 'codex-a', exchange.new_state('codex-a', TARGET, 60))
     codex_path = exchange.owned_state(tmp_path, 'codex-a')
     with exchange.receiver_slot(codex_path.parent):
         codex_watch = cli.command_parser().parse_args(['--state-dir', str(tmp_path), '--client', 'codex', '--session-id', 'codex-a', 'watch'])
@@ -1671,7 +1678,7 @@ def test_non_agy_watch_renews_open_topic_even_when_slot_is_held(tmp_path):
 
 @pytest.mark.usefixtures('live_receiver_parent')
 def test_refused_agy_watch_does_not_renew_open_topic(tmp_path):
-    exchange.open_exchange(tmp_path, 'agy-a', exchange.new_state('agy-a', TARGET, 60))
+    open_exchange(tmp_path, 'agy-a', exchange.new_state('agy-a', TARGET, 60))
     agy_path = exchange.owned_state(tmp_path, 'agy-a')
     before_agy = exchange.read_state(agy_path)['deadline']
     with exchange.receiver_slot(agy_path.parent):
@@ -1738,7 +1745,7 @@ def test_owner_alive_rejects_nonpositive_pids_without_signaling(monkeypatch, pid
 
 @pytest.mark.parametrize('parent_pid', [0, -1])
 def test_agy_watch_refuses_nonpositive_parent_before_any_state_or_lock_effects(tmp_path, monkeypatch, parent_pid):
-    exchange.open_exchange(tmp_path, 'native-a', exchange.new_state('native-a', TARGET, 60))
+    open_exchange(tmp_path, 'native-a', exchange.new_state('native-a', TARGET, 60))
     path = exchange.owned_state(tmp_path, 'native-a')
     exchange.settle_read(path, '2-0', ['2-0'])
     exchange.mark_notified(path, '5-0')
@@ -1787,7 +1794,7 @@ def test_agy_watch_refuses_nonpositive_parent_without_disturbing_active_receiver
         monkeypatch.setattr(cli.os, 'getppid', lambda: 0)
         starting = agy_installed_options(tmp_path, monkeypatch, 'watch', '--redeliver')
         error = run_agy_watch_expecting_error(starting)
-        still_running = cli.agy_receiver_running(owner_options)
+        still_running = cli.agy_receiver_snapshot(owner_options)[0]
         saved_callback = cli.last_callback(owner_options)
     assert (error, still_running, saved_callback['owner_pid']) == (
         cli.AGY_OWNER_UNKNOWN_ERROR + ': ' + cli.AGY_OWNER_UNVERIFIABLE, True, 11111)
@@ -1919,7 +1926,7 @@ def test_failed_codex_queue_stays_due_and_is_reported_until_it_succeeds(tmp_path
 
 
 def test_receiver_retries_a_failed_notice_until_it_is_delivered(tmp_path, monkeypatch):
-    exchange.open_exchange(tmp_path, 'thread-under-test', exchange.new_state('thread-under-test', {**TARGET, 'conversation_id': 'main'}, 600))
+    open_exchange(tmp_path, 'thread-under-test', exchange.new_state('thread-under-test', {**TARGET, 'conversation_id': 'main'}, 600))
     monkeypatch.setattr(cli, 'read_secret', lambda path: 'synthetic-key')
     monkeypatch.setattr(cli, 'ERROR_RETRY_SECONDS', 0)
     use_transport(monkeypatch, peer_stream([{'id': '1-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'work'}]))
@@ -2052,7 +2059,7 @@ def test_closed_topic_during_retry_sleep_skips_retry_without_error(tmp_path, mon
     marked = spy_mark_notified(monkeypatch)
     target = {**TARGET, 'conversation_id': 'first'}
     selected, result, calls, sleeps = retry_codex_queue(
-        tmp_path, monkeypatch, [first], lambda: exchange.close_exchange(tmp_path, 'thread-under-test', target))
+        tmp_path, monkeypatch, [first], lambda: exchange.close_state(first['path'], target))
     tracked = tracked_topics(selected)
     assert (result, len(calls), sleeps, first['path'].exists(), marked, tracked,
             selected.notice_failed) == (
@@ -2399,7 +2406,7 @@ def test_codex_connect_during_idle_watch_shutdown_still_wakes_on_peer_message(
     if idle_state == 'expired':
         old_target = {'channel': 'old', 'conversation_id': 'main', 'cursor': '1-0'}
         old_state = {**exchange.new_state('thread-e2e', old_target, 60), 'deadline': 1.0}
-        exchange.open_exchange(options.state_dir, 'thread-e2e', old_state)
+        open_exchange(options.state_dir, 'thread-e2e', old_state)
     report = exchange.session_directory(options.state_dir, 'thread-e2e') / 'last-hook.json'
     report.parent.mkdir(parents=True, exist_ok=True)
     exchange.write_state(report, {'session_id': 'thread-e2e', 'state': 'waiting', 'timestamp': time.time()})
@@ -2549,7 +2556,7 @@ def test_codex_connect_during_mid_handoff_keeps_watch_without_duplicate_queue(tm
     membership.save_topics(root, {str(setup.canonical_path(tmp_path / 'project')): {'codex': ['work/main']}})
     options = argparse.Namespace(client='codex', config=str(root / 'config.json'), state_dir=str(root / 'state'))
     work_target = {'channel': 'work', 'conversation_id': 'main', 'cursor': '0-0'}
-    exchange.open_exchange(options.state_dir, 'thread-e2e', exchange.new_state('thread-e2e', work_target, 60))
+    open_exchange(options.state_dir, 'thread-e2e', exchange.new_state('thread-e2e', work_target, 60))
     ready = tmp_path / 'ready'
     release = tmp_path / 'release'
     paused_runner = tmp_path / 'paused_watch.py'
@@ -3038,7 +3045,7 @@ def test_save_topics_oserror_restores_existing_topic_position_and_keeps_membersh
 def test_receiver_exit_paths_run_finish_removal_after_uninstall(tmp_path, monkeypatch, outcome):
     root, project, watch_opts = installed_codex_options(tmp_path, monkeypatch, 'native-a', 'watch')
     state = exchange.new_state('native-a', {'channel': 'general', 'conversation_id': 'main', 'cursor': '0-0'}, 600)
-    exchange.open_exchange(watch_opts.state_dir, 'native-a', state)
+    open_exchange(watch_opts.state_dir, 'native-a', state)
     diagnostic = exchange.session_directory(watch_opts.state_dir, 'native-a') / 'last-hook.json'
     exchange.write_state(diagnostic, {'timestamp': 1.0, 'session_id': 'native-a', 'state': 'waiting'})
 
@@ -3067,7 +3074,7 @@ def test_concurrent_ack_during_connect_save_error_is_never_clobbered(tmp_path, m
     root, project, connect_opts = installed_codex_options(tmp_path, monkeypatch, 'native-a', 'connect', 'work')
     membership.save_topics(root, {str(setup.canonical_path(project)): {'codex': ['general/main']}})
     target = {'channel': 'work', 'conversation_id': 'main'}
-    exchange.open_exchange(connect_opts.state_dir, 'native-a', exchange.new_state('native-a', {**target, 'cursor': '0-0'}, 600))
+    open_exchange(connect_opts.state_dir, 'native-a', exchange.new_state('native-a', {**target, 'cursor': '0-0'}, 600))
     path = exchange.owned_state(connect_opts.state_dir, 'native-a', target)
     exchange.settle_read(path, '3-0', ['3-0'])
     monkeypatch.setattr(cli, 'receive_cursor', lambda opts, key: '3-0')
@@ -3129,7 +3136,7 @@ def test_finish_removal_waits_for_uninstall_lifecycle_lock_and_cleans_root(tmp_p
 
     root, _, watch_opts = installed_codex_options(tmp_path, monkeypatch, 'native-a', 'watch')
     state = exchange.new_state('native-a', {'channel': 'general', 'conversation_id': 'main', 'cursor': '0-0'}, 600)
-    exchange.open_exchange(watch_opts.state_dir, 'native-a', state)
+    open_exchange(watch_opts.state_dir, 'native-a', state)
     finished = Event()
 
     def run_finish():
@@ -3153,7 +3160,7 @@ def test_finish_removal_preserves_concurrent_reinstall_after_lock_release(tmp_pa
 
     root, _, watch_opts = installed_codex_options(tmp_path, monkeypatch, 'native-a', 'watch')
     state = exchange.new_state('native-a', {'channel': 'general', 'conversation_id': 'main', 'cursor': '0-0'}, 600)
-    exchange.open_exchange(watch_opts.state_dir, 'native-a', state)
+    open_exchange(watch_opts.state_dir, 'native-a', state)
     finished = Event()
 
     def run_finish():
@@ -3196,7 +3203,7 @@ def test_finish_removal_waiting_blocks_on_shared_lock_and_cleans_in_same_lock(tm
 
     root, _, watch_opts = installed_codex_options(tmp_path, monkeypatch, 'native-a', 'watch')
     state = exchange.new_state('native-a', {'channel': 'general', 'conversation_id': 'main', 'cursor': '0-0'}, 600)
-    exchange.open_exchange(watch_opts.state_dir, 'native-a', state)
+    open_exchange(watch_opts.state_dir, 'native-a', state)
     finished = Event()
 
     def run_waiting():
