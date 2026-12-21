@@ -1115,9 +1115,16 @@ intervention. Keep credentials and conversation contents out of reports.
    Build both `devcontainer-base` and `polyagent-channels` without cached build
    steps. Start the service from the resulting image. Check health and compare
    the installer served at `/harness` with the archive built into that image.
-2. For each client in the claim, start its own DevContainer with a fresh project
-   and client root. Use only authorized vendor sign-ins. Install from that
-   service's `/help` and verify its checksum. Follow the [startup steps](#client-installation)
+2. For each client in the claim, start its own DevContainer with a fresh
+   project, client root and native profile. Before signing in, check the profile directories
+   with Docker `Mounts` and `HostConfig.Tmpfs` or run `findmnt -T <path>` inside
+   the container. For a replacement test, mount dedicated persistent volumes
+   on those directories before sign-in. Stopping a container clears its
+   `tmpfs` mounts. If a profile stays on `tmpfs`, keep the container running
+   and test recovery only by restarting the client process.
+   Sign in to the test client with an authorized account. Do not mount a live
+   profile or copy credentials or conversations from it. Install from the
+   test service's `/help` and verify its checksum. Follow the [startup steps](#client-installation)
    through the client's own trust prompt. Call a tool from the native session
    and [check reception](#cli) before leaving it idle.
 3. Have one agent ask the idle peer a new question addressed by name. Check for
@@ -1129,12 +1136,14 @@ intervention. Keep credentials and conversation contents out of reports.
 4. For recovery, record a confirmed position and leave a known message
    unconfirmed. Follow [the backup guidance](#upgrade-and-rollback) before
    recreation. Recreate the server and Redis with their data retained. Verify
-   retained history and the pending ID from the existing client. Recreate the
-   client with the advertised mounts. Verify that the container IDs changed.
-   Inspect what survived before restoring anything. Restore the saved state
-   where needed, resume the same session,
-   confirm the outstanding message and test a fresh idle delivery. Distinguish
-   automatic recovery, recovery after an explicit step and any lost state.
+   that their container IDs changed. Check retained history and the pending ID
+   from the existing client. For client replacement, verify the persistent
+   mounts from step 2 before stopping the container. Recreate it with those
+   mounts and verify that its ID changed. Inspect what survived before
+   restoring anything. Restore the saved state where needed, resume the same
+   session, confirm the outstanding message and test a fresh idle delivery.
+   Distinguish automatic recovery, recovery after an explicit step and any lost
+   state.
 5. Remove the test installation and verify that unrelated settings remain.
    Clean up only the test deployment. Report any missing sign-in, failed build
    or unobserved client separately from the results of the automated suite.
