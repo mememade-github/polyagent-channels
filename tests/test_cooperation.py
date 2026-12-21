@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from threading import Barrier, Event
 from unittest.mock import patch
@@ -19,8 +19,10 @@ from unittest.mock import patch
 import httpx
 import pytest
 
+from helpers import open_exchange
 from polyagent_channels import cli, exchange
 from polyagent_channels.client_config import apply_config
+from polyagent_channels.native_settings import canonical_path, wrapper_content
 
 
 TARGET = {'channel': 'general', 'conversation_id': 'work', 'cursor': '0-0'}
@@ -34,12 +36,6 @@ def restore_sigterm_handler():
         yield
     finally:
         signal.signal(signal.SIGTERM, previous)
-
-
-def open_exchange(directory, session_id, state):
-    with exchange.locked_open_topic(directory, session_id, state) as result:
-        pass
-    return result['state']
 
 
 def state(session='native-a', timeout=600):
@@ -2269,14 +2265,14 @@ def prepare_codex_mcp_env(tmp_path, monkeypatch, url):
     runner.write_text(f'import sys\nsys.path.insert(0, {source_root!r})\nfrom polyagent_channels import cli\ncli.main()\n')
     wrapper = root / 'bin/channels'
     wrapper.parent.mkdir()
-    wrapper.write_bytes(setup.wrapper_content(Path(sys.executable), root))
+    wrapper.write_bytes(wrapper_content(Path(sys.executable), root))
     binding = setup.native_binding(project, 'codex')
     binding.parent.mkdir()
     binding.write_text(setup.CODEX_SETTING + setup.codex_block(wrapper))
     (root / 'install-manifest.json').write_text(json.dumps({
         'version': 1, 'files': {}, 'hooks': [setup.binding_record(root, project, 'codex')],
     }))
-    membership.save_topics(root, {str(setup.canonical_path(project)): {'codex': []}})
+    membership.save_topics(root, {str(canonical_path(project)): {'codex': []}})
     fake_bin = tmp_path / 'bin'
     fake_bin.mkdir()
     queued = tmp_path / 'queued.jsonl'
@@ -2554,7 +2550,7 @@ def test_codex_connect_during_mid_handoff_keeps_watch_without_duplicate_queue(tm
     threading = __import__('threading')
     threading.Thread(target=server.serve_forever, daemon=True).start()
     root, queued = prepare_codex_mcp_env(tmp_path, monkeypatch, f'http://127.0.0.1:{port}')
-    membership.save_topics(root, {str(setup.canonical_path(tmp_path / 'project')): {'codex': ['work/main']}})
+    membership.save_topics(root, {str(canonical_path(tmp_path / 'project')): {'codex': ['work/main']}})
     options = argparse.Namespace(client='codex', config=str(root / 'config.json'), state_dir=str(root / 'state'))
     work_target = {'channel': 'work', 'conversation_id': 'main', 'cursor': '0-0'}
     open_exchange(options.state_dir, 'thread-e2e', exchange.new_state('thread-e2e', work_target, 60))
@@ -2769,6 +2765,7 @@ def test_codex_watch_blocked_before_slot_past_start_timeout_is_not_duplicated_an
             queued_after_stop) == (False, False, True, 1, True, 0, True, [])
 
 
+@pytest.mark.usefixtures('live_receiver_parent')
 def test_agy_idle_exit_releases_receiver_and_owner_locks_inside_session_lock(tmp_path, monkeypatch):
     from polyagent_channels import membership, setup
 
@@ -2782,9 +2779,8 @@ def test_agy_idle_exit_releases_receiver_and_owner_locks_inside_session_lock(tmp
     (root / 'install-manifest.json').write_text(json.dumps({
         'version': 1, 'files': {}, 'hooks': [setup.binding_record(root, project, 'agy')],
     }))
-    membership.save_topics(root, {str(setup.canonical_path(project)): {'agy': []}})
+    membership.save_topics(root, {str(canonical_path(project)): {'agy': []}})
     monkeypatch.chdir(project)
-    monkeypatch.setenv('POLYAGENT_CHANNELS_AGY_PID', str(os.getpid()))
     parsed = cli.command_parser().parse_args([
         '--config', str(root / 'config.json'), '--client', 'agy', '--session-id', 'agy-idle',
         '--project', str(project), 'watch'])
@@ -2810,12 +2806,12 @@ def test_agy_idle_exit_releases_receiver_and_owner_locks_inside_session_lock(tmp
 
 @pytest.mark.parametrize('mode', ['connect', 'open'])
 def test_concurrent_connect_and_open_at_15_topics_wait_for_rollback(tmp_path, monkeypatch, mode):
-    from polyagent_channels import identity, membership, setup
+    from polyagent_channels import identity, membership
 
     root, project, opts_a = installed_codex_options(tmp_path, monkeypatch, 'session-a', 'connect', 'work')
     b_command = ('open', 'allowed', '--cursor', '0-0') if mode == 'open' else ('connect', 'allowed')
     _, _, opts_b = installed_codex_options(tmp_path, monkeypatch, 'session-b', *b_command)
-    canonical = str(setup.canonical_path(project))
+    canonical = str(canonical_path(project))
     initial = [f't-{number}/main' for number in range(identity.MAX_SESSION_TOPICS - 1)]
     membership.save_topics(root, {canonical: {'codex': initial}})
     monkeypatch.setattr(cli, 'service_cursor', lambda opts, key: '0-0')
@@ -2857,7 +2853,7 @@ def test_concurrent_connect_and_open_at_15_topics_wait_for_rollback(tmp_path, mo
     with pytest.raises(OSError, match='disk full'):
         cli.connect_topics(opts_a, 'synthetic-key')
     b_thread[0].join(timeout=5)
-    final_topics = membership.topics(root, setup.canonical_path(project), 'codex')
+    final_topics = membership.topics(root, canonical_path(project), 'codex')
     assert (b_blocked_while_a_held_lock, b_result[0][0], 'work/main' in final_topics,
             'allowed/main' in final_topics, len(final_topics)) == (
         [True], 'ok', False, True, identity.MAX_SESSION_TOPICS)
@@ -2992,11 +2988,11 @@ def connect_attempt(opts, start):
 
 
 def test_concurrent_16th_topic_connects_serialize_without_orphaned_topic_file(tmp_path, monkeypatch):
-    from polyagent_channels import membership, setup
+    from polyagent_channels import membership
 
     root, project, opts_a = installed_codex_options(tmp_path, monkeypatch, 'session-a', 'connect', 'work-a')
     _, _, opts_b = installed_codex_options(tmp_path, monkeypatch, 'session-b', 'connect', 'work-b')
-    membership.save_topics(root, {str(setup.canonical_path(project)): {
+    membership.save_topics(root, {str(canonical_path(project)): {
         'codex': ['general/main', *(f'room-{number}/main' for number in range(14))],
     }})
     monkeypatch.setattr(cli, 'receive_cursor', lambda opts, key: '0-0')
@@ -3012,10 +3008,10 @@ def test_concurrent_16th_topic_connects_serialize_without_orphaned_topic_file(tm
 
 
 def test_save_topics_oserror_removes_new_topic_file_and_keeps_memberships(tmp_path, monkeypatch):
-    from polyagent_channels import membership, setup
+    from polyagent_channels import membership
 
     root, project, connect_opts = installed_codex_options(tmp_path, monkeypatch, 'native-a', 'connect', 'work')
-    membership.save_topics(root, {str(setup.canonical_path(project)): {'codex': ['general/main']}})
+    membership.save_topics(root, {str(canonical_path(project)): {'codex': ['general/main']}})
     before_joined = (root / 'joined-topics.json').read_bytes()
     monkeypatch.setattr(cli, 'receive_cursor', lambda opts, key: '0-0')
     monkeypatch.setattr(membership, 'save_topics', lambda *args: (_ for _ in ()).throw(OSError('disk full')))
@@ -3026,11 +3022,11 @@ def test_save_topics_oserror_removes_new_topic_file_and_keeps_memberships(tmp_pa
 
 
 def test_save_topics_oserror_restores_existing_topic_position_and_keeps_memberships(tmp_path, monkeypatch):
-    from polyagent_channels import membership, setup
+    from polyagent_channels import membership
 
     root, project, open_opts = installed_codex_options(
         tmp_path, monkeypatch, 'native-a', 'open', 'work', '--cursor', '0-0')
-    membership.save_topics(root, {str(setup.canonical_path(project)): {'codex': ['general/main']}})
+    membership.save_topics(root, {str(canonical_path(project)): {'codex': ['general/main']}})
     before_joined = (root / 'joined-topics.json').read_bytes()
     target = {'channel': 'work', 'conversation_id': 'main'}
     exchange.remember_position(open_opts.state_dir, 'native-a', target, '5-0')
@@ -3070,10 +3066,10 @@ def test_receiver_exit_paths_run_finish_removal_after_uninstall(tmp_path, monkey
 
 
 def test_concurrent_ack_during_connect_save_error_is_never_clobbered(tmp_path, monkeypatch):
-    from polyagent_channels import membership, setup
+    from polyagent_channels import membership
 
     root, project, connect_opts = installed_codex_options(tmp_path, monkeypatch, 'native-a', 'connect', 'work')
-    membership.save_topics(root, {str(setup.canonical_path(project)): {'codex': ['general/main']}})
+    membership.save_topics(root, {str(canonical_path(project)): {'codex': ['general/main']}})
     target = {'channel': 'work', 'conversation_id': 'main'}
     open_exchange(connect_opts.state_dir, 'native-a', exchange.new_state('native-a', {**target, 'cursor': '0-0'}, 600))
     path = exchange.owned_state(connect_opts.state_dir, 'native-a', target)
@@ -3097,10 +3093,10 @@ def test_concurrent_ack_during_connect_save_error_is_never_clobbered(tmp_path, m
 
 
 def test_save_topics_oserror_with_16_inactive_positions_preserves_oldest_position(tmp_path, monkeypatch):
-    from polyagent_channels import membership, setup
+    from polyagent_channels import membership
 
     root, project, connect_opts = installed_codex_options(tmp_path, monkeypatch, 'native-a', 'connect', 'work')
-    membership.save_topics(root, {str(setup.canonical_path(project)): {'codex': ['general/main']}})
+    membership.save_topics(root, {str(canonical_path(project)): {'codex': ['general/main']}})
     for index in range(16):
         exchange.remember_position(connect_opts.state_dir, 'native-a',
                                    {'channel': f'send-{index}', 'conversation_id': 'main'}, f'{index + 1}-0')
@@ -3117,12 +3113,12 @@ def test_save_topics_oserror_with_16_inactive_positions_preserves_oldest_positio
 
 @pytest.mark.parametrize('existing', [False, True])
 def test_topic_write_oserror_restores_joined_topics_json(tmp_path, monkeypatch, existing):
-    from polyagent_channels import membership, setup
+    from polyagent_channels import membership
 
     root, project, connect_opts = installed_codex_options(tmp_path, monkeypatch, 'native-a', 'connect', 'work')
     joined_file = root / 'joined-topics.json'
     if existing:
-        membership.save_topics(root, {str(setup.canonical_path(project)): {'codex': ['general/main']}})
+        membership.save_topics(root, {str(canonical_path(project)): {'codex': ['general/main']}})
     before_joined = joined_file.read_bytes() if existing else None
     monkeypatch.setattr(cli, 'receive_cursor', lambda opts, key: '0-0')
     monkeypatch.setattr(exchange, 'write_state', lambda *args: (_ for _ in ()).throw(OSError('topic disk full')))
@@ -3224,10 +3220,10 @@ def test_finish_removal_waiting_blocks_on_shared_lock_and_cleans_in_same_lock(tm
 
 
 def test_connect_at_topic_limit_preserves_joined_topics_inode(tmp_path, monkeypatch):
-    from polyagent_channels import membership, setup
+    from polyagent_channels import membership
 
     root, project, connect_opts = installed_codex_options(tmp_path, monkeypatch, 'native-a', 'connect', 'work')
-    membership.save_topics(root, {str(setup.canonical_path(project)): {
+    membership.save_topics(root, {str(canonical_path(project)): {
         'codex': ['general/main', *(f'room-{index}/main' for index in range(15))],
     }})
     before_inode = (root / 'joined-topics.json').stat().st_ino
@@ -3238,10 +3234,10 @@ def test_connect_at_topic_limit_preserves_joined_topics_inode(tmp_path, monkeypa
 
 
 def test_connect_at_topic_limit_on_readonly_root_raises_session_topic_limit(tmp_path, monkeypatch):
-    from polyagent_channels import membership, setup
+    from polyagent_channels import membership
 
     root, project, connect_opts = installed_codex_options(tmp_path, monkeypatch, 'native-a', 'connect', 'work')
-    membership.save_topics(root, {str(setup.canonical_path(project)): {
+    membership.save_topics(root, {str(canonical_path(project)): {
         'codex': ['general/main', *(f'room-{index}/main' for index in range(15))],
     }})
     monkeypatch.setattr(cli, 'receive_cursor', lambda opts, key: '0-0')
@@ -3254,10 +3250,10 @@ def test_connect_at_topic_limit_on_readonly_root_raises_session_topic_limit(tmp_
 
 
 def test_connect_with_unreadable_joined_topics_raises_membership_invalid(tmp_path, monkeypatch):
-    from polyagent_channels import membership, setup
+    from polyagent_channels import membership
 
     root, project, connect_opts = installed_codex_options(tmp_path, monkeypatch, 'native-a', 'connect', 'work')
-    membership.save_topics(root, {str(setup.canonical_path(project)): {'codex': ['general/main']}})
+    membership.save_topics(root, {str(canonical_path(project)): {'codex': ['general/main']}})
     joined = root / 'joined-topics.json'
     monkeypatch.setattr(cli, 'receive_cursor', lambda opts, key: '0-0')
     joined.chmod(0o000)
@@ -3269,11 +3265,11 @@ def test_connect_with_unreadable_joined_topics_raises_membership_invalid(tmp_pat
 
 
 def test_connect_at_topic_limit_with_symlinked_joined_topics_raises_limit_and_keeps_symlink(tmp_path, monkeypatch):
-    from polyagent_channels import membership, setup
+    from polyagent_channels import membership
 
     root, project, connect_opts = installed_codex_options(tmp_path, monkeypatch, 'native-a', 'connect', 'work')
     target = tmp_path / 'external-joined.json'
-    target.write_text(json.dumps({str(setup.canonical_path(project)): {
+    target.write_text(json.dumps({str(canonical_path(project)): {
         'codex': ['general/main', *(f'room-{index}/main' for index in range(15))],
     }}))
     joined = root / 'joined-topics.json'
@@ -3285,10 +3281,10 @@ def test_connect_at_topic_limit_with_symlinked_joined_topics_raises_limit_and_ke
 
 
 def test_topic_write_value_error_restores_joined_topics_and_preserves_oldest_position(tmp_path, monkeypatch):
-    from polyagent_channels import membership, setup
+    from polyagent_channels import membership
 
     root, project, connect_opts = installed_codex_options(tmp_path, monkeypatch, 'native-a', 'connect', 'work')
-    membership.save_topics(root, {str(setup.canonical_path(project)): {'codex': ['general/main']}})
+    membership.save_topics(root, {str(canonical_path(project)): {'codex': ['general/main']}})
     for index in range(16):
         exchange.remember_position(connect_opts.state_dir, 'native-a',
                                    {'channel': f'send-{index}', 'conversation_id': 'main'}, f'{index + 1}-0')
@@ -3300,3 +3296,108 @@ def test_topic_write_value_error_restores_joined_topics_and_preserves_oldest_pos
     send0 = exchange.owned_state(connect_opts.state_dir, 'native-a', {'channel': 'send-0', 'conversation_id': 'main'})
     assert ((root / 'joined-topics.json').read_bytes(), send0 is not None, exchange.read_state(send0)['cursor']) == (
         before_joined, True, '1-0')
+
+
+def test_probe_lock_during_uninstall_never_resurrects_receiver_lock(tmp_path, monkeypatch):
+    import threading
+    from polyagent_channels import setup, state_cleanup, stdio_tools
+
+    root, project, watch_opts = installed_codex_options(tmp_path, monkeypatch, 'native-a', 'watch')
+    manifest = json.loads((root / 'install-manifest.json').read_text())
+    manifest['files'] = {'config.json': state_cleanup.digest((root / 'config.json').read_bytes())}
+    (root / 'install-manifest.json').write_text(json.dumps(manifest))
+    session_dir = exchange.session_directory(watch_opts.state_dir, 'native-a')
+    session_dir.mkdir(parents=True, exist_ok=True)
+    lock = session_dir / 'receiver.lock'
+    lock.write_bytes(b'')
+    original_open = os.open
+    original_remove = state_cleanup.remove_idle_locks
+    open_fired = [False]
+    at_open = Event()
+    resume_open = Event()
+    observed = {}
+
+    def gated_open(path, *args, **kwargs):
+        if not open_fired[0] and Path(path) == lock:
+            open_fired[0] = True
+            at_open.set()
+            resume_open.wait(timeout=5)
+        return original_open(path, *args, **kwargs)
+
+    def run_probe():
+        observed['slot_free'] = stdio_tools.slot_is_free(lock)
+
+    monkeypatch.setattr(os, 'open', gated_open)
+    probe_thread = threading.Thread(target=run_probe)
+    probe_thread.start()
+    parked = at_open.wait(timeout=5)
+
+    def resume_probe_after_remove(directory):
+        original_remove(directory)
+        resume_open.set()
+        probe_thread.join(timeout=5)
+        observed['exists_after_probe'] = lock.exists()
+
+    monkeypatch.setattr(state_cleanup, 'remove_idle_locks', resume_probe_after_remove)
+    stdout = io.StringIO()
+    try:
+        with redirect_stdout(stdout):
+            code = setup.main(['uninstall', '--target', str(root), '--project', str(project), '--purge-key'])
+    finally:
+        resume_open.set()
+        probe_thread.join(timeout=5)
+    report = json.loads(stdout.getvalue())
+    assert (parked, code, observed['slot_free'], observed['exists_after_probe'], report['kept'], root.exists()) == (
+        True, 0, False, False, [], False)
+
+
+def test_probe_lock_detects_mid_open_unlink_or_replacement_and_invalid_targets(tmp_path, monkeypatch):
+    held = tmp_path / 'held.lock'
+    held.write_bytes(b'')
+    held_fd = os.open(held, os.O_RDWR)
+    try:
+        fcntl.flock(held_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        held_state = exchange.probe_lock(held)
+    finally:
+        os.close(held_fd)
+    free_state = exchange.probe_lock(held)
+    missing = tmp_path / 'missing.lock'
+    missing_state = exchange.probe_lock(missing)
+    link = tmp_path / 'link.lock'
+    link.symlink_to(held)
+    link_state = exchange.probe_lock(link)
+    hardlink = tmp_path / 'hard.lock'
+    os.link(held, hardlink)
+    hardlink_state = exchange.probe_lock(hardlink)
+    hardlink.unlink()
+    nonempty = tmp_path / 'nonempty.lock'
+    nonempty.write_bytes(b'x')
+    nonempty_state = exchange.probe_lock(nonempty)
+    original_flock = fcntl.flock
+    unlink_fired = [False]
+
+    def unlink_then_flock(fd, op):
+        if not unlink_fired[0]:
+            unlink_fired[0] = True
+            held.unlink(missing_ok=True)
+        return original_flock(fd, op)
+
+    monkeypatch.setattr(fcntl, 'flock', unlink_then_flock)
+    unlinked_mid_probe = exchange.probe_lock(held)
+    monkeypatch.setattr(fcntl, 'flock', original_flock)
+    replaced = tmp_path / 'replaced.lock'
+    replaced.write_bytes(b'')
+    replace_fired = [False]
+
+    def replace_then_flock(fd, op):
+        if not replace_fired[0]:
+            replace_fired[0] = True
+            replaced.unlink(missing_ok=True)
+            replaced.write_bytes(b'')
+        return original_flock(fd, op)
+
+    monkeypatch.setattr(fcntl, 'flock', replace_then_flock)
+    replaced_mid_probe = exchange.probe_lock(replaced)
+    assert (held_state, free_state, missing_state, missing.exists(), link_state, hardlink_state,
+            nonempty_state, unlinked_mid_probe, held.exists(), replaced_mid_probe) == (
+        'held', 'free', None, False, None, None, None, None, False, None)

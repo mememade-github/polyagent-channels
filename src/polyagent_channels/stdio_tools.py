@@ -303,7 +303,7 @@ def report_stamp(report):
 
 
 def slot_is_free(lock):
-    return exchange.probe_lock(lock) == 'free'
+    return lock is not None and exchange.probe_lock(lock) == 'free'
 
 
 def report_ready(report, previous, process):

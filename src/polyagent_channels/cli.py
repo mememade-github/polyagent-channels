@@ -532,7 +532,8 @@ def selected_adapter(options):
 
 def session_name(options):
     """Use the explicit name or the name of this client's deepest installed project."""
-    from polyagent_channels.setup import canonical_path, installed_project, manifest_data, recorded_bindings
+    from polyagent_channels.native_settings import canonical_path
+    from polyagent_channels.setup import installed_project, manifest_data, recorded_bindings
     name = getattr(options, 'name', None)
     if name is not None:
         return name
@@ -595,7 +596,8 @@ def ensure_topic(options, key):
 
 
 def membership_owner(options):
-    from polyagent_channels.setup import canonical_path, installed_project
+    from polyagent_channels.native_settings import canonical_path
+    from polyagent_channels.setup import installed_project
     root = canonical_path(installation_root(options))
     client = selected_adapter(options)
     return root, installed_project(root, canonical_path(options.project), client), client
@@ -732,7 +734,8 @@ def installation_root(options):
 
 
 def binding_diagnostics(options):
-    from polyagent_channels.setup import canonical_path, hook_binding_status, installed_project, native_resume_command
+    from polyagent_channels.native_settings import canonical_path
+    from polyagent_channels.setup import hook_binding_status, installed_project, native_resume_command
     adapter = selected_adapter(options)
     if adapter == 'cli':
         return {}
@@ -1131,7 +1134,8 @@ def binding_removed(options):
     """Uninstall removed this receiver's project and client, whether or not other installations keep the root."""
     if not options.config:
         return False
-    from polyagent_channels.setup import canonical_path, installed_project
+    from polyagent_channels.native_settings import canonical_path
+    from polyagent_channels.setup import installed_project
     return installed_project(canonical_path(installation_root(options)), canonical_path(options.project), options.client) is None
 
 

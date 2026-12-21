@@ -21,14 +21,22 @@ SERVICE_PATH = re.compile(r'(/(?!\.\.?(?:/|$))[A-Za-z0-9._~-]+)*/?')
 UNSPLIT_CHARACTERS = re.compile('[?#\x00-\x20\x7f]')
 
 
+def absolute_path(value):
+    expanded = Path(value).expanduser()
+    return expanded.absolute()
+
+
 def default_root():
     """Resolve the client root at call time."""
-    return Path(os.environ.get('CHANNEL_ROOT') or Path.home() / DEFAULT_ROOT).expanduser().absolute()
+    configured = os.getenv('CHANNEL_ROOT')
+    if configured:
+        return absolute_path(configured)
+    return absolute_path(Path.home() / DEFAULT_ROOT)
 
 
 def installation_root(config):
     if config:
-        return Path(config).expanduser().absolute().parent
+        return absolute_path(config).parent
     return default_root()
 
 

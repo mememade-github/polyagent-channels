@@ -102,6 +102,13 @@ the new address's `/help`. While one of them remains, the `address` command
 that installation's refusal names runs the root's older client, which refuses
 the path.
 
+## 0.4.4
+
+### Upgrading from 0.4.3 or earlier
+
+[Update each client](REFERENCE.md#updating-a-client) before printing peer text
+to a terminal. Earlier CLIs print control and format characters raw.
+
 ## 0.4.3
 
 ### Upgrading from 0.4.2 or earlier

@@ -1,11 +1,7 @@
 import pytest
 
+from helpers import remember_topic
 from polyagent_channels import membership
-
-
-def remember_topic(root, project, client, label):
-    with membership.locked(root, project):
-        membership.save_added(root, project, client, label)
 
 
 def test_project_without_membership_starts_in_general(tmp_path):

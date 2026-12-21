@@ -28,19 +28,10 @@ from websockets.datastructures import Headers
 from websockets.exceptions import InvalidStatus
 from websockets.http11 import Response
 
+from helpers import open_exchange, remember_topic
 from polyagent_channels import cli, exchange, membership, setup, stdio_tools
 from polyagent_channels.client_config import apply_config
-
-
-def open_exchange(directory, session_id, state):
-    with exchange.locked_open_topic(directory, session_id, state) as result:
-        pass
-    return result['state']
-
-
-def remember_topic(root, project, client, label):
-    with membership.locked(root, project):
-        membership.save_added(root, project, client, label)
+from polyagent_channels.native_settings import wrapper_content
 
 
 def options(*arguments):
@@ -569,7 +560,7 @@ def connection_client(tmp_path, monkeypatch, capsys):
     config.write_text('{"url":"http://synthetic-service"}')
     wrapper = tmp_path / 'bin/channels'
     wrapper.parent.mkdir()
-    wrapper.write_bytes(setup.wrapper_content(Path(sys.executable), tmp_path))
+    wrapper.write_bytes(wrapper_content(Path(sys.executable), tmp_path))
     (tmp_path / 'harness.pyz').write_bytes(b'synthetic-artifact')
     binding = setup.native_binding(tmp_path, 'codex')
     binding.parent.mkdir()

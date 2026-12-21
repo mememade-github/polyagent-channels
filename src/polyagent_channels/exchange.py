@@ -320,18 +320,48 @@ def owner_slot(directory):
         os.close(descriptor)
 
 
-def probe_lock(path):
-    """Return 'held' when locked, 'free' when unlocked, or None when absent or invalid."""
-    if path is None or path.is_symlink() or not path.is_file():
+def matches_lock_path(path, details):
+    try:
+        return os.path.samestat(os.lstat(path), details)
+    except OSError:
+        return False
+
+
+def valid_existing_lock(details):
+    return stat.S_ISREG(details.st_mode) and not details.st_size and details.st_nlink == 1
+
+
+def lock_probe_state(path, details, state):
+    if not matches_lock_path(path, details):
+        return None
+    return state
+
+
+def probe_open_lock(path, descriptor):
+    details = os.fstat(descriptor)
+    if not valid_existing_lock(details):
         return None
     try:
-        descriptor = free_slot(path)
-    except (OSError, ValueError):
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return lock_probe_state(path, details, 'held')
+    return lock_probe_state(path, details, 'free')
+
+
+def probe_lock(path):
+    """Return 'held' when locked, 'free' when unlocked, or None when absent, replaced or invalid."""
+    if path is None:
         return None
-    if descriptor is None:
-        return 'held'
-    os.close(descriptor)
-    return 'free'
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        return probe_open_lock(path, descriptor)
+    except OSError:
+        return None
+    finally:
+        os.close(descriptor)
 
 
 def owner_lock_held(directory):

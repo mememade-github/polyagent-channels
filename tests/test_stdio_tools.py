@@ -587,3 +587,10 @@ def test_codex_connect_stays_succeeded_with_non_dict_topic_file(tmp_path, monkey
     result = stdio_tools.call(options, {'name': 'connect', 'arguments': {'channel': 'work'},
                                         '_meta': {'threadId': 'thread-list'}}, stdio_tools.Receivers())
     assert (result['isError'], result['content'][0]['text']) == (False, stdout)
+
+
+def test_receivers_needs_restart_handles_options_without_state_dir():
+    options = SimpleNamespace(client='codex', config='unused')
+    process = SimpleNamespace(poll=lambda: None)
+    receivers = stdio_tools.Receivers()
+    assert receivers.needs_restart(options, 'thread-no-state', (process, stdio_tools.REPORT_OBSERVED)) is False

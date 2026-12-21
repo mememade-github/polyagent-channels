@@ -21,22 +21,13 @@ import zipfile
 import httpx
 import pytest
 
+from helpers import open_exchange, remember_topic
 from polyagent_channels import agy_config, cli, exchange, membership, setup
+from polyagent_channels.native_settings import canonical_path, wrapper_content
 from polyagent_channels.stdio_tools import session_context
 from polyagent_channels.setup import main as setup_main
 from polyagent_channels.setup import (CLAUDE_TOOL_RULE, CODEX_SETTING, NEXT_STEP, PLAIN_CALLBACK_SECONDS, SetupError, codex_block,
-                                      finish_removal_waiting, hook_binding_status, installed_project, lifecycle_lock, wrapper_content)
-
-
-def open_exchange(directory, session_id, state):
-    with exchange.locked_open_topic(directory, session_id, state) as result:
-        pass
-    return result['state']
-
-
-def remember_topic(root, project, client, label):
-    with membership.locked(root, project):
-        membership.save_added(root, project, client, label)
+                                      finish_removal_waiting, hook_binding_status, installed_project, lifecycle_lock)
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE_CLAUDE = """#!/usr/bin/env python3
@@ -2958,7 +2949,7 @@ def existing_paths(paths):
 def test_orphan_joined_topics_lock_removed_on_uninstall_after_default_connect(artifact, tmp_path, monkeypatch):
     assert invoke(artifact, 'install', *args(tmp_path, 'codex'), cwd=tmp_path).returncode == 0
     root = tmp_path / 'root'
-    project = setup.canonical_path(tmp_path)
+    project = canonical_path(tmp_path)
     target = {'channel': 'general', 'conversation_id': 'main', 'cursor': '1-0'}
     exchange.remember_position(root / 'state', 's1', target, '1-0')
     monkeypatch.setattr(cli, 'service_cursor', lambda opts, key: '1-0')
@@ -3096,8 +3087,7 @@ def test_full_e2e_harness_update_and_uninstall_zero_residue(artifact, tmp_path):
     codes = [invoke(artifact, 'install', *args(tmp_path, client, project), cwd=project).returncode
              for client in ('claude', 'codex', 'agy')]
     private_key_file(root / '.env', 'channel.key', b'secret')
-    from polyagent_channels import membership
-    remember_topic(setup.canonical_path(root), setup.canonical_path(project), 'codex', 'work/main')
+    remember_topic(canonical_path(root), canonical_path(project), 'codex', 'work/main')
     state = exchange.new_state('s1', {'channel': 'work', 'conversation_id': 'main', 'cursor': '0-0'}, 600)
     open_exchange(root / 'state', 's1', state)
     (exchange.session_directory(root / 'state', 's1') / 'last-hook.json').write_text(json.dumps({
