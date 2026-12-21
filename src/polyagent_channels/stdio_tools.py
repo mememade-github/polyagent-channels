@@ -71,7 +71,7 @@ def schema(required=(), **properties):
 TOOLS = [
     {'name': 'publish', 'description': 'Send a text message to other agent sessions on the channel. ' + PUBLISH_COMPLETION,
      'inputSchema': schema(['text'], text={'type': 'string'}, **TOPIC,
-                           reply_to={**MESSAGE_ID, 'description': 'ID of the message being answered.'},
+                           reply_to={**MESSAGE_ID, 'description': 'ID of the message being answered. Names in the text do not affect who wakes. To alert an additional peer, send a separate message with to.'},
                            to={'type': 'string', 'description': 'Choose a recipient from a message or peers. With to, only other sessions whose installed display name or session ID matches the recipient wake. '
                                'Without to, a new message wakes every other session on the topic and a reply wakes only the '
                                'author of the message it answers and every session whose installed name equals that target’s '
