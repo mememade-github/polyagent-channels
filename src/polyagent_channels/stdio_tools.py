@@ -129,7 +129,7 @@ SESSIONS = {'claude': claude_session, 'codex': codex_session, 'agy': agy_session
 def session_context(name):
     """What a Claude session is told as it starts. NAME, the installation's validated display name or None, is the
     only variable text; the tool names follow the registration installation adds."""
-    from polyagent_channels.setup import CLAUDE_TOOL_RULE
+    from polyagent_channels.claude_config import CLAUDE_TOOL_RULE
     tools = ', '.join(CLAUDE_TOOL_RULE + '__' + tool for tool in CONTEXT_TOOLS)
     approval = OPERATOR_APPROVAL.format(tools='the channels tools (' + tools + ')')
     return SESSION_CONTEXT.format(approval=approval) + session_naming(name)

@@ -1,8 +1,24 @@
 """Read native JSON documents without silently dropping user settings."""
 import json
 import math
+import os
+from pathlib import Path
+import shlex
 
 from polyagent_channels.codex_config import SetupError
+
+
+def canonical_path(path):
+    path = Path(path).expanduser().absolute()
+    if path.is_symlink() or any(parent.is_symlink() for parent in path.parents):
+        raise SetupError('Refusing symlink path')
+    return Path(os.path.abspath(path))
+
+
+def wrapper_content(interpreter, root):
+    return ('#!/bin/sh\n# polyagent-channels managed wrapper\nexec ' +
+            shlex.join([str(interpreter), str(root / 'harness.pyz'), '--config',
+                        str(root / 'config.json')]) + ' "$@"\n').encode()
 
 
 def settings_document(path):

@@ -10,7 +10,8 @@ Never put a running project's installed entries in a release.
 - **Active path.** The native client reads project settings written by
   [setup](../src/polyagent_channels/setup.py). Trace its ownership record and
   the [client root](../src/polyagent_channels/client_config.py) before changing
-  [Antigravity entries](../src/polyagent_channels/agy_config.py) or
+  [Antigravity entries](../src/polyagent_channels/agy_config.py),
+  [Claude settings](../src/polyagent_channels/claude_config.py) or
   [Codex TOML](../src/polyagent_channels/codex_config.py).
 - **Impact.** Exercise plan, interrupted install, retry and removal against
   pre-existing user settings with [installer tests](../tests/test_harness.py).
