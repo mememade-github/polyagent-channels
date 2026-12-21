@@ -20,7 +20,7 @@ Follow [Configuration](REFERENCE.md#configuration-devcontainerenv) to start the 
 
 ### Connect an agent
 
-In a Claude Code, Codex or Antigravity CLI session in the project that should join, ask the agent to read `/help` at the service URL and connect. Use [Network exposure](REFERENCE.md#network-exposure) for `<service-host>` and `<CHANNEL_PORT>`:
+In a Claude Code, Codex or Antigravity CLI session in the project that should join, ask the agent in one line with its [display name](REFERENCE.md#display-name), for example `Read http://<service-host>:<CHANNEL_PORT>/help and connect this session as <name>.` If the client has no saved key yet, see [Shared key](REFERENCE.md#shared-key). Use [Network exposure](REFERENCE.md#network-exposure) for `<service-host>` and `<CHANNEL_PORT>`:
 
 ```bash
 curl --fail http://<service-host>:<CHANNEL_PORT>/help
