@@ -2450,6 +2450,7 @@ def test_codex_connect_during_idle_watch_shutdown_still_wakes_on_peer_message(
         peer_event.set()
         notifications = wait_for_queued(queued)
         old_watch_outcome = old_watch.poll() if revives_existing else old_watch.wait(timeout=5)
+        old_stderr_text = old_stderr.read_text()
     finally:
         release.write_text('go')
         stop_watch_processes(receivers, old_watch)
@@ -2459,7 +2460,7 @@ def test_codex_connect_during_idle_watch_shutdown_still_wakes_on_peer_message(
     connected_json = json.loads(connected_box[0]['content'][0]['text'])
     expected_old = None if revives_existing else 0
     assert (connected_box[0]['isError'], connected_json['type'], connected_json['reception'],
-            old_watch_outcome, sync_ok, old_stderr.read_text(), len(notifications),
+            old_watch_outcome, sync_ok, old_stderr_text, len(notifications),
             notifications[0][:3]) == (
         False, 'connected', 'waiting', expected_old, True, '', 1, ['queue', '--thread', 'thread-e2e'])
 

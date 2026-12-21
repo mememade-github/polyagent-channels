@@ -1287,11 +1287,14 @@ def unconfirmed_work(root):
     return work
 
 
+def is_empty_regular_stats(details):
+    return stat.S_ISREG(details.st_mode) and not details.st_size and details.st_nlink == 1
+
+
 def is_empty_regular_file(path):
     if path.is_symlink() or not path.is_file():
         return False
-    details = path.stat()
-    return not details.st_size and details.st_nlink == 1
+    return is_empty_regular_stats(path.stat())
 
 
 def is_generated_lock(path):
@@ -1537,35 +1540,54 @@ def valid_connection_probe(path):
         return False
 
 
-def remove_generated_topic(state, removed):
+def readable_topic_record(state):
     from polyagent_channels.exchange import read_state
 
     try:
-        record = read_state(state)
+        return read_state(state)
     except (OSError, ValueError, TypeError, KeyError):
-        record = None
+        return None
+
+
+def try_lock_empty_regular(descriptor):
+    if not is_empty_regular_stats(os.fstat(descriptor)):
+        return False
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+@contextmanager
+def idle_topic_lock(lock):
+    if not lock.exists() and not lock.is_symlink():
+        yield True
+        return
+    if lock.is_symlink():
+        yield False
+        return
+    descriptor = os.open(lock, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        yield try_lock_empty_regular(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def unlink_unchanged_topic(state, record, removed):
+    from polyagent_channels.exchange import read_state
+
+    if record is not None and read_state(state) == record:
+        state.unlink()
+        removed.append(str(state))
+
+
+def remove_generated_topic(state, removed):
+    record = readable_topic_record(state)
     # Unknown state also protects the session's diagnostics.
     if state.is_symlink() or (state.exists() and (record is None or record['pending'])):
         return False
-    lock = state.with_suffix('.lock')
-    descriptor = None
-    try:
-        if lock.exists() or lock.is_symlink():
-            if lock.is_symlink():
-                return False
-            descriptor = os.open(lock, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
-            details = os.fstat(descriptor)
-            if not stat.S_ISREG(details.st_mode) or details.st_size or details.st_nlink != 1:
-                return False
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return False
-        if record is not None and read_state(state) == record:
-            state.unlink()
-            removed.append(str(state))
-    finally:
-        if descriptor is not None:
-            os.close(descriptor)
-
-    return True
+    with idle_topic_lock(state.with_suffix('.lock')) as unlocked:
+        if unlocked:
+            unlink_unchanged_topic(state, record, removed)
+        return unlocked

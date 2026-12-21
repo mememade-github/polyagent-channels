@@ -29,7 +29,8 @@ from websockets.exceptions import InvalidHandshake, InvalidStatus
 
 from polyagent_channels import agy_config, codex_listen, exchange, identity, membership
 from polyagent_channels.client_config import (CLIENT_PROCESS_VARIABLES, SESSION_RESTART, SESSION_VARIABLES,
-                                              ConfigError, ConfigMissing, apply_config, read_config)
+                                              ConfigError, ConfigMissing, apply_config,
+                                              installation_root as config_root, read_config)
 from polyagent_channels.stdio_tools import (ACK_GUIDANCE, CLOSE_DESCRIPTION, CONFIRMATION_RULE, CONNECT_DESCRIPTION,
                                           FOLLOW_UP_GUIDANCE, HISTORY_DESCRIPTION, PEER_TRUST, PEERS_DESCRIPTION,
                                           RECEIVE_ON_WAKE, RECIPIENT_RECOVERY, REPLY_GUIDANCE, STATUS_DESCRIPTION,
@@ -727,8 +728,7 @@ def receive_cursor(options, key):
 
 
 def installation_root(options):
-    from polyagent_channels.client_config import default_root
-    return Path(options.config).expanduser().absolute().parent if options.config else default_root()
+    return config_root(options.config)
 
 
 def binding_diagnostics(options):
@@ -769,16 +769,7 @@ def missing_binding_action(options, result, binding):
 
 def last_callback(options):
     """Return this session's last receiver observation, or None when none was recorded."""
-    diagnostic = exchange.session_directory(options.state_dir, options.session_id) / 'last-hook.json'
-    if diagnostic.is_symlink() or not diagnostic.is_file():
-        return None
-    try:
-        callback = json.loads(diagnostic.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(callback, dict) or callback.get('session_id') != options.session_id:
-        return None
-    return callback
+    return exchange.read_session_callback(options.state_dir, options.session_id)
 
 
 def observation_age(callback):
@@ -1064,9 +1055,7 @@ def callback_reception(result, callback, age):
 def current_client_session(options):
     """Session this Claude process last announced; /clear replaces it while earlier receivers still run."""
     pointer = exchange.client_pointer(options.state_dir, os.environ.get(CLIENT_PROCESS_VARIABLES['claude'], ''))
-    if not pointer or not pointer.is_file() or pointer.is_symlink():
-        return None
-    return pointer.read_text().strip()
+    return exchange.read_client_pointer(pointer)
 
 
 def owner_alive(pid):
@@ -1124,7 +1113,7 @@ def announcement(options, pointer):
     process = int(pointer.name) if pointer.name.isdecimal() else 0
     try:
         moment = pointer.lstat().st_mtime_ns
-        named = pointer.read_text().strip() if pointer.is_file() and not pointer.is_symlink() else None
+        named = exchange.read_client_pointer(pointer)
     except (OSError, ValueError):
         return None
     listed = named == options.session_id and process > 0 and owner_alive(process)
@@ -1328,13 +1317,32 @@ def confirmed_live_or_idle(options):
         return []
 
 
+class SlotLease:
+    """Single owner for an active receiver slot so idle exit closes it once."""
+
+    def __init__(self, stack):
+        self._stack = stack
+
+    def held(self):
+        return self._stack is not None
+
+    def release(self):
+        if self._stack is None:
+            return
+        stack = self._stack
+        self._stack = None
+        stack.close()
+
+
+def slot_held(options):
+    lease = getattr(options, 'slot_lease', None)
+    return lease is None or lease.held()
+
+
 def release_receiver_slot(options):
-    slot = getattr(options, 'slot_stack', None)
-    if slot is None:
-        return
-    options.slot_stack = None
-    options.slot_released = True
-    slot.close()
+    lease = getattr(options, 'slot_lease', None)
+    if lease is not None:
+        lease.release()
 
 
 def idle_hook_state(known):
@@ -1541,12 +1549,12 @@ def run_receiver(options, join_default=False, redeliver=False):
         with contextlib.ExitStack() as slot:
             if not slot.enter_context(receiver_slot(options, directory, owner)):
                 return 0
-            options.slot_stack = slot
+            options.slot_lease = SlotLease(slot)
             renew_after_slot(options)
             if redeliver:
                 exchange.redeliver_unconfirmed(options.state_dir, options.session_id)
             status = watch_until_window_ends(options, join_default, owner)
-        if status == 0 and not getattr(options, 'slot_released', False) and binding_removed(options):
+        if status == 0 and slot_held(options) and binding_removed(options):
             announce_closed(options)
         return status
     finally:
@@ -1576,10 +1584,10 @@ def watch_until_window_ends(options, join_default, owner):
     try:
         status = watch_cycles(options, join_default, owner)
     except SystemExit:
-        if not getattr(options, 'slot_released', False):
+        if slot_held(options):
             announce_window_closed(options, owner)
         raise
-    if status == 0 and not getattr(options, 'slot_released', False) and not owner_alive(owner):
+    if status == 0 and slot_held(options) and not owner_alive(owner):
         announce_window_closed(options, owner)
     return status
 

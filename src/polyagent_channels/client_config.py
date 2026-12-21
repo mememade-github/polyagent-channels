@@ -26,6 +26,12 @@ def default_root():
     return Path(os.environ.get('CHANNEL_ROOT') or Path.home() / DEFAULT_ROOT).expanduser().absolute()
 
 
+def installation_root(config):
+    if config:
+        return Path(config).expanduser().absolute().parent
+    return default_root()
+
+
 def json_bytes(data):
     text = json.dumps(data, indent=2, ensure_ascii=False) + '\n'
     return text.encode()
@@ -87,7 +93,7 @@ def read_config(path):
 
 
 def apply_config(options, arguments):
-    root = Path(options.config).expanduser().absolute().parent if options.config else default_root()
+    root = installation_root(options.config)
     # A long-lived receiver rereads address_file each cycle; an explicit --url leaves it None and keeps winning.
     options.address_file = None
     if options.config:

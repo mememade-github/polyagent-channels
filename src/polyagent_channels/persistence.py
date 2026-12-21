@@ -7,8 +7,9 @@ import re
 import time
 from importlib.resources import files
 
-from polyagent_channels.identity import (DEFAULT_CONVERSATION, MAX_IDENTIFIER_LENGTH, MAX_MEMBER_LABEL_BYTES, MAX_SESSION_TOPICS, is_cursor_form, is_identifier, validate_member_label,
-                                         validate_sender, validate_session_id, validate_topics, within_cursor_range)
+from polyagent_channels.identity import (DEFAULT_CONVERSATION, MAX_IDENTIFIER_LENGTH, MAX_SESSION_TOPICS, is_cursor_form,
+                                         is_identifier, validate_member_label, validate_sender, validate_session_id,
+                                         validate_topics, within_cursor_range)
 
 from redis.asyncio import Redis
 from redis.exceptions import RedisError, ResponseError
@@ -175,10 +176,11 @@ async def lease_session(session_id: str, state: str, ttl_seconds: int,
         raise ValueError('state must be ' + ', '.join(SESSION_STATES[:-1]) + ' or ' + SESSION_STATES[-1])
     if type(ttl_seconds) is not int or not 1 <= ttl_seconds <= MAX_SESSION_TTL:
         raise ValueError(f'ttl_seconds must be an integer in 1..{MAX_SESSION_TTL}')
-    for field, value, limit in (('client', client, MAX_CLIENT_LABEL_BYTES), ('name', name, MAX_MEMBER_LABEL_BYTES)):
-        if value is not None and (not isinstance(value, str) or not value.strip()
-                                  or len(value.encode('utf-8')) > limit):
-            raise ValueError(f'{field} must be nonempty and <={limit} UTF-8 bytes')
+    if client is not None and (not isinstance(client, str) or not client.strip()
+                               or len(client.encode('utf-8')) > MAX_CLIENT_LABEL_BYTES):
+        raise ValueError(f'client must be nonempty and <={MAX_CLIENT_LABEL_BYTES} UTF-8 bytes')
+    if name is not None:
+        validate_member_label(name, 'name')
     record = {'session_id': session_id, 'state': state, 'ttl_seconds': ttl_seconds}
     if client is not None:
         record['client'] = client

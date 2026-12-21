@@ -179,6 +179,27 @@ def client_pointer(directory, pid):
     return client_directory(directory) / str(pid) if str(pid).isdecimal() else None
 
 
+def read_client_pointer(pointer):
+    """Return the trimmed session ID stored in POINTER, or None when absent or a symlink."""
+    if pointer is None or pointer.is_symlink() or not pointer.is_file():
+        return None
+    return pointer.read_text(encoding='utf-8').strip()
+
+
+def read_session_callback(directory, session_id):
+    """Return this session's last receiver observation, or None when none was recorded."""
+    diagnostic = session_directory(directory, session_id) / 'last-hook.json'
+    if diagnostic.is_symlink() or not diagnostic.is_file():
+        return None
+    try:
+        callback = json.loads(diagnostic.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(callback, dict) or callback.get('session_id') != session_id:
+        return None
+    return callback
+
+
 def topic_name(target):
     label = identity.topic_label(target['channel'], target['conversation_id'])
     return 'topic-' + hashlib.sha256(label.encode('ascii')).hexdigest() + '.json'
@@ -299,21 +320,23 @@ def owner_slot(directory):
         os.close(descriptor)
 
 
-def owner_lock_held(directory):
-    """Return whether a live receiver holds OWNER_LOCK_FILE, preserving symlinks, hardlinks and non-empty files."""
-    path = directory / OWNER_LOCK_FILE
-    if path.is_symlink():
-        return False
-    if not path.is_file():
-        return False
+def probe_lock(path):
+    """Return 'held' when locked, 'free' when unlocked, or None when absent or invalid."""
+    if path is None or path.is_symlink() or not path.is_file():
+        return None
     try:
         descriptor = free_slot(path)
     except (OSError, ValueError):
-        return False
+        return None
     if descriptor is None:
-        return True
+        return 'held'
     os.close(descriptor)
-    return False
+    return 'free'
+
+
+def owner_lock_held(directory):
+    """Return whether a live receiver holds OWNER_LOCK_FILE, preserving symlinks, hardlinks and non-empty files."""
+    return probe_lock(directory / OWNER_LOCK_FILE) == 'held'
 
 
 def free_slot(path):

@@ -303,16 +303,7 @@ def report_stamp(report):
 
 
 def slot_is_free(lock):
-    if lock is None or lock.is_symlink() or not lock.is_file():
-        return False
-    try:
-        descriptor = exchange.free_slot(lock)
-    except (OSError, ValueError):
-        return False
-    if descriptor is None:
-        return False
-    os.close(descriptor)
-    return True
+    return exchange.probe_lock(lock) == 'free'
 
 
 def report_ready(report, previous, process):
