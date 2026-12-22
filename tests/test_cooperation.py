@@ -2294,12 +2294,17 @@ def process_deadline():
 
 
 def wait_for_queued(queued, deadline):
-    text = queued_text(queued)
-    while not text.endswith('\n') and time.monotonic() < deadline:
+    while not queued_text(queued).endswith('\n') and time.monotonic() < deadline:
         time.sleep(0.05)
-        text = queued_text(queued)
-    complete_lines = text.rpartition('\n')[0]
-    return [json.loads(line) for line in complete_lines.splitlines()]
+    return read_queued(queued)
+
+
+def read_queued(queued):
+    """A queue call still being written fails the test, so it never reads as one call fewer."""
+    *complete_lines, unfinished_line = queued_text(queued).split('\n')
+    if unfinished_line:
+        pytest.fail(f'queue call not finished: {unfinished_line!r}')
+    return [json.loads(line) for line in complete_lines]
 
 
 def queued_text(queued):
@@ -2352,9 +2357,9 @@ def test_codex_mcp_connect_after_closing_all_topics_wakes_on_peer_message(tmp_pa
         server.server_close()
     connected_json = json.loads(connected['content'][0]['text'])
     assert (connected['isError'], connected_json['type'], connected_json['reception'],
-            'absent' in connected_json['next_action'], hook_after_connect, len(notifications),
-            notifications[0][:3]) == (
-        False, 'connected', 'waiting', False, 'waiting', 1, ['queue', '--thread', 'thread-e2e'])
+            'absent' in connected_json['next_action'], hook_after_connect,
+            [notification[:3] for notification in notifications]) == (
+        False, 'connected', 'waiting', False, 'waiting', [['queue', '--thread', 'thread-e2e']])
 
 
 def pause_watch_script(source_root, ready, release, pause_point, idle_state):
@@ -2769,12 +2774,12 @@ def test_codex_watch_blocked_before_slot_past_start_timeout_is_not_duplicated_an
         old_watch.wait(timeout=PROCESS_WAIT_SECONDS)
         tracked_before_stop = receivers.processes['thread-e2e'][0]
         receivers.stop()
-        watch_rc_after_stop = spawned[0].wait(timeout=PROCESS_WAIT_SECONDS)
+        watch_rc_after_stop = tracked_before_stop.wait(timeout=PROCESS_WAIT_SECONDS)
         slot_free_after_stop = stdio_tools.slot_is_free(stdio_tools.lock_path(options, 'thread-e2e'))
         peer_messages.append({'id': '1-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'after stop'})
         peer_event.set()
         time.sleep(0.3)
-        queued_after_stop = [json.loads(line) for line in queued.read_text().splitlines()] if queued.exists() else []
+        queued_after_stop = read_queued(queued)
     finally:
         for fd in lock_holder_fd:
             os.close(fd)
@@ -2806,20 +2811,22 @@ def test_codex_connect_returning_before_first_report_wakes_once_on_peer_message_
     # The watch the connect starts holds its first report, 'waiting', until the test releases it.
     (root / 'harness.pyz').write_text(pause_watch_script(source_root, ready, release, 'before_record', 'waiting'))
     receivers = stdio_tools.Receivers()
+    # One bound covers the scenario, so a step that never happens does not give each later wait its own bound.
+    deadline = process_deadline()
     try:
         connected = stdio_tools.call(options, {
             'name': 'connect', 'arguments': {'channel': 'work'}, '_meta': {'threadId': 'thread-e2e'}}, receivers)
-        held_at_first_report = wait_for_gate(ready, process_deadline())
+        held_at_first_report = wait_for_gate(ready, deadline)
         report_while_held = report.exists()
         peer_messages.append({'id': '1-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'in the gap'})
         peer_event.set()
         release.write_text('go')
-        notifications = wait_for_queued(queued, process_deadline())
+        notifications = wait_for_queued(queued, deadline)
         state_after_wake = json.loads(report.read_text()).get('state')
         work_path = exchange.owned_state(options.state_dir, 'thread-e2e', {'channel': 'work', 'conversation_id': 'main'})
-        final_notified = wait_for_notified(work_path, '1-0', process_deadline())
+        final_notified = wait_for_notified(work_path, '1-0', deadline)
         stop_watch_processes(receivers)
-        queued_after_stop = wait_for_queued(queued, process_deadline())
+        queued_after_stop = read_queued(queued)
     finally:
         release.write_text('go')
         stop_watch_processes(receivers)
