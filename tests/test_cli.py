@@ -3,7 +3,10 @@ import contextlib
 import datetime
 import io
 import ipaddress
+import itertools
 import json
+import math
+import os
 import shlex
 import socket
 import ssl
@@ -29,7 +32,7 @@ from websockets.exceptions import InvalidStatus
 from websockets.http11 import Response
 
 from helpers import open_exchange, record_delivery, remember_topic
-from polyagent_channels import cli, exchange, membership, setup, stdio_tools
+from polyagent_channels import agy_config, claude_config, cli, exchange, membership, setup, stdio_tools
 from polyagent_channels.client_config import apply_config
 from polyagent_channels.native_settings import wrapper_content
 
@@ -595,20 +598,25 @@ def connection_client(tmp_path, monkeypatch, capsys):
     on_read = []
     on_wait = []
     on_sessions = []
+    on_announce = []
     waited = [0]
     real_monotonic = time.monotonic
     monkeypatch.setattr(cli.time, 'monotonic', lambda: real_monotonic() + waited[0])
     def scan(cursor, limit):
         return [row for row in messages if int(row['id'].split('-')[0]) > int(cursor.split('-')[0])][:limit]
+    def sessions_answer(request):
+        if request.method == 'POST' and on_announce:  # replaces the service's answer to one announcement
+            return on_announce.pop(0)(request)
+        if request.method == 'POST':
+            presence.append(json.loads(request.content))
+        if request.method == 'GET' and on_sessions:  # replaces the service's session list
+            return on_sessions[0](request)
+        return httpx.Response(200, json={'sessions': presence})
     def handler(request):
         requests.append(request)
         assert request.headers['Authorization'] == 'Bearer synthetic-connection-key'
         if request.url.path == '/sessions':
-            if request.method == 'POST':
-                presence.append(json.loads(request.content))
-            if request.method == 'GET' and on_sessions:  # replaces the service's session list
-                return on_sessions[0](request)
-            return httpx.Response(200, json={'sessions': presence})
+            return sessions_answer(request)
         if request.url.path == '/status':
             return httpx.Response(200, json={'status': 'ready'})
         if request.url.path.endswith('/cursor'):
@@ -654,7 +662,8 @@ def connection_client(tmp_path, monkeypatch, capsys):
         return json.loads(capsys.readouterr().out)
     return SimpleNamespace(invoke=invoke, requests=requests, messages=messages, presence=presence,
                            directory=tmp_path / 'state', key=key, on_snapshot=on_snapshot, on_read=on_read,
-                           on_wait=on_wait, on_sessions=on_sessions, waited=waited, binding=binding, root=tmp_path)
+                           on_wait=on_wait, on_sessions=on_sessions, on_announce=on_announce, waited=waited,
+                           binding=binding, root=tmp_path)
 
 
 @pytest.fixture
@@ -2048,6 +2057,606 @@ def test_notification_handoff_is_current_at_600_seconds(connection_client, monke
     path = exchange.session_directory(session.directory, 'native-self') / 'last-hook.json'
     path.write_text(json.dumps({'timestamp': 400, 'state': 'notified', 'session_id': 'native-self'}))
     assert session.invoke('status')['reception'] == 'notified'
+
+
+NOW = 1000
+CONNECTED_FOR_CONNECT = ('connected', 600)
+CONNECTED_FOR_CLOSE = ('connected', cli.LIVE_LEASE_SECONDS)
+ACTIVE = ('active', cli.ACTIVE_LEASE_SECONDS)
+WAITING = ('waiting', cli.LIVE_LEASE_SECONDS)
+
+
+@pytest.fixture
+def client_session(connection_client, monkeypatch, capsys):
+    """The connection client in the given client kind, at a fixed clock, with that kind's binding installed."""
+    monkeypatch.setattr(time, 'time', lambda: NOW)
+    config = str(connection_client.root / 'config.json')
+    directory = connection_client.directory
+    folder = exchange.session_directory(directory, 'native-self')
+    def select(client, *arguments):
+        return options('--config', config, '--client', client, '--session-id', 'native-self', *arguments)
+    def invoke(client, *arguments):
+        selected = select(client, *arguments)
+        cli.run(selected)
+        printed, _ = capsys.readouterr()
+        return json.loads(printed)
+    def install(client):
+        installed = {'hook_binding': {'client': client, 'status': 'installed'}}
+        monkeypatch.setattr(cli, 'binding_diagnostics', lambda selected: installed)
+    def record(state, timestamp):
+        observed = json.dumps({'timestamp': timestamp, 'state': state, 'session_id': 'native-self'})
+        path = folder / 'last-hook.json'
+        path.write_text(observed)
+    return SimpleNamespace(**{**vars(connection_client), 'config': config, 'folder': folder, 'select': select,
+                              'invoke': invoke, 'install': install, 'record': record})
+
+
+def announced(session):
+    latest = session.presence[-1]
+    return latest['state'], latest['ttl_seconds'], sorted(latest['topics'])
+
+
+def connect_then_close(session, client, state, timestamp):
+    """Join general, record STATE, join review, then close review while general stays open."""
+    session.invoke(client, 'connect', 'general')
+    session.record(state, timestamp)
+    connected = session.invoke(client, 'connect', 'review')
+    after_connect = announced(session)
+    session.invoke(client, 'close', 'review')
+    return connected, after_connect, announced(session)
+
+
+# A Claude Code receiver that handed off a notice announced active and exited until the turn ends.
+# Past the lease the report is stale; the unrounded age decides, though 600.0004 is shown as 600.0.
+@pytest.mark.parametrize('age, reception', [(120, 'notified'), (600, 'notified'),
+                                            (600.0004, 'callback_stale'), (601, 'callback_stale'),
+                                            (5000, 'callback_stale')])
+def test_connect_and_close_in_a_turn_a_notice_started_keep_the_session_active(client_session, age, reception):
+    client_session.install('claude')
+    connected, after_connect, after_close = connect_then_close(client_session, 'claude', 'notified', NOW - age)
+    assert (connected['reception'], after_connect, after_close) == (
+        reception, (*ACTIVE, ['general/main', 'review/main']), (*ACTIVE, ['general/main']))
+
+
+def test_a_second_connect_in_a_turn_a_notice_started_keeps_the_session_active(client_session):
+    client_session.install('claude')
+    client_session.invoke('claude', 'connect', 'general')
+    client_session.record('notified', NOW - 120)
+    client_session.invoke('claude', 'connect', 'review')
+    first = announced(client_session)
+    client_session.invoke('claude', 'connect', 'build')
+    assert (first, announced(client_session)) == (
+        (*ACTIVE, ['general/main', 'review/main']), (*ACTIVE, ['build/main', 'general/main', 'review/main']))
+
+
+@pytest.mark.parametrize('client', ['claude', 'codex'])
+def test_connect_and_close_beside_a_waiting_receiver_announce_waiting(client_session, client):
+    client_session.install(client)
+    connected, after_connect, after_close = connect_then_close(client_session, client, 'waiting', NOW - 30)
+    assert (connected['reception'], after_connect, after_close) == (
+        'waiting', (*WAITING, ['general/main', 'review/main']), (*WAITING, ['general/main']))
+
+
+# No listening receiver: the announcement stays what it was before the reception was considered.
+@pytest.mark.parametrize('client, state, timestamp, reception', [
+    ('claude', 'notified', NOW + 594.17, 'callback_stale'),
+    ('claude', ['notified'], NOW - 601, 'callback_stale'),  # invalid state
+    ('claude', ['waiting'], NOW - 30, 'callback_observed'),
+    ('codex', 'notified', NOW - 601, 'callback_stale'),  # only a Claude Code receiver exits after its hand-off
+    ('claude', 'waiting', NOW - 120, 'callback_stale'),  # the receiver stopped reporting
+    ('codex', 'waiting', NOW - 120, 'callback_stale'),
+    ('claude', 'notify_failed', NOW - 30, 'callback_observed'),
+    ('codex', 'starting', NOW - 30, 'callback_observed'),
+])
+def test_connect_and_close_without_a_listening_receiver_announce_connected(client_session, client, state, timestamp,
+                                                                           reception):
+    client_session.install(client)
+    connected, after_connect, after_close = connect_then_close(client_session, client, state, timestamp)
+    assert (connected['reception'], after_connect, after_close) == (
+        reception, (*CONNECTED_FOR_CONNECT, ['general/main', 'review/main']), (*CONNECTED_FOR_CLOSE, ['general/main']))
+
+
+# JSON also carries infinities and integers that no float can hold.
+BEYOND_FLOAT = pytest.param(10 ** 400, id='beyond float')
+INVALID_TIMESTAMPS = [None, 'bad', math.inf, BEYOND_FLOAT]
+
+
+@pytest.mark.parametrize('timestamp', INVALID_TIMESTAMPS)
+def test_connect_after_a_notice_with_an_invalid_timestamp_reports_no_age_and_announces_connected(client_session,
+                                                                                                timestamp):
+    client_session.install('claude')
+    client_session.invoke('claude', 'connect', 'general')
+    client_session.record('notified', timestamp)
+    connected = client_session.invoke('claude', 'connect', 'review')
+    assert (connected['reception'], connected['callback_age_seconds'], announced(client_session)) == (
+        'callback_stale', None, (*CONNECTED_FOR_CONNECT, ['general/main', 'review/main']))
+
+
+@pytest.mark.parametrize('timestamp', INVALID_TIMESTAMPS)
+def test_close_after_a_notice_with_an_invalid_timestamp_announces_connected(client_session, timestamp):
+    client_session.install('claude')
+    client_session.invoke('claude', 'connect', 'general')
+    client_session.invoke('claude', 'connect', 'review')
+    client_session.record('notified', timestamp)
+    client_session.invoke('claude', 'close', 'review')
+    assert announced(client_session) == (*CONNECTED_FOR_CLOSE, ['general/main'])
+
+
+CROSSING_SECONDS = 0.0002
+CLOCK_READINGS = 12  # more than one connect or close makes
+
+
+def judged_while_the_clock_crosses(session, monkeypatch, client, command, reading):
+    """The receptions that one COMMAND judged and what it announced, with a clock that passes NOW at its READING-th
+    reading."""
+    session.invoke(client, 'connect', 'review')
+    judged = []
+    readings = itertools.count(1)
+    report = cli.reception_report
+    def recorded_report(selected):
+        reported = report(selected)
+        status = reported[0]
+        judged.append(status['reception'])
+        return reported
+    def clock():
+        return NOW + math.copysign(CROSSING_SECONDS, next(readings) - reading)
+    with monkeypatch.context() as patched:
+        patched.setattr(cli, 'reception_report', recorded_report)
+        patched.setattr(time, 'time', clock)
+        session.invoke(client, command, 'review')
+    state, lease, _ = announced(session)
+    return *judged, state, lease
+
+
+# Whichever reading of the clock the bound falls on, one judged age decides both the report and the announcement.
+@pytest.mark.parametrize('command, connected', [('connect', CONNECTED_FOR_CONNECT), ('close', CONNECTED_FOR_CLOSE)])
+@pytest.mark.parametrize('client, state, bound, reception, listening', [
+    ('claude', 'waiting', cli.OBSERVATION_FRESH_SECONDS, 'waiting', WAITING),
+    ('codex', 'notified', cli.ACTIVE_LEASE_SECONDS, 'notified', ACTIVE),
+    ('claude', 'notified', 0, 'notified', ACTIVE),  # a timestamp in the future until the clock passes it
+])
+def test_an_age_that_crosses_a_bound_during_the_command_is_judged_once(client_session, monkeypatch, client, state,
+                                                                       bound, reception, listening, command, connected):
+    client_session.install(client)
+    client_session.invoke(client, 'connect', 'general')
+    client_session.record(state, NOW - bound)
+    outcomes = {judged_while_the_clock_crosses(client_session, monkeypatch, client, command, reading)
+                for reading in range(1, CLOCK_READINGS)}
+    assert outcomes == {(reception, *listening), ('callback_stale', *connected)}
+
+
+def test_connect_and_close_without_an_observed_receiver_announce_connected(client_session):
+    client_session.install('claude')
+    client_session.invoke('claude', 'connect', 'general')
+    connected = client_session.invoke('claude', 'connect', 'review')
+    after_connect = announced(client_session)
+    client_session.invoke('claude', 'close', 'review')
+    assert (connected['reception'], after_connect, announced(client_session)) == (
+        'hook_unobserved', (*CONNECTED_FOR_CONNECT, ['general/main', 'review/main']),
+        (*CONNECTED_FOR_CLOSE, ['general/main']))
+
+
+@pytest.mark.parametrize('age', [120, 601])
+def test_a_claude_binding_that_is_not_installed_announces_connected_after_a_notice(client_session, age):
+    # The fixture installs the codex binding only, so the Claude Code client finds no binding of its own.
+    connected, after_connect, after_close = connect_then_close(client_session, 'claude', 'notified', NOW - age)
+    assert (connected['reception'], after_connect, after_close) == (
+        'hook_missing', (*CONNECTED_FOR_CONNECT, ['general/main', 'review/main']),
+        (*CONNECTED_FOR_CLOSE, ['general/main']))
+
+
+@pytest.fixture
+def later_process():
+    with subprocess.Popen(['sleep', '600']) as later:
+        yield later
+        later.kill()
+
+
+@pytest.mark.parametrize('age', [120, 601])
+def test_a_later_claude_process_leaves_the_notice_turn_connected(client_session, monkeypatch, later_process, age):
+    asking = os.getpid()
+    monkeypatch.setenv('CLAUDE_PID', str(asking))
+    directory = client_session.directory
+    later = later_process.pid
+    pointer = exchange.client_pointer(directory, later)
+    processes = pointer.parent
+    processes.mkdir(parents=True, exist_ok=True)
+    pointer.write_text('native-self')
+    client_session.install('claude')
+    connected, after_connect, after_close = connect_then_close(client_session, 'claude', 'notified', NOW - age)
+    assert (connected['reception'], after_connect, after_close) == (
+        'other_process', (*CONNECTED_FOR_CONNECT, ['general/main', 'review/main']),
+        (*CONNECTED_FOR_CLOSE, ['general/main']))
+
+
+# The closed topic itself no longer listens; the topic that stays open decides.
+@pytest.mark.parametrize('client, state, expected', [('claude', 'notified', ACTIVE), ('claude', 'waiting', WAITING),
+                                                     ('codex', 'waiting', WAITING)])
+def test_close_that_leaves_a_topic_open_judges_the_remaining_topic(client_session, client, state, expected):
+    client_session.install(client)
+    client_session.invoke(client, 'connect', 'general')
+    client_session.invoke(client, 'connect', 'review')
+    client_session.record(state, NOW - 30)
+    client_session.invoke(client, 'close', 'review')
+    assert announced(client_session) == (*expected, ['general/main'])
+
+
+def run_with_refused_announcement(session, monkeypatch, capsys, *arguments):
+    """Run the Claude Code command as a process does while the service refuses its announcement."""
+    answers = session.on_announce
+    refusal = httpx.Response(503)
+    answers.append(lambda request: refusal)
+    return run_failing(session, monkeypatch, capsys, 'claude', *arguments)
+
+
+def run_failing(session, monkeypatch, capsys, client, *arguments):
+    """Run a command that fails as a process does; return its exit status and what it says."""
+    config = session.config
+    monkeypatch.setattr('sys.argv', ['channels', '--config', config, '--client', client,
+                                     '--session-id', 'native-self', *arguments])
+    with pytest.raises(SystemExit) as raised:
+        cli.main()
+    exited = raised.value
+    _, error = capsys.readouterr()
+    return exited.code, error
+
+
+def claude_documents(root, record):
+    path = Path(record['path'])
+    body, _, _ = claude_config.claude_settings(path, record['command'], ())
+    return {path: body}
+
+
+def agy_documents(root, record):
+    path = Path(record['path'])
+    documents, _ = agy_config.prepare_installation(path, root / 'bin/channels', record, {})
+    return documents
+
+
+BINDING_DOCUMENTS = {'claude': claude_documents, 'agy': agy_documents}
+
+
+def register_project(session, client):
+    """Bind the project to CLIENT with the installer's own documents and manifest record, so that the command finds
+    the binding itself and the project remembers its topics."""
+    root = session.root
+    record = {**setup.binding_record(root, root, client), 'created': []}
+    documents = BINDING_DOCUMENTS[client](root, record)
+    for path, body in documents.items():
+        folder = path.parent
+        folder.mkdir(exist_ok=True)
+        path.write_bytes(body)
+    manifest = setup.manifest_data(root)
+    setup.record_ownership(root, manifest, record)
+
+
+def saved_topics(session, client='claude'):
+    """Each subscription of the session with its positions, and the topics its project remembers."""
+    selected = session.select(client, 'status')
+    directory = session.directory
+    states = [state for _, state in exchange.read_states(directory, 'native-self')]
+    subscriptions = [(state['channel'], state['cursor'], state['delivered'], state['pending']) for state in states]
+    return sorted(subscriptions), sorted(cli.remembered_topics(selected))
+
+
+@pytest.mark.parametrize('channel, subscriptions, topics', [
+    ('general', [('general', '1-0', '2-0', ['2-0'])], ['general/main']),
+    ('review', [('general', '1-0', '2-0', ['2-0']), ('review', '2-0', '2-0', [])], ['general/main', 'review/main']),
+])
+def test_a_retried_connect_keeps_what_the_call_with_the_failed_announcement_saved(client_session, monkeypatch, capsys,
+                                                                                  channel, subscriptions, topics):
+    register_project(client_session, 'claude')
+    client_session.invoke('claude', 'connect', 'general')
+    messages = client_session.messages
+    messages.append({'id': '2-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'unconfirmed work'})
+    general = {'channel': 'general', 'conversation_id': 'main'}
+    directory = client_session.directory
+    path = exchange.owned_state(directory, 'native-self', general)
+    record_delivery(path, '2-0', ['2-0'])
+    client_session.record('notified', NOW - 120)
+    failure = run_with_refused_announcement(client_session, monkeypatch, capsys, 'connect', channel)
+    after_failure = saved_topics(client_session)
+    messages.append({'id': '3-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'sent before the retry'})
+    client_session.invoke('claude', 'connect', channel)
+    assert (failure, after_failure, saved_topics(client_session), announced(client_session)) == (
+        (1, 'channel client failed: HTTP 503\n'), (subscriptions, topics), (subscriptions, topics), (*ACTIVE, topics))
+
+
+def test_a_close_whose_announcement_fails_says_so(client_session, monkeypatch, capsys):
+    client_session.install('claude')
+    client_session.invoke('claude', 'connect', 'general')
+    client_session.invoke('claude', 'connect', 'review')
+    client_session.record('notified', NOW - 120)
+    assert run_with_refused_announcement(client_session, monkeypatch, capsys, 'close', 'review') == (
+        1, 'channel client failed: HTTP 503\n')
+
+
+def damaged_record(session):
+    """Nested deeper than the JSON reader follows."""
+    path = session.folder / 'last-hook.json'
+    path.write_text('[' * 200000)
+    return path
+
+
+def damaged_pointer(session):
+    """A process ID beyond any the system has, naming this session."""
+    folder = exchange.client_directory(session.directory)
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / ('9' * 23)
+    path.write_text('native-self')
+    return path
+
+
+def damaged_lock(session):
+    """A receiver lock with content is no lock of this product."""
+    path = session.folder / 'receiver.lock'
+    path.write_text('x')
+    return path
+
+
+DAMAGED_INPUTS = pytest.mark.parametrize('client, damage, repaired', [
+    ('claude', damaged_record, CONNECTED_FOR_CLOSE), ('claude', damaged_pointer, ACTIVE),
+    ('agy', damaged_lock, CONNECTED_FOR_CLOSE)])
+
+
+@pytest.fixture
+def joined_session(client_session, monkeypatch):
+    """A client's registered project with general, review and one unconfirmed message in general, after a notice."""
+    asking = os.getpid()
+    monkeypatch.setenv('CLAUDE_PID', str(asking))
+    def join(client):
+        register_project(client_session, client)
+        client_session.invoke(client, 'connect', 'general')
+        client_session.invoke(client, 'connect', 'review')
+        deliver_unconfirmed(client_session, 'general')
+        client_session.record('notified', NOW - 30)
+        for observed in (client_session.requests, client_session.presence):
+            observed.clear()
+        return client_session
+    return join
+
+
+def deliver_unconfirmed(session, channel):
+    path = exchange.owned_state(session.directory, 'native-self', {'channel': channel, 'conversation_id': 'main'})
+    record_delivery(path, '2-0', ['2-0'])
+
+
+def local_state(session):
+    """Every topic file of the session, with its position and unconfirmed messages, and the project's topics."""
+    paths = [*session.folder.glob('topic-*.json'), session.root / 'joined-topics.json']
+    return {path.name: path.read_bytes() for path in paths}
+
+
+@DAMAGED_INPUTS
+def test_a_close_that_cannot_read_the_reception_changes_nothing_and_can_be_repeated(joined_session, monkeypatch, capsys,
+                                                                                    client, damage, repaired):
+    session = joined_session(client)
+    before = local_state(session)
+    damaged = damage(session)
+    code, error = run_failing(session, monkeypatch, capsys, client, 'close', 'review')
+    after = local_state(session)
+    sent = [request_line(request) for request in session.requests]
+    damaged.unlink()
+    session.invoke(client, 'close', 'review')
+    assert (code, bool(error), after, sent, announced(session), saved_topics(session, client)) == (
+        1, True, before, [('GET', '/status')], (*repaired, ['general/main']),
+        ([('general', '1-0', '2-0', ['2-0'])], ['general/main']))
+
+
+@DAMAGED_INPUTS
+def test_closing_the_last_topic_beside_a_damaged_input_announces_closed(joined_session, client, damage, repaired):
+    session = joined_session(client)
+    session.invoke(client, 'ack', 'general', '--message-id', '2-0')
+    session.invoke(client, 'close', 'general')
+    damage(session)
+    closed = session.invoke(client, 'close', 'review')
+    assert (closed['type'], announced(session)) == ('closed', ('closed', cli.CLOSED_LEASE_SECONDS, []))
+
+
+@pytest.mark.parametrize('channel, refusal, text', [
+    ('nowhere', exchange.ExchangeMismatch, '^$'), ('general', ValueError, 'session_pending_ack_required')])
+def test_close_refuses_a_missing_or_unconfirmed_topic_before_it_reads_the_reception(joined_session, channel, refusal,
+                                                                                    text):
+    session = joined_session('claude')
+    before = local_state(session)
+    damaged_record(session)
+    with pytest.raises(refusal, match=text):
+        session.invoke('claude', 'close', channel)
+    assert (local_state(session), session.presence) == (before, [])
+
+
+def test_close_refuses_work_delivered_after_its_first_check(joined_session, monkeypatch):
+    session = joined_session('claude')
+    close_state = exchange.close_state
+    def deliver_then_close(path, target):
+        deliver_unconfirmed(session, 'review')
+        close_state(path, target)
+    monkeypatch.setattr(exchange, 'close_state', deliver_then_close)
+    with pytest.raises(ValueError, match='session_pending_ack_required'):
+        session.invoke('claude', 'close', 'review')
+    unconfirmed = ('1-0', '2-0', ['2-0'])
+    assert (saved_topics(session), session.presence) == (
+        ([('general', *unconfirmed), ('review', *unconfirmed)], ['general/main', 'review/main']), [])
+
+
+def test_closing_a_topic_only_the_project_remembers_keeps_the_session_active(joined_session):
+    session = joined_session('claude')
+    remember_topic(session.root, session.root, 'claude', 'build/main')
+    session.invoke('claude', 'close', 'build')
+    assert announced(session) == (*ACTIVE, ['general/main', 'review/main'])
+
+
+DEADLINE_SECONDS = 5
+GENERAL = {'channel': 'general', 'conversation_id': 'main'}
+
+
+def clock_past_the_deadline(reading):
+    """A clock at NOW that has passed the deadline from its READING-th reading on."""
+    readings = itertools.count(1)
+    return lambda: NOW + 2 * DEADLINE_SECONDS * (next(readings) >= reading)
+
+
+def expire_general(session, patched, reading):
+    """The listening time of general passes at the READING-th reading of the clock."""
+    path = exchange.owned_state(session.directory, 'native-self', GENERAL)
+    state = exchange.read_state(path)
+    exchange.write_state(path, {**state, 'deadline': NOW + DEADLINE_SECONDS})
+    patched.setattr(time, 'time', clock_past_the_deadline(reading))
+
+
+def remove_general(session, patched, reading):
+    """Another process closes general just before the READING-th time the command reads the session's topics."""
+    path = exchange.owned_state(session.directory, 'native-self', GENERAL)
+    readings = itertools.count(1)
+    read_states = exchange.read_states
+    def read_after_removal(*arguments):
+        if next(readings) == reading:
+            path.unlink()
+        return read_states(*arguments)
+    patched.setattr(exchange, 'read_states', read_after_removal)
+
+
+def closed_while_general_ends(session, monkeypatch, end_general, reading):
+    """What closing review announces when general ends at READING; both topics are joined again first."""
+    session.invoke('claude', 'connect', 'general')
+    session.invoke('claude', 'connect', 'review')
+    with monkeypatch.context() as patched:
+        end_general(session, patched, reading)
+        session.invoke('claude', 'close', 'review')
+    state, lease, topics = announced(session)
+    return state, lease, tuple(topics)
+
+
+# Wherever the remaining topic ends during the close, the state and the topics come from one reading of them.
+@pytest.mark.parametrize('end_general', [expire_general, remove_general])
+@pytest.mark.parametrize('state, listening', [('notified', ACTIVE), ('waiting', WAITING)])
+def test_a_close_during_which_the_remaining_topic_ends_never_listens_without_a_topic(client_session, monkeypatch,
+                                                                                     end_general, state, listening):
+    register_project(client_session, 'claude')
+    client_session.invoke('claude', 'connect', 'general')
+    client_session.record(state, NOW - 30)
+    outcomes = {closed_while_general_ends(client_session, monkeypatch, end_general, reading)
+                for reading in range(1, CLOCK_READINGS)}
+    assert outcomes == {(*listening, ('general/main',)), ('closed', cli.CLOSED_LEASE_SECONDS, ())}
+
+
+def undamaged(session):
+    """Leave every local file readable."""
+
+
+@pytest.mark.parametrize('damage', [undamaged, damaged_record])
+def test_a_topic_joined_while_the_last_one_closes_is_announced_as_connected(joined_session, monkeypatch, damage):
+    session = joined_session('claude')
+    session.invoke('claude', 'close', 'review')
+    session.invoke('claude', 'ack', 'general', '--message-id', '2-0')
+    close_state = exchange.close_state
+    build = session.select('claude', 'connect', 'build')
+    def close_then_join(path, target):
+        close_state(path, target)
+        cli.connect_topics(build, 'synthetic-connection-key')
+    monkeypatch.setattr(exchange, 'close_state', close_then_join)
+    damage(session)
+    session.invoke('claude', 'close', 'general')
+    assert announced(session) == (*CONNECTED_FOR_CLOSE, ['build/main'])
+
+
+def connected_while_its_topic_ends(session, monkeypatch, reading):
+    """What a first connect to review for DEADLINE_SECONDS announces when the clock passes them at READING."""
+    for path in exchange.list_states(session.directory, 'native-self'):
+        path.unlink()
+    with monkeypatch.context() as patched:
+        patched.setattr(time, 'time', clock_past_the_deadline(reading))
+        session.invoke('claude', 'connect', 'review', '--timeout', str(DEADLINE_SECONDS))
+    state, lease, topics = announced(session)
+    return state, lease, tuple(topics)
+
+
+@pytest.mark.parametrize('state, listening', [('notified', ACTIVE), ('waiting', WAITING)])
+def test_a_connect_whose_topic_ends_before_the_announcement_never_listens_without_a_topic(client_session, monkeypatch,
+                                                                                          state, listening):
+    register_project(client_session, 'claude')
+    client_session.invoke('claude', 'connect', 'review')
+    client_session.record(state, NOW - 30)
+    outcomes = {connected_while_its_topic_ends(client_session, monkeypatch, reading)
+                for reading in range(1, CLOCK_READINGS)}
+    assert outcomes == {(*listening, ('review/main',)), (*CONNECTED_FOR_CONNECT, ())}
+
+
+def test_closing_the_last_topic_after_a_notice_announces_closed(client_session):
+    client_session.install('claude')
+    client_session.invoke('claude', 'connect', 'general')
+    client_session.record('notified', NOW - 120)
+    client_session.invoke('claude', 'close', 'general')
+    assert announced(client_session) == ('closed', cli.CLOSED_LEASE_SECONDS, [])
+
+
+def request_line(request):
+    url = request.url
+    path = url.path
+    return request.method, path
+
+
+@pytest.mark.parametrize('arguments, name, first_request', [
+    (('connect', 'build'), '검사 agent', ('GET', '/channels/build/cursor')),
+    (('connect', 'build', '--name', 'label'), 'label', ('GET', '/channels/build/cursor')),
+    (('close', 'review'), '검사 agent', ('GET', '/status')),
+])
+def test_connect_and_close_add_no_request_and_keep_the_name(named_connection_client, client_session, arguments, name,
+                                                           first_request):
+    client_session.install('codex')
+    client_session.invoke('codex', 'connect', 'general')
+    client_session.invoke('codex', 'connect', 'review')
+    client_session.record('waiting', NOW - 30)
+    requests = client_session.requests
+    requests.clear()
+    client_session.invoke('codex', *arguments)
+    latest = client_session.presence[-1]
+    assert ([request_line(request) for request in requests], latest['name']) == (
+        [first_request, ('POST', '/sessions')], name)
+
+
+RECEIVER_PROCESS = 11111
+OTHER_PROCESS = 22222
+
+
+def agy_turn(session, monkeypatch, receiver, asking):
+    """Join general, start RECEIVER over the session as a watch in RECEIVER_PROCESS, then connect and close review
+    from ASKING."""
+    session.install('agy')
+    session.invoke('agy', 'connect', 'general')
+    selected = session.select('agy', 'status')
+    monkeypatch.setattr(os, 'getppid', lambda: RECEIVER_PROCESS)
+    monkeypatch.setenv('AGY_PID', str(asking))
+    with receiver(selected, session.folder):
+        cli.record_hook(selected, 'waiting')
+        connected = session.invoke('agy', 'connect', 'review')
+        after_connect = announced(session)
+        session.invoke('agy', 'close', 'review')
+    return connected['reception'], after_connect, announced(session)
+
+
+def stopped_receiver(selected, directory):
+    return contextlib.nullcontext()
+
+
+def legacy_receiver(selected, directory):
+    return exchange.receiver_slot(directory)
+
+
+def test_agy_connect_and_close_beside_its_watch_announce_waiting(client_session, monkeypatch):
+    assert agy_turn(client_session, monkeypatch, cli.receiver_slot, RECEIVER_PROCESS) == (
+        'waiting', (*WAITING, ['general/main', 'review/main']), (*WAITING, ['general/main']))
+
+
+@pytest.mark.parametrize('receiver, asking, reception', [
+    (cli.receiver_slot, OTHER_PROCESS, 'other_process'),
+    (legacy_receiver, OTHER_PROCESS, 'owner_unknown'),
+    (stopped_receiver, RECEIVER_PROCESS, 'receiver_stopped'),
+])
+def test_agy_connect_and_close_without_its_own_listening_watch_announce_connected(client_session, monkeypatch,
+                                                                                  receiver, asking, reception):
+    assert agy_turn(client_session, monkeypatch, receiver, asking) == (
+        reception, (*CONNECTED_FOR_CONNECT, ['general/main', 'review/main']), (*CONNECTED_FOR_CLOSE, ['general/main']))
 
 
 def test_status_reports_the_configured_url(connection_client):

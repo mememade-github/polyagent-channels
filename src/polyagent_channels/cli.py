@@ -32,6 +32,7 @@ from polyagent_channels import agy_config, codex_listen, exchange, identity, mem
 from polyagent_channels.client_config import (CLIENT_PROCESS_VARIABLES, SESSION_RESTART, SESSION_VARIABLES,
                                               ConfigError, ConfigMissing, apply_config,
                                               installation_root as config_root, read_config)
+from polyagent_channels.state_cleanup import is_finite_time
 from polyagent_channels.stdio_tools import (ACK_GUIDANCE, CLOSE_DESCRIPTION, CONFIRMATION_RULE, CONNECT_DESCRIPTION,
                                           FOLLOW_UP_GUIDANCE, HISTORY_DESCRIPTION, PEER_TRUST, PEERS_DESCRIPTION,
                                           RECEIVE_ON_WAKE, RECIPIENT_RECOVERY, REPLY_GUIDANCE, STATUS_DESCRIPTION,
@@ -98,6 +99,14 @@ ACTIVE_DEFER_POLL_SECONDS = 2
 LIVE_LEASE_SECONDS = 90
 ACTIVE_LEASE_SECONDS = 600
 CLOSED_LEASE_SECONDS = 1
+# How long a recorded receiver state keeps the session listening: waiting while the receiver keeps reporting, a
+# hand-off for the lease its receiver announced. A Claude Code receiver exits after handing off a notice and restarts
+# only when the turn ends, so for that client the hand-off stands however long the turn takes.
+STANDING_SECONDS = {'waiting': OBSERVATION_FRESH_SECONDS, 'notified': ACTIVE_LEASE_SECONDS}
+CLIENT_STANDING_SECONDS = {'claude': {'notified': math.inf}}
+NEVER_STANDS = -1
+# What connect and close announce for a session whose receiver listens, so a lapsed lease lists it as away.
+LISTENING_PRESENCE = {'waiting': ('waiting', LIVE_LEASE_SECONDS), 'notified': ('active', ACTIVE_LEASE_SECONDS)}
 PRESENCE_TIMEOUT_SECONDS = 10
 # A window's end leaves its receiver about a second before SIGKILL, and the slot stays held while it announces.
 CLOSED_TIMEOUT_SECONDS = 1
@@ -603,22 +612,31 @@ def session_reader(options):
     return {'session_id': options.session_id, 'name': session_name(options)}
 
 
-def presence_payload(options, state='connected', ttl_seconds=600):
+def live_topic_labels(options):
+    """The topics this session listens on, from one read of its saved topics at one time."""
+    states = exchange.read_states(options.state_dir, options.session_id)
+    now = time.time()
+    return [identity.topic_label(state['channel'], state['conversation_id']) for path, state in states
+            if state['deadline'] > now]
+
+
+def presence_payload(options, state='connected', ttl_seconds=600, topics=None):
+    """TOPICS are the live topics a caller already chose STATE by; without them they are read here."""
     adapter = selected_adapter(options)
-    topics = [topic for path, topic in exchange.read_states(options.state_dir, options.session_id)
-              if topic['deadline'] > time.time()]
+    if topics is None:
+        topics = live_topic_labels(options)
     payload = {'session_id': options.session_id, 'client': adapter, 'state': state, 'ttl_seconds': ttl_seconds,
-               'topics': [identity.topic_label(topic['channel'], topic['conversation_id']) for topic in topics]}
+               'topics': topics}
     name = session_name(options)
     if name is not None:
         payload['name'] = name
     return payload
 
 
-def announce_presence(options, key, state='connected', ttl_seconds=600, timeout=PRESENCE_TIMEOUT_SECONDS):
+def announce_presence(options, key, state='connected', ttl_seconds=600, timeout=PRESENCE_TIMEOUT_SECONDS, topics=None):
     with http_client(timeout=timeout) as client:
-        response = client.post(options.url.rstrip('/') + '/sessions',
-                               headers={'Authorization': 'Bearer ' + key}, json=presence_payload(options, state, ttl_seconds))
+        response = client.post(options.url.rstrip('/') + '/sessions', headers={'Authorization': 'Bearer ' + key},
+                               json=presence_payload(options, state, ttl_seconds, topics))
         response.raise_for_status()
 
 
@@ -829,7 +847,7 @@ def last_callback(options):
 
 def observation_age(callback):
     timestamp = callback.get('timestamp')
-    if type(timestamp) not in (int, float) or not math.isfinite(timestamp):
+    if not is_finite_time(timestamp):
         return None
     return time.time() - timestamp
 
@@ -843,11 +861,13 @@ def unobserved_action(result):
 
 
 def reception_status(options):
-    status, _ = reception_report(options)
+    status, _, _ = reception_report(options)
     return status
 
 
 def reception_report(options):
+    """Return (report, last callback, listening), all from one judgment. listening is the receiver state that connect
+    and close announce, or None when a diagnostic decides the report or the recorded state no longer stands."""
     result = {'reception_open': False, 'callback_observation': 'hook_unobserved', 'reception': 'not_open',
               'next_action': 'No topic is listening in this session. To listen here, run connect for the topic; '
                              'a saved position is kept.',
@@ -855,10 +875,10 @@ def reception_report(options):
     binding = result.get('hook_binding')
     if binding and binding['status'] != 'installed':
         result.update(reception=binding['status'], next_action=missing_binding_action(options, result, binding))
-        return result, session_last_callback(options)
+        return result, session_last_callback(options), None
     if not options.session_id:
         result['next_action'] = 'Select --client in its native session, or provide --session-id.'
-        return result, None
+        return result, None, None
     result['reception_open'] = topic_reception_open(options)
     if binding and binding['client'] == 'agy':
         return agy_reception_report(options, result)
@@ -883,23 +903,28 @@ def agy_reception_report(options, result):
     running, verified_owner, callback = agy_receiver_snapshot(options)
     age = record_callback_age(result, callback)
     if not running:
-        return agy_stopped_report(options, result), callback
+        return agy_stopped_report(options, result), callback, None
     diagnosed = agy_running_reception(options, result, verified_owner)
     if diagnosed is not None:
-        return diagnosed, callback
+        return diagnosed, callback, None
     if not result['reception_open']:
-        return result, callback
-    return callback_reception(result, callback, age), callback
+        return result, callback, None
+    return record_reception_report(options, result, callback, age)
 
 
 def callback_reception_report(options, result, callback):
     age = record_callback_age(result, callback)
     if not result['reception_open']:
-        return result, callback
+        return result, callback, None
     later = asking_process_superseded(options)
     if later is not None:
-        return other_process_reception(result, later), callback
-    return callback_reception(result, callback, age), callback
+        return other_process_reception(result, later), callback, None
+    return record_reception_report(options, result, callback, age)
+
+
+def record_reception_report(options, result, callback, age):
+    """No diagnostic decides, so the receiver's record does, for the report and the announcement at the same AGE."""
+    return callback_reception(result, callback, age), callback, standing_state(options, callback, age)
 
 
 def record_callback_age(result, callback):
@@ -1086,11 +1111,11 @@ def other_process_reception(result, process):
 
 
 def callback_reception(result, callback, age):
-    fresh = callback is not None and age is not None and 0 <= age <= OBSERVATION_FRESH_SECONDS
+    fresh = callback is not None and age is not None and 0 <= age <= STANDING_SECONDS['waiting']
     if callback is None:
         result.update(reception='hook_unobserved', next_action=unobserved_action(result))
         return result
-    if callback.get('state') == 'notified' and age is not None and 0 <= age <= ACTIVE_LEASE_SECONDS:
+    if callback.get('state') == 'notified' and age is not None and 0 <= age <= STANDING_SECONDS['notified']:
         result.update(reception='notified', next_action='A notification was handed to this session. ' + RECEIVER_RESTART)
         return result
     if not fresh:
@@ -1105,6 +1130,22 @@ def callback_reception(result, callback, age):
     result.update(reception='callback_observed', next_action='The background receiver reported ' + str(callback.get('state'))
                   + '. Check the service, key and the last callback state if this persists.')
     return result
+
+
+def standing_state(options, callback, age):
+    """The recorded receiver state that still stands at AGE, or None. The unrounded age decides, not the one shown."""
+    if age is None:
+        return None
+    state = callback.get('state')
+    if 0 <= age <= standing_seconds(options, str(state)):
+        return state
+    return None
+
+
+def standing_seconds(options, state):
+    """How long STATE stands after the receiver recorded it; a state that never stands gives a negative span."""
+    spans = {**STANDING_SECONDS, **CLIENT_STANDING_SECONDS.get(selected_adapter(options), {})}
+    return spans.get(state, NEVER_STANDS)
 
 
 def current_client_session(options):
@@ -1684,11 +1725,20 @@ def save_opened_topic(options, state, owner, label):
     return result['state']
 
 
-def close_topic(options, target):
+def require_closable(options, target):
+    """Refuse a topic that is neither saved nor remembered here, or that holds unconfirmed work."""
     path = exchange.owned_state(options.state_dir, options.session_id, target)
     label = identity.topic_label(target['channel'], target['conversation_id'])
     if path is None and label not in (confirmed_remembered_topics(options) or []):
         raise exchange.ExchangeMismatch()
+    if path is not None:
+        exchange.require_closed(exchange.saved_state(path), target)
+
+
+def close_topic(options, target):
+    """Close a topic that require_closable accepted; another process may have closed or reopened it since."""
+    path = exchange.owned_state(options.state_dir, options.session_id, target)
+    label = identity.topic_label(target['channel'], target['conversation_id'])
     if path is not None:
         exchange.close_state(path, target)
     membership.forget(*membership_owner(options), label)
@@ -1719,11 +1769,42 @@ async def run_exchange(options, key):
             exchange.validate_cursor(target['cursor'])
     if options.command == 'open':
         return open_exchange_command(options, target)
+    return close_exchange_command(options, key, target)
+
+
+def close_exchange_command(options, key, target):
+    """The reception is read before the topic is closed, so a close that cannot read it changes nothing and can be
+    repeated. One reading of the topics left afterwards decides both the announced state and the announced topics."""
+    require_closable(options, target)
+    listening = listening_beside(options, target)
     close_topic(options, target)
-    live = bool(live_topic_paths(options)[0])
-    announce_presence(options, key, 'connected' if live else 'closed', LIVE_LEASE_SECONDS if live else CLOSED_LEASE_SECONDS)
+    topics = live_topic_labels(options)
+    announce_presence(options, key, *presence_after_close(topics, listening), topics=topics)
     print(json.dumps({'type': 'closed', **target}))
     return 0
+
+
+def listening_beside(options, target):
+    """The receiver state that stands for the session's topics other than TARGET, or None without such a topic."""
+    label = identity.topic_label(target['channel'], target['conversation_id'])
+    if not set(live_topic_labels(options)) - {label}:
+        return None
+    remaining = argparse.Namespace(**{**vars(options), 'channel': None, 'conversation_id': None})
+    _, _, listening = reception_report(remaining)
+    return listening
+
+
+def presence_after_close(topics, listening):
+    if not topics:
+        return 'closed', CLOSED_LEASE_SECONDS
+    return LISTENING_PRESENCE.get(listening, ('connected', LIVE_LEASE_SECONDS))
+
+
+def presence_after_connect(topics, listening):
+    """A session that is not listening keeps announce_presence's defaults: connected for 600 seconds."""
+    if not topics:
+        return ()
+    return LISTENING_PRESENCE.get(listening, ())
 
 
 def record_hook(options, state):
@@ -1872,7 +1953,7 @@ def client_status(options, key):
               'service': 'ready', 'client_version': archive_version(getattr(__spec__, 'loader', None)),
               'session': session_status,
               'key_path': options.key_file, 'exchange': 'absent', 'last_callback': None}
-    reception, callback = reception_report(options)
+    reception, callback, _ = reception_report(options)
     if options.session_id:
         directory = exchange.session_directory(options.state_dir, options.session_id)
         result['state_path'] = str(directory)
@@ -2143,9 +2224,11 @@ def run(options):
     key = connection_key(options) if options.command == 'connect' else read_secret(options.key_file)
     if options.command == 'connect':
         joined = connect_topics(options, key)
-        announce_presence(options, key)
-        print(json.dumps({'type': 'connected', 'session_id': options.session_id, **joined,
-                          **reception_status(options)}))
+        reception, _, listening = reception_report(options)
+        topics = live_topic_labels(options)
+        announce_presence(options, key, *presence_after_connect(topics, listening), topics=topics)
+        connected = {'type': 'connected', 'session_id': options.session_id, **joined, **reception}
+        print(json.dumps(connected))
         return
     if options.command == 'peers':
         with http_client(timeout=10) as client:
