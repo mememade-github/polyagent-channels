@@ -2285,16 +2285,30 @@ def prepare_codex_mcp_env(tmp_path, monkeypatch, url):
     return root, queued
 
 
+# Bounds waits on fresh Python processes on a loaded host; each wait ends as soon as its condition holds.
+PROCESS_WAIT_SECONDS = 60
+
+
 def wait_for_queued(queued):
-    deadline = time.monotonic() + 5
-    while not queued.exists() and time.monotonic() < deadline:
+    deadline = time.monotonic() + PROCESS_WAIT_SECONDS
+    text = queued_text(queued)
+    while not text.endswith('\n') and time.monotonic() < deadline:
         time.sleep(0.05)
-    return [json.loads(line) for line in queued.read_text().splitlines()] if queued.exists() else []
+        text = queued_text(queued)
+    complete_lines = text.rpartition('\n')[0]
+    return [json.loads(line) for line in complete_lines.splitlines()]
+
+
+def queued_text(queued):
+    if queued.exists():
+        return queued.read_text()
+    return ''
 
 
 def test_codex_mcp_connect_after_closing_all_topics_wakes_on_peer_message(tmp_path, monkeypatch):
     from polyagent_channels import stdio_tools
 
+    monkeypatch.setattr(stdio_tools, 'RECEIVER_START_SECONDS', PROCESS_WAIT_SECONDS)
     peer_messages = []
     peer_event = Event()
     server = make_synthetic_codex_server(peer_messages, peer_event)
@@ -2391,6 +2405,7 @@ def test_codex_connect_during_idle_watch_shutdown_still_wakes_on_peer_message(
         tmp_path, monkeypatch, idle_state, pause_point):
     from polyagent_channels import stdio_tools
 
+    monkeypatch.setattr(stdio_tools, 'RECEIVER_START_SECONDS', PROCESS_WAIT_SECONDS)
     peer_messages = []
     peer_event = Event()
     server = make_synthetic_codex_server(peer_messages, peer_event)
@@ -2422,9 +2437,10 @@ def test_codex_connect_during_idle_watch_shutdown_still_wakes_on_peer_message(
     connected_box = []
     revives_existing = pause_point in ('before_join_missing', 'before_lock')
     blocks_on_lock = pause_point == 'before_record'
+    call_bound = stdio_tools.CLI_TIMEOUT_SECONDS + PROCESS_WAIT_SECONDS
     sync_ok = True
     try:
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + PROCESS_WAIT_SECONDS
         while not ready.exists() and time.monotonic() < deadline:
             time.sleep(0.02)
         assert ready.exists()
@@ -2437,15 +2453,16 @@ def test_codex_connect_during_idle_watch_shutdown_still_wakes_on_peer_message(
             time.sleep(0.15)
             sync_ok = caller.is_alive()
             release.write_text('go')
-            caller.join(timeout=10)
+            caller.join(timeout=call_bound)
         if not blocks_on_lock:
-            caller.join(timeout=10)
+            caller.join(timeout=call_bound)
             sync_ok = not caller.is_alive()
             release.write_text('go')
+        caller_finished = not caller.is_alive()
         peer_messages.append({'id': '1-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'wake up'})
         peer_event.set()
         notifications = wait_for_queued(queued)
-        old_watch_outcome = old_watch.poll() if revives_existing else old_watch.wait(timeout=5)
+        old_watch_outcome = old_watch.poll() if revives_existing else old_watch.wait(timeout=PROCESS_WAIT_SECONDS)
         old_stderr_text = old_stderr.read_text()
     finally:
         release.write_text('go')
@@ -2453,17 +2470,22 @@ def test_codex_connect_during_idle_watch_shutdown_still_wakes_on_peer_message(
         stderr_file.close()
         server.shutdown()
         server.server_close()
-    connected_json = json.loads(connected_box[0]['content'][0]['text'])
     expected_old = None if revives_existing else 0
-    assert (connected_box[0]['isError'], connected_json['type'], connected_json['reception'],
+    assert (caller_finished, [connected_outcome(result) for result in connected_box],
             old_watch_outcome, sync_ok, old_stderr_text, len(notifications),
-            notifications[0][:3]) == (
-        False, 'connected', 'waiting', expected_old, True, '', 1, ['queue', '--thread', 'thread-e2e'])
+            [notification[:3] for notification in notifications][:1]) == (
+        True, [(False, 'connected', 'waiting')], expected_old, True, '', 1, [['queue', '--thread', 'thread-e2e']])
+
+
+def connected_outcome(result):
+    connected_json = json.loads(result['content'][0]['text'])
+    return result['isError'], connected_json['type'], connected_json['reception']
 
 
 def test_idle_watch_after_slot_release_never_clobbers_new_watch_state_or_announces_closed(tmp_path, monkeypatch):
     from polyagent_channels import stdio_tools
 
+    monkeypatch.setattr(stdio_tools, 'RECEIVER_START_SECONDS', PROCESS_WAIT_SECONDS)
     peer_messages = []
     peer_event = Event()
     announced_states = []
@@ -2499,7 +2521,7 @@ def test_idle_watch_after_slot_release_never_clobbers_new_watch_state_or_announc
     receivers = stdio_tools.Receivers()
     receivers.processes['thread-e2e'] = (old_watch, stdio_tools.REPORT_OBSERVED)
     try:
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + PROCESS_WAIT_SECONDS
         while not ready.exists() and time.monotonic() < deadline:
             time.sleep(0.02)
         assert ready.exists()
@@ -2510,7 +2532,7 @@ def test_idle_watch_after_slot_release_never_clobbers_new_watch_state_or_announc
         stamp_after_new_watch = (report.stat().st_ino, report.stat().st_mtime_ns)
         release.write_text('go')
         old_watch.terminate()
-        old_rc = old_watch.wait(timeout=5)
+        old_rc = old_watch.wait(timeout=PROCESS_WAIT_SECONDS)
         stamp_after_old_exit = (report.stat().st_ino, report.stat().st_mtime_ns)
         report_after_old_exit = json.loads(report.read_text())
         peer_messages.append({'id': '1-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'wake late'})
@@ -2566,7 +2588,7 @@ def test_codex_connect_during_mid_handoff_keeps_watch_without_duplicate_queue(tm
     receivers = stdio_tools.Receivers()
     receivers.processes['thread-e2e'] = (old_watch, stdio_tools.REPORT_OBSERVED)
     try:
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + PROCESS_WAIT_SECONDS
         while not ready.exists() and time.monotonic() < deadline:
             time.sleep(0.02)
         assert ready.exists()
@@ -2575,7 +2597,7 @@ def test_codex_connect_during_mid_handoff_keeps_watch_without_duplicate_queue(tm
         kept_same_watch = receivers.processes['thread-e2e'][0] is old_watch
         release.write_text('go')
         work_path = exchange.owned_state(options.state_dir, 'thread-e2e', {'channel': 'work', 'conversation_id': 'main'})
-        wait_notified = time.monotonic() + 5
+        wait_notified = time.monotonic() + PROCESS_WAIT_SECONDS
         while exchange.read_state(work_path)['notified'] != '1-0' and time.monotonic() < wait_notified:
             time.sleep(0.02)
         time.sleep(0.2)
@@ -2594,6 +2616,7 @@ def test_codex_connect_during_mid_handoff_keeps_watch_without_duplicate_queue(tm
 def test_tool_calls_after_slot_handoff_do_not_duplicate_or_orphan(tmp_path, monkeypatch):
     from polyagent_channels import stdio_tools
 
+    monkeypatch.setattr(stdio_tools, 'RECEIVER_START_SECONDS', PROCESS_WAIT_SECONDS)
     peer_messages = []
     peer_event = Event()
     delay_watch_announce = Event()
@@ -2639,7 +2662,7 @@ def test_tool_calls_after_slot_handoff_do_not_duplicate_or_orphan(tmp_path, monk
     receivers = stdio_tools.Receivers()
     receivers.processes['thread-e2e'] = (old_watch, stdio_tools.REPORT_OBSERVED)
     try:
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + PROCESS_WAIT_SECONDS
         while not ready.exists() and time.monotonic() < deadline:
             time.sleep(0.02)
         assert ready.exists()
@@ -2652,13 +2675,13 @@ def test_tool_calls_after_slot_handoff_do_not_duplicate_or_orphan(tmp_path, monk
         second_connect = stdio_tools.call(options, {
             'name': 'connect', 'arguments': {'channel': 'work'}, '_meta': {'threadId': 'thread-e2e'}}, receivers)
         release.write_text('go')
-        old_watch.wait(timeout=5)
+        old_watch.wait(timeout=PROCESS_WAIT_SECONDS)
         tracked = receivers.processes['thread-e2e'][0]
         peer_messages.append({'id': '1-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'wake once'})
         peer_event.set()
         notifications = wait_for_queued(queued)
         receivers.stop()
-        spawned_rc_after_stop = spawned[0].wait(timeout=5)
+        spawned_rc_after_stop = spawned[0].wait(timeout=PROCESS_WAIT_SECONDS)
     finally:
         delay_watch_announce.set()
         release.write_text('go')
@@ -2727,7 +2750,7 @@ def test_codex_watch_blocked_before_slot_past_start_timeout_is_not_duplicated_an
     receivers = stdio_tools.Receivers()
     receivers.processes['thread-e2e'] = (old_watch, stdio_tools.REPORT_OBSERVED)
     try:
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + PROCESS_WAIT_SECONDS
         while not ready.exists() and time.monotonic() < deadline:
             time.sleep(0.02)
         assert ready.exists()
@@ -2740,14 +2763,15 @@ def test_codex_watch_blocked_before_slot_past_start_timeout_is_not_duplicated_an
         for fd in lock_holder_fd:
             os.close(fd)
         lock_holder_fd.clear()
-        wait_waiting = time.monotonic() + 5
+        wait_waiting = time.monotonic() + PROCESS_WAIT_SECONDS
         while json.loads(report.read_text()).get('state') != 'waiting' and time.monotonic() < wait_waiting:
             time.sleep(0.02)
+        state_before_stop = json.loads(report.read_text()).get('state')
         release.write_text('go')
-        old_watch.wait(timeout=5)
+        old_watch.wait(timeout=PROCESS_WAIT_SECONDS)
         tracked_before_stop = receivers.processes['thread-e2e'][0]
         receivers.stop()
-        watch_rc_after_stop = spawned[0].wait(timeout=5)
+        watch_rc_after_stop = spawned[0].wait(timeout=PROCESS_WAIT_SECONDS)
         slot_free_after_stop = stdio_tools.slot_is_free(stdio_tools.lock_path(options, 'thread-e2e'))
         peer_messages.append({'id': '1-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'after stop'})
         peer_event.set()
@@ -2761,8 +2785,8 @@ def test_codex_watch_blocked_before_slot_past_start_timeout_is_not_duplicated_an
         server.shutdown()
         server.server_close()
     assert (connect_res['isError'], status_res['isError'], slot_free_before_status, len(spawned),
-            tracked_before_stop is spawned[0], watch_rc_after_stop, slot_free_after_stop,
-            queued_after_stop) == (False, False, True, 1, True, 0, True, [])
+            state_before_stop, tracked_before_stop is spawned[0], watch_rc_after_stop, slot_free_after_stop,
+            queued_after_stop) == (False, False, True, 1, 'waiting', True, 0, True, [])
 
 
 @pytest.mark.usefixtures('live_receiver_parent')
