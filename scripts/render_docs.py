@@ -67,6 +67,9 @@ def definitions():
     values['setup.unload_delay'] = tomllib.loads(setup.CODEX_SETTING)['thread_unload_delay_secs']
     values['storage.validation'] = storage_validation()
     values['cli.recipient_fields'] = ', '.join('`' + field + '`' for field in cli.RECIPIENT_FIELDS)
+    values['cli.name_shared_fields'] = ', '.join('`' + field + '`' for field in cli.NAME_SHARED_FIELDS)
+    values['cli.known_clients'] = ', '.join('`' + client + '`' for client in cli.KNOWN_CLIENTS)
+    values['cli.name_shared_notice'] = cli.NAME_SHARED_NOTICE.format(kinds='&lt;client-kind&gt;')
     values['read.scan_limit'] = format(cli.PAGE_SIZE * cli.MAX_SCANNED_PAGES, ',')
     values['receive.page_bytes'] = format(cli.PAGE_BYTES, ',')
     values['receive.agy_page_bytes'] = format(cli.CLIENT_PAGE_BYTES['agy'], ',')

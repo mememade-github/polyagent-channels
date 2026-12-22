@@ -594,6 +594,7 @@ def connection_client(tmp_path, monkeypatch, capsys):
     on_snapshot = []
     on_read = []
     on_wait = []
+    on_sessions = []
     waited = [0]
     real_monotonic = time.monotonic
     monkeypatch.setattr(cli.time, 'monotonic', lambda: real_monotonic() + waited[0])
@@ -605,6 +606,8 @@ def connection_client(tmp_path, monkeypatch, capsys):
         if request.url.path == '/sessions':
             if request.method == 'POST':
                 presence.append(json.loads(request.content))
+            if request.method == 'GET' and on_sessions:  # replaces the service's session list
+                return on_sessions[0](request)
             return httpx.Response(200, json={'sessions': presence})
         if request.url.path == '/status':
             return httpx.Response(200, json={'status': 'ready'})
@@ -636,6 +639,13 @@ def connection_client(tmp_path, monkeypatch, capsys):
     transport = httpx.MockTransport(handler)
     monkeypatch.setattr(cli.httpx, 'Client', lambda **settings: original_sync(transport=transport, **settings))
     monkeypatch.setattr(cli.httpx, 'AsyncClient', lambda **settings: original_async(transport=transport, **settings))
+    def session_list_process(selected):
+        # Stands in for the peers child process: one GET /sessions answered by this synthetic service.
+        authorization = {'Authorization': 'Bearer ' + cli.read_secret(selected.key_file)}
+        response = handler(httpx.Request('GET', selected.url.rstrip('/') + '/sessions', headers=authorization))
+        return subprocess.CompletedProcess(cli.peers_command(selected), int(response.is_error),
+                                           stdout=response.content.decode('utf-8'), stderr='')
+    monkeypatch.setattr(cli, 'session_list_process', session_list_process)
     def invoke(*arguments, stdin=None):
         selected = options('--config', str(config), '--client', 'codex', '--session-id', 'native-self', *arguments)
         if stdin is not None:
@@ -644,7 +654,7 @@ def connection_client(tmp_path, monkeypatch, capsys):
         return json.loads(capsys.readouterr().out)
     return SimpleNamespace(invoke=invoke, requests=requests, messages=messages, presence=presence,
                            directory=tmp_path / 'state', key=key, on_snapshot=on_snapshot, on_read=on_read,
-                           on_wait=on_wait, waited=waited, binding=binding, root=tmp_path)
+                           on_wait=on_wait, on_sessions=on_sessions, waited=waited, binding=binding, root=tmp_path)
 
 
 @pytest.fixture
@@ -2046,6 +2056,179 @@ def test_status_reports_the_configured_url(connection_client):
 
 def test_status_run_from_source_reports_no_client_version(connection_client):
     assert connection_client.invoke('status')['client_version'] is None
+
+
+SHARED_NAME = '검사 agent'
+# The connection fixtures replace cli.session_list_process; this is the real one.
+SESSION_LIST_PROCESS = cli.session_list_process
+
+
+def listed(session_id='peer', client='agy', name=SHARED_NAME, state='waiting'):
+    return {'session_id': session_id, 'client': client, 'name': name, 'state': state, 'last_seen_ms': 5,
+            'ttl_seconds': 90, 'expires_at_ms': 90005, 'topics': ['general/main']}
+
+
+def session_list_reads(session):
+    return [request for request in session.requests if (request.method, request.url.path) == ('GET', '/sessions')]
+
+
+@pytest.mark.parametrize('state', ['waiting', 'away'])
+def test_status_reports_a_name_listed_for_another_client_kind(named_connection_client, state):
+    session = named_connection_client
+    session.presence.append(listed(state=state))
+    result = session.invoke('status')
+    assert (result['name_check'], result['name_shared_count'], result['name_shared_with'], result['name_notice']) == (
+        'shared', 1, [{'client': 'agy', 'session_id': 'peer', 'state': state, 'last_seen_ms': 5}],
+        cli.NAME_SHARED_NOTICE.format(kinds='agy'))
+
+
+def test_status_reports_at_most_the_row_bound_and_counts_all(named_connection_client):
+    session = named_connection_client
+    total = cli.NAME_SHARED_ROWS + 5
+    session.presence.extend(listed(session_id='peer-' + str(index)) for index in range(total))
+    result = session.invoke('status')
+    assert (result['name_shared_count'], [row['session_id'] for row in result['name_shared_with']]) == (
+        total, ['peer-' + str(index) for index in range(cli.NAME_SHARED_ROWS)])
+
+
+def test_status_prints_ascii_json_when_a_value_holds_non_ascii_text(named_connection_client, capsys):
+    session = named_connection_client
+    session.presence.append(listed(session_id='peer-검사'))
+    cli.run(options('--config', str(session.root / 'config.json'), '--client', 'codex', '--session-id', 'native-self',
+                    'status'))
+    printed = capsys.readouterr().out
+    assert (printed.isascii(), json.loads(printed)['name_shared_with'][0]['session_id']) == (True, 'peer-검사')
+
+
+@pytest.mark.parametrize('row', [
+    listed(client='codex'),
+    listed(client=None),
+    {key: value for key, value in listed().items() if key != 'client'},
+    listed(client='cli'),
+    listed(client=['agy']),
+    listed(session_id='native-self'),
+    listed(name='another agent'),
+], ids=['same-kind', 'null-kind', 'no-kind', 'plain-cli', 'list-kind', 'this-session', 'other-name'])
+def test_status_does_not_report_rows_outside_the_decidable_scope(named_connection_client, row):
+    session = named_connection_client
+    session.presence.append(row)
+    result = session.invoke('status')
+    assert (result['name_check'], 'name_shared_with' in result, 'name_notice' in result) == ('unique', False, False)
+
+
+def test_status_without_an_installed_name_reads_no_session_list(connection_client):
+    session = connection_client
+    result = session.invoke('status')
+    assert (result['name_check'], session_list_reads(session)) == ('not_checked', [])
+
+
+def test_status_without_a_client_reads_no_session_list(named_connection_client, capsys):
+    session = named_connection_client
+    cli.run(options('--config', str(session.root / 'config.json'), '--session-id', 'plain', 'status'))
+    result = json.loads(capsys.readouterr().out)
+    assert (result['name_check'], session_list_reads(session)) == ('not_checked', [])
+
+
+def test_status_with_a_client_and_no_session_checks_the_name(named_connection_client, capsys):
+    session = named_connection_client
+    session.presence.append(listed())
+    cli.run(options('--config', str(session.root / 'config.json'), '--client', 'codex', 'status'))
+    result = json.loads(capsys.readouterr().out)
+    assert (result['session'], result['name_check'], len(session_list_reads(session))) == ('session_missing', 'shared', 1)
+
+
+def test_status_with_two_native_sessions_and_no_client_reads_no_session_list(named_connection_client, monkeypatch,
+                                                                              capsys):
+    # The variable left unset names the installed client kind, so matching it against no session ID would select it.
+    session = named_connection_client
+    session.presence.append(listed())
+    monkeypatch.setenv('CLAUDE_CODE_SESSION_ID', 'claude-id')
+    monkeypatch.setenv('ANTIGRAVITY_CONVERSATION_ID', 'agy-id')
+    cli.run(options('--config', str(session.root / 'config.json'), 'status'))
+    result = json.loads(capsys.readouterr().out)
+    assert (result['session'], result['name_check'], session_list_reads(session)) == ('session_ambiguous', 'not_checked', [])
+
+
+def test_peers_child_gets_the_key_file_and_never_the_key(named_connection_client):
+    session = named_connection_client
+    selected = options('--config', str(session.root / 'config.json'), '--client', 'codex', 'status')
+    command = cli.peers_command(selected)
+    assert (session.key.read_text() in ' '.join(command), '--key-file=' + str(session.key) in command, command[-1]) == (
+        False, True, 'peers')
+
+
+@pytest.mark.parametrize('module_name, entry', [('__main__', ['-m', 'polyagent_channels.cli']),
+                                                 ('polyagent_channels.cli', [sys.argv[0]])])
+def test_peers_child_starts_the_client_the_way_status_was_started(named_connection_client, monkeypatch, module_name, entry):
+    session = named_connection_client
+    monkeypatch.setattr(cli, '__name__', module_name)
+    command = cli.peers_command(options('--config', str(session.root / 'config.json'), '--client', 'codex', 'status'))
+    assert command[1:1 + len(entry)] == entry
+
+
+def test_peers_child_resolves_the_installation_and_service_of_its_status(named_connection_client, monkeypatch, tmp_path):
+    session = named_connection_client
+    monkeypatch.setenv('CHANNEL_URL', 'http://127.0.0.1:9')
+    monkeypatch.setenv('CHANNEL_KEY_FILE', str(tmp_path / 'other.key'))
+    monkeypatch.setenv('CHANNEL_STATE_DIR', str(tmp_path / 'elsewhere/other-state'))
+    selected = options('--config', str(session.root / 'config.json'), '--client', 'codex', 'status')
+    child = options(*cli.peers_command(selected)[2:])
+    resolved = lambda chosen: (cli.command_root(chosen), chosen.url, chosen.key_file, chosen.state_dir)
+    assert resolved(child) == resolved(selected)
+
+
+def test_peers_child_prints_utf8_whatever_encoding_the_environment_names(named_connection_client, monkeypatch):
+    session = named_connection_client
+    monkeypatch.setenv('PYTHONIOENCODING', 'ascii')
+    started = []
+    monkeypatch.setattr(cli.subprocess, 'run', lambda command, **settings: started.append(settings['env']))
+    SESSION_LIST_PROCESS(options('--config', str(session.root / 'config.json'), '--client', 'codex', 'status'))
+    assert (started[0]['PYTHONIOENCODING'], started[0]['PYTHONUTF8']) == ('utf-8', '1')
+
+
+def child_timed_out(selected):
+    raise subprocess.TimeoutExpired(cli.peers_command(selected), cli.NAME_CHECK_TIMEOUT_SECONDS)
+
+
+def child_not_started(selected):
+    raise FileNotFoundError('synthetic missing interpreter')
+
+
+def child_undecodable(selected):
+    raise UnicodeDecodeError('utf-8', b'\xff', 0, 1, 'synthetic output')
+
+
+def child_failed(selected):
+    return subprocess.CompletedProcess(cli.peers_command(selected), 1, stdout='',
+                                       stderr='channel client failed: service_unreachable\n')
+
+
+@pytest.mark.parametrize('outcome', [child_timed_out, child_not_started, child_undecodable, child_failed],
+                         ids=['deadline', 'start-failure', 'undecodable', 'non-zero-exit'])
+def test_failed_name_check_child_leaves_the_rest_of_status_unchanged(named_connection_client, monkeypatch, outcome):
+    session = named_connection_client
+    expected = {**session.invoke('status'), 'name_check': 'failed'}
+    monkeypatch.setattr(cli, 'session_list_process', outcome)
+    assert session.invoke('status') == expected
+
+
+def unavailable(request):
+    return httpx.Response(503, json={'error': 'Redis unavailable'})
+
+
+def answer(content):
+    return lambda request: httpx.Response(200, content=content)
+
+
+@pytest.mark.parametrize('failure', [
+    unavailable, answer(b'not json'), answer(b'[]'), answer(b'{"sessions": {}}'),
+    answer(b'{"sessions": ["row"]}'), answer(b'{}'),
+], ids=['503', 'not-json', 'list-body', 'sessions-object', 'row-not-object', 'no-sessions'])
+def test_failed_name_check_leaves_the_rest_of_status_unchanged(named_connection_client, failure):
+    session = named_connection_client
+    expected = {**session.invoke('status'), 'name_check': 'failed'}
+    session.on_sessions.append(failure)
+    assert session.invoke('status') == expected
 
 
 def test_status_and_publish_do_not_announce_presence(connection_client):

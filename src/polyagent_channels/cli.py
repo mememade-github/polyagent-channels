@@ -113,6 +113,19 @@ SESSION_START_EVENT = 'SessionStart'
 STOP_EVENT = 'Stop'
 WINDOW_END_EVENT = 'SessionEnd'
 HOOK_EVENTS = (SESSION_START_EVENT, STOP_EVENT, WINDOW_END_EVENT)
+NAME_CHECK_TIMEOUT_SECONDS = 4
+NAME_CHECK_ERRORS = (subprocess.SubprocessError, OSError, ValueError)
+# PYTHONIOENCODING outranks UTF-8 mode for the standard streams, so both are set.
+CHILD_UTF8_OUTPUT = {'PYTHONUTF8': '1', 'PYTHONIOENCODING': 'utf-8'}
+KNOWN_CLIENTS = tuple(SESSION_VARIABLES)
+NAME_SHARED_FIELDS = ('client', 'session_id', 'state', 'last_seen_ms')
+# Keeps a status result small enough for a client that hands its model one bounded tool result.
+NAME_SHARED_ROWS = 10
+NAME_SHARED_NOTICE = ('The display name installed for this project and client is also listed for one or more '
+                      'sessions of client kind {kinds}; name_shared_with gives the state of up to '
+                      + str(NAME_SHARED_ROWS) + ' of them and name_shared_count their number. Sessions that joined '
+                      'a topic under the same name can all receive a message addressed to that name. Tell the '
+                      'operator. To give this installation its own name, install it again with another --name.')
 # scripts/build_harness.py writes project.version from pyproject.toml here; only the client archive has it.
 VERSION_MEMBER = 'polyagent_channels/VERSION'
 
@@ -1871,7 +1884,81 @@ def client_status(options, key):
         if topics:
             result['exchange'] = 'live' if any(topic['state'] == 'live' for topic in topics) else 'not_listening'
         result['last_callback'] = callback
-    print(json.dumps({**result, **reception}))
+    print(json.dumps({**result, **reception, **name_check(options)}))
+
+
+def name_check(options):
+    """Report sessions of another client kind that the service lists under this installation's display name.
+    A failed lookup is reported as such and leaves the rest of status unchanged."""
+    name = session_name(options)
+    if name is None:
+        return {'name_check': 'not_checked'}
+    try:
+        rows = listed_sessions(options)
+    except NAME_CHECK_ERRORS:
+        return {'name_check': 'failed'}
+    return shared_name_report(name_sharers(options, name, rows))
+
+
+def listed_sessions(options):
+    completed = session_list_process(options)
+    if completed.returncode:
+        raise ValueError('sessions_unavailable')
+    body = json.loads(completed.stdout)
+    if isinstance(body, dict) and session_rows(body.get('sessions')):
+        return body['sessions']
+    raise ValueError('sessions_invalid')
+
+
+def session_list_process(options):
+    """Run this client's peers command in a child process, killed and reaped at the deadline. An HTTP timeout
+    covers single phases only and a thread cannot stop a stalled name resolution; killing the child does.
+    peers prints other sessions' names as they are, so its output is UTF-8 whatever stdout encoding the
+    environment names."""
+    return subprocess.run(peers_command(options), stdin=subprocess.DEVNULL, capture_output=True, encoding='utf-8',
+                          env={**os.environ, **CHILD_UTF8_OUTPUT}, timeout=NAME_CHECK_TIMEOUT_SECONDS)
+
+
+def peers_command(options):
+    """The same code that runs this status, started the way this process was, with the installation, address, key
+    file and state directory this status resolved; the key stays in its file. The = form keeps a value that starts
+    with -."""
+    return [sys.executable, *client_entry(), *config_option(options), '--url=' + options.url,
+            '--key-file=' + options.key_file, '--state-dir=' + options.state_dir, 'peers']
+
+
+def client_entry():
+    """Run with -m, this module is re-run by name, since its path run as a script resolves the package elsewhere;
+    from the archive, a console script or a path, sys.argv[0] is the program."""
+    if __name__ == '__main__' and __spec__ is not None:
+        return ['-m', __spec__.name]
+    return [sys.argv[0]]
+
+
+def config_option(options):
+    """The installation root comes from --config before --state-dir, so the child shares this status's root."""
+    return ['--config=' + path for path in (options.config,) if path]
+
+
+def session_rows(rows):
+    return isinstance(rows, list) and all(isinstance(row, dict) for row in rows)
+
+
+def name_sharers(options, name, rows):
+    """Rows without a known client kind are of unknown kind, and sessions of this client kind are never reported."""
+    adapter = selected_adapter(options)
+    return [row for row in rows if row.get('name') == name and row.get('client') in KNOWN_CLIENTS
+            and row.get('client') != adapter and row.get('session_id') != options.session_id]
+
+
+def shared_name_report(sharers):
+    if sharers:
+        kinds = ', '.join(sorted({row['client'] for row in sharers}))
+        return {'name_check': 'shared', 'name_notice': NAME_SHARED_NOTICE.format(kinds=kinds),
+                'name_shared_count': len(sharers),
+                'name_shared_with': [{field: row.get(field) for field in NAME_SHARED_FIELDS}
+                                     for row in sharers[:NAME_SHARED_ROWS]]}
+    return {'name_check': 'unique'}
 
 
 def archive_version(loader):

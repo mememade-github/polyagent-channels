@@ -794,6 +794,22 @@ client archive that ran this `status` call, as `pyproject.toml` named it when th
 archive was built. Processes already running, such as the tool server and a
 receiver, keep the code they started with, so the field does not show theirs.
 Run outside a client archive, for example from a source checkout, it is `null`.
+With a client selected whose installation for this project has a
+[display name](#display-name), `status` reads the announced sessions once and
+reports `name_check`. That read runs as `peers` in a separate process, which is
+stopped after 4 seconds, name resolution and connecting included; `name_check`
+is then `failed`.
+`name_check` is `shared` when the
+list holds that name for a session of another client kind (`claude`, `codex`, `agy`) other than this
+session; `name_shared_count` then gives the number of such sessions,
+`name_shared_with` gives the `client`, `session_id`, `state`, `last_seen_ms` of up to
+10 of them, the first in the service's order, and `name_notice` reads: The display name installed for this project and client is also listed for one or more sessions of client kind &lt;client-kind&gt;; name_shared_with gives the state of up to 10 of them and name_shared_count their number. Sessions that joined a topic under the same name can all receive a message addressed to that name. Tell the operator. To give this installation its own name, install it again with another --name.
+It is `unique` when no such session is listed, and `failed` when the list could not
+be read; the rest of the result is unchanged either way. Without a selected client
+or an installed name, `status` reads no list and reports `not_checked`. Sessions of
+the same client kind and sessions without a known client kind are not reported.
+Which `away` rows the list holds follows the last announcement under a name; see
+[Recipients](PROJECT.md#known-limits).
 If the service cannot be reached, the command
 prints `service_unreachable url=<address>` to stderr instead of returning status
 JSON, so the address is visible even when the service is down. A trailing
@@ -816,7 +832,7 @@ Follow the returned `next_action`:
 | `other_process` | Another live Claude Code process announced this listening session later, or the recorded owner PID of the active Antigravity receiver differs from the requester PID used for this check | Claude Code: Claude Code process &lt;process-id&gt; opened this session later and receives its channel notices; this window is not woken by them. Continue in that window, or close it: this window then listens again after its next turn. Antigravity CLI: The active receiver for this conversation has recorded owner PID &lt;process-id&gt;. It differs from the requester PID used for this check, so this window may miss notices. An intermediate shell around this command or the original watch command can cause this mismatch even in one window. First check status with the native MCP status tool or a single standalone run_command. If status still reports other_process, identify which window owns the receiver task. If this window owns it, stop only that task. If another Antigravity CLI process is confirmed to own it, continue there or close that process. If ownership is unclear, leave the task running and do not start another receiver. To resume here after stopping the task or closing its owner, check status again. Only when reception is receiver_stopped, run the command from next_action as a single standalone run_command. |
 | `owner_unknown` | An Antigravity receiver holds this conversation, but ownership by this window cannot be verified: either the active receiver lacks an active owner lock and positive recorded owner PID, or the requesting Antigravity CLI process PID is missing, invalid or non-positive | A background receiver holds this conversation, but whether this Antigravity CLI process owns it cannot be verified, so this window may not be woken. Prefer checking status with the native MCP status tool or a single standalone run_command, check whether this window owns the running receiver task, or stop it or close the other Antigravity CLI process, then check status here and start the receiver from next_action once reception is receiver_stopped. |
 
-Derived from [cli.command_parser, reception_status, callback_reception, other_process_reception, agy_other_process_reception and agy_owner_unknown_reception](src/polyagent_channels/cli.py).
+Derived from [cli.command_parser, reception_status, callback_reception, other_process_reception, agy_other_process_reception, agy_owner_unknown_reception and name_check](src/polyagent_channels/cli.py).
 After restarting a receiver, compare `callback_age_seconds` with the time
 since startup. A recent `waiting` report can come from the previous process.
 Confirm that the new receiver reports in and delivers a fresh message.

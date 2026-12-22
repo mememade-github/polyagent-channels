@@ -705,6 +705,22 @@ client archive that ran this `status` call, as `pyproject.toml` named it when th
 archive was built. Processes already running, such as the tool server and a
 receiver, keep the code they started with, so the field does not show theirs.
 Run outside a client archive, for example from a source checkout, it is `null`.
+With a client selected whose installation for this project has a
+[display name](#display-name), `status` reads the announced sessions once and
+reports `name_check`. That read runs as `peers` in a separate process, which is
+stopped after {{cli.NAME_CHECK_TIMEOUT_SECONDS}} seconds, name resolution and connecting included; `name_check`
+is then `failed`.
+`name_check` is `shared` when the
+list holds that name for a session of another client kind ({{cli.known_clients}}) other than this
+session; `name_shared_count` then gives the number of such sessions,
+`name_shared_with` gives the {{cli.name_shared_fields}} of up to
+{{cli.NAME_SHARED_ROWS}} of them, the first in the service's order, and `name_notice` reads: {{cli.name_shared_notice}}
+It is `unique` when no such session is listed, and `failed` when the list could not
+be read; the rest of the result is unchanged either way. Without a selected client
+or an installed name, `status` reads no list and reports `not_checked`. Sessions of
+the same client kind and sessions without a known client kind are not reported.
+Which `away` rows the list holds follows the last announcement under a name; see
+[Recipients](PROJECT.md#known-limits).
 If the service cannot be reached, the command
 prints `service_unreachable url=<address>` to stderr instead of returning status
 JSON, so the address is visible even when the service is down. A trailing
@@ -715,7 +731,7 @@ Follow the returned `next_action`:
 
 {{cli.diagnostics}}
 
-Derived from [cli.command_parser, reception_status, callback_reception, other_process_reception, agy_other_process_reception and agy_owner_unknown_reception](src/polyagent_channels/cli.py).
+Derived from [cli.command_parser, reception_status, callback_reception, other_process_reception, agy_other_process_reception, agy_owner_unknown_reception and name_check](src/polyagent_channels/cli.py).
 After restarting a receiver, compare `callback_age_seconds` with the time
 since startup. A recent `waiting` report can come from the previous process.
 Confirm that the new receiver reports in and delivers a fresh message.

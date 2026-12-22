@@ -1,9 +1,11 @@
 """Synthetic bundled installer lifecycle and preservation checks."""
 import argparse
 import concurrent.futures
+import contextlib
 import fcntl
 from functools import partial
 import hashlib
+import http.server
 import json
 import os
 from pathlib import Path
@@ -15,6 +17,7 @@ import socket
 import subprocess
 import sys
 import time
+import threading
 import tomllib
 from types import SimpleNamespace
 import zipfile
@@ -1795,6 +1798,72 @@ def test_client_loaded_from_the_archive_reads_its_version(artifact, tmp_path):
     completed = subprocess.run([sys.executable, '-c', probe, str(artifact)], cwd=tmp_path, env=environment,
                                text=True, capture_output=True, timeout=30)
     assert (completed.returncode, completed.stdout) == (0, project_version(ROOT) + '\n')
+
+
+class TricklingService(http.server.BaseHTTPRequestHandler):
+    """Answers /status at once and sends a valid /sessions body in pieces, each gap shorter than the name-check
+    deadline and the whole longer; on /sessions it records the peers child processes of server.root."""
+    GAP_SECONDS = 3
+
+    def do_GET(self):
+        body = json.dumps({'status': 'ready'}).encode()
+        pieces = [body]
+        if self.path == '/sessions':
+            self.server.listed.append(peers_children(self.server.root))
+            body = json.dumps({'sessions': []}).encode()
+            pieces = [body[:4], body[4:8], body[8:]]
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        with contextlib.suppress(OSError):  # the stopped child leaves before the last piece
+            self.send_pieces(pieces, self.GAP_SECONDS * (len(pieces) > 1))
+
+    def send_pieces(self, pieces, gap):
+        for piece in pieces:
+            time.sleep(gap)
+            self.wfile.write(piece)
+            self.wfile.flush()
+
+    def log_message(self, *arguments):
+        pass
+
+
+def peers_children(root):
+    """PIDs of live processes running peers for the installation at ROOT."""
+    marker = str(root).encode()
+    return [path.parent.name for path in Path('/proc').glob('[0-9]*/cmdline')
+            if b'peers' in read_cmdline(path) and marker in read_cmdline(path)]
+
+
+def read_cmdline(path):
+    with contextlib.suppress(OSError):
+        return path.read_bytes()
+    return b''
+
+
+def test_status_from_the_archive_stops_a_stalled_session_list_read(artifact, tmp_path):
+    """The child is stopped while the service is still sending the list it asked for, and it is reaped."""
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), TricklingService)
+    root = tmp_path / 'root'
+    server.root, server.listed = root, []
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = 'http://127.0.0.1:' + str(server.server_address[1])
+    try:
+        invoke(artifact, 'install', '--target', root, '--client', 'agy', '--project', tmp_path, '--url', url,
+               '--name', 'trickle-name', cwd=tmp_path)
+        (root / '.env').mkdir(mode=0o700, exist_ok=True)
+        (root / '.env/channel.key').write_text('synthetic-trickle-key')
+        (root / '.env/channel.key').chmod(0o600)
+        completed = invoke(root / 'harness.pyz', '--config', root / 'config.json', '--client', 'agy',
+                           '--project', tmp_path, 'status', cwd=tmp_path)
+    finally:
+        server.shutdown()
+        server.server_close()
+    children = [pid for listed in server.listed for pid in listed]
+    remaining = [pid for pid in children if Path('/proc', pid).exists()]
+    assert (completed.returncode, json.loads(completed.stdout)['name_check'], len(server.listed), len(children),
+            remaining) == (0, 'failed', 1, 1, [])
 
 
 def test_uninstall_keeps_joined_topics(artifact, tmp_path):
