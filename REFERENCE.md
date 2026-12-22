@@ -1192,7 +1192,7 @@ docker compose --env-file .devcontainer/.env -f "<old-compose-file>" up -d --no-
 
 ## DevContainer lifecycle
 
-See the [upstream lifecycle reference](https://github.com/mememade-github/polyagent-devcontainer/blob/306af3a4ffbc8e77df2299e9d70a490701806d79/REFERENCE.md#devcontainer-lifecycle) for the base.
+See the [upstream lifecycle reference](https://github.com/mememade-github/polyagent-devcontainer/blob/3bc29469569f0c2c221e52d43f1258c843b87448/REFERENCE.md#devcontainer-lifecycle) for the base.
 The imported base files cite REFERENCE sections that this file does not
 have: Hooks, Codex sandbox bypass, Runtime layout and Tool versioning policy.
 They are sections of that upstream reference.
@@ -1267,6 +1267,22 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | "$CHANNELS" --c
 ```
 
 To check durability on that dedicated instance, publish, run `docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml restart` and read from `0-0`.
+
+The base's checks of the repository's own tooling come in two tiers. Neither
+runs the tests above or starts the service.
+
+| Tier | Command | Covers | When |
+| --- | --- | --- | --- |
+| Fast checks | `bash scripts/meta/completion-checker.sh` | `bash -n` on the tracked `*.sh` files; `jq` parse of `.claude/settings.json`, `.codex/hooks.json`, `.agents/rules.json` and `.agents/hooks.json`; TOML parse of `.codex/config.toml`; the tracked-content leak scan; mirror drift by `scripts/sync-agents-mirror.sh --dry` | For a change that touches what it covers |
+| Template checks | `bash .devcontainer/verify-template.sh` | Tools present on the runner, the fast checks once, and the hook scripts and the Antigravity adapter on synthetic input | In a [base pin update](DEVCONTAINER-BASE.md#update-the-pin); otherwise on request, not per commit |
+
+`completion-checker.sh` needs no Docker or network and checks the checkout
+that contains the script, such as a fresh clone or a worktree. A missing `jq`
+fails it. Without python3 `tomllib` or `tomli` it reports the TOML parse as
+`NOT CHECKED` and can still exit 0. `verify-template.sh` exits 2 when nothing
+failed but a required check could not run. It starts no container and observes
+no agent session: its hook cases show only the scripts' output for synthetic
+input.
 
 ### Independent client verification
 

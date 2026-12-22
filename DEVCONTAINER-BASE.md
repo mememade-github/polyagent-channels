@@ -35,7 +35,7 @@ base files, preserving the registration when the new configuration accepts it.
 | `shutdownAction` | Retains `stopCompose` for editor shutdown. |
 | `containerEnv` | Omitted. The base Dockerfile supplies `DEVCONTAINER=true`, `LANG=en_US.UTF-8` and `LC_ALL=en_US.UTF-8` to both entry paths, and startup setup exports the locale for its own commands. Channels runs Python and leaves Node tools on their normal heap defaults, so the upstream `NODE_OPTIONS` override is omitted. |
 | `customizations` | Omitted. Format-on-save, formatter, indentation, encoding, line endings, whitespace and final newline settings, the Bash profile, watcher exclusions, and the ESLint, Prettier, GitLens and Docker extensions are editor choices independent of the service. |
-| `postCreateCommand`, `postStartCommand`, `waitFor` | Omitted. On every start the inherited entrypoint runs `setup-env.sh` before executing the image command ([AGENTS.md](AGENTS.md#context)), and Compose tracks HTTP health, so the post-create wait is unnecessary. |
+| `postCreateCommand`, `postStartCommand`, `waitFor` | Omitted. On every start the inherited entrypoint runs `setup-env.sh` before executing the image command ([entrypoint.sh](.devcontainer/entrypoint.sh)), and Compose tracks HTTP health, so the post-create wait is unnecessary. |
 | `updateRemoteUserUID` | Omitted as an explicit setting. Automatic UID adjustment follows the DevContainer client's defaults. Plain Compose uses the image's `vscode` identity. |
 | `init` | Declared as `true` in the product Compose service so both entry paths get init. |
 | `mounts` | Omitted so the editor path does not expose host SSH keys. Compose supplies the workspace, host Docker socket and persistent agent and history volumes to both entry paths. |
@@ -108,6 +108,11 @@ import the reviewed pin.
   cat "$ignore" > .gitignore
 )
 ```
+
+Identify conflicts between the [project rule](.claude/rules/project/polyagent-channels.md)
+and behavioral rules 1–5 in the new `AGENTS.md`; resolve those you are
+authorized to change, and report each conflict that needs the project owner's
+decision.
 
 The importer discovers files in the new Git tree, skips the shared paths in the
 table, and removes files listed in the old lock that are absent at the new pin.
