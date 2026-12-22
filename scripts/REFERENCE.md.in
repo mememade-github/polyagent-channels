@@ -557,7 +557,8 @@ The restart command in `next_action` retries unconfirmed work.
 If another independent Antigravity CLI process opens the same conversation
 while a receiver is running, the existing receiver keeps its slot and is not
 hijacked. Starting `watch` fails visibly with `{{cli.AGY_OTHER_PROCESS_ERROR}}`
-when another process owns the active receiver, or with
+when the recorded owner PID of the active receiver differs from the parent PID
+of the starting `watch` process, or with
 `{{cli.AGY_OWNER_UNKNOWN_ERROR}}` when active receiver ownership cannot be
 verified or when the starting `watch` process has no positive parent PID (before
 touching locks, topic deadlines, redelivery or diagnostics). Follow

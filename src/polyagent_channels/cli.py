@@ -67,20 +67,26 @@ OTHER_PROCESS = ('Claude Code process {process} opened this session later and re
                  'after its next turn.')
 AGY_OTHER_PROCESS_ERROR = 'session_other_process'
 AGY_OWNER_UNKNOWN_ERROR = 'session_owner_unknown'
-AGY_OTHER_PROCESS = ('Antigravity CLI process {process} owns the active background receiver for this conversation, '
-                     'so this window may not be woken by its notices. Continue in that process, or close it or stop '
-                     'its background receiver task, then check status here and start the receiver from next_action '
-                     'once reception is receiver_stopped.')
+AGY_STATUS_CHECK = 'status with the native MCP status tool or a single standalone run_command'
+AGY_OTHER_PROCESS = ('The active receiver for this conversation has recorded owner PID {process}. It differs from the '
+                     'requester PID used for this check, so this window may miss notices. An intermediate shell '
+                     'around this command or the original watch command can cause this mismatch even in one window. '
+                     'First check ' + AGY_STATUS_CHECK + '. If status still reports other_process, identify which '
+                     'window owns the receiver task. If this window owns it, stop only that task. If another '
+                     'Antigravity CLI process is confirmed to own it, continue there or close that process. If '
+                     'ownership is unclear, leave the task running and do not start another receiver. To resume here '
+                     'after stopping the task or closing its owner, check status again. Only when reception is '
+                     'receiver_stopped, run the command from next_action as a single standalone run_command.')
 AGY_OWNER_UNKNOWN = ('A background receiver holds this conversation, but whether this Antigravity CLI process '
-                     'owns it cannot be verified, so this window may not be woken. Prefer checking status with '
-                     'the native MCP status tool or a single standalone run_command, check whether this window '
+                     'owns it cannot be verified, so this window may not be woken. Prefer checking '
+                     + AGY_STATUS_CHECK + ', check whether this window '
                      'owns the running receiver task, or stop it or close the other Antigravity CLI process, '
                      'then check status here and start the receiver from next_action once reception is '
                      'receiver_stopped.')
 AGY_OWNER_UNVERIFIABLE = ('Cannot identify the parent Antigravity CLI process for this receiver; '
-                          'the receiver was not started. Check status with the native MCP status tool or a '
-                          'single standalone run_command, then start the exact watch --redeliver command from '
-                          'next_action as a single standalone run_command in the Antigravity CLI conversation.')
+                          'the receiver was not started. Check ' + AGY_STATUS_CHECK + ', then start the exact '
+                          'watch --redeliver command from next_action as a single standalone run_command in the '
+                          'Antigravity CLI conversation.')
 AGY_OWNER_LOCK_BUSY = ('Cannot verify receiver ownership because ' + exchange.OWNER_LOCK_FILE
                        + ' is already held by another process; the receiver was not started. '
                        'Wait for that process to release it, then check status and run the '

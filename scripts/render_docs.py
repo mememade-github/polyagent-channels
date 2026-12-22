@@ -214,7 +214,8 @@ def diagnostics():
             ('not_open', 'No topic is listening', not_open_action())]
     rows.extend(callback_diagnostics())
     rows.append(('other_process',
-                 'Another live Claude Code process announced this listening session later, or another Antigravity CLI process owns its active receiver',
+                 'Another live Claude Code process announced this listening session later, or the recorded owner PID '
+                 'of the active Antigravity receiver differs from the requester PID used for this check',
                  'Claude Code: ' + cli.other_process_reception({}, '&lt;process-id&gt;')['next_action']
                  + ' Antigravity CLI: ' + cli.agy_other_process_reception({}, '&lt;process-id&gt;')['next_action']))
     rows.append(('owner_unknown',
