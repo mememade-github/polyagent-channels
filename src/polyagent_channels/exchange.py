@@ -596,14 +596,18 @@ def existing_state(path):
 
 
 def settle_read(path, page_cursor, shown_ids):
-    """Record a default read. IDs at or before the delivered position were handled while this read was in flight."""
+    """Record a default read."""
     with locked_state(path):
-        state = existing_state(path)
-        fresh = [message_id for message_id in shown_ids if cursor_order(message_id) > cursor_order(state['delivered'])]
-        pending = sorted({*state['pending'], *fresh}, key=cursor_order)
-        updated = with_pending(state, pending, later_cursor(state['delivered'], page_cursor))
+        updated = delivered_read(existing_state(path), page_cursor, shown_ids)
         write_state(path, updated)
         return updated
+
+
+def delivered_read(state, page_cursor, shown_ids):
+    """The state after a default read. IDs at or before the delivered position were handled while this read was in flight."""
+    fresh = [message_id for message_id in shown_ids if cursor_order(message_id) > cursor_order(state['delivered'])]
+    pending = sorted({*state['pending'], *fresh}, key=cursor_order)
+    return with_pending(state, pending, later_cursor(state['delivered'], page_cursor))
 
 
 def confirm_processed(path, message_id):
