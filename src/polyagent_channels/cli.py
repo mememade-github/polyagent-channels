@@ -101,6 +101,10 @@ PRESENCE_TIMEOUT_SECONDS = 10
 # A window's end leaves its receiver about a second before SIGKILL, and the slot stays held while it announces.
 CLOSED_TIMEOUT_SECONDS = 1
 PAGE_SIZE = 100
+# UTF-8 bytes of a receive page's printed text, chosen so that each client's model was measured to get a tool result
+# of that size whole at the client's default settings.
+PAGE_BYTES = 32000
+CLIENT_PAGE_BYTES = {'agy': 9000}
 MAX_SCANNED_PAGES = 50
 MAX_PROCESS_ID_DIGITS = 20
 RECIPIENT_FIELDS = ('name', 'session_id', 'state', 'last_seen_ms')
@@ -334,28 +338,51 @@ def shown_by_read(options, row, before, default_read):
 
 
 def collect_shown_rows(pages, options, before, default_read):
-    """Take shown rows up to PAGE_SIZE. A full page ends at its last row, so rows cut from it are read again."""
+    """Take shown rows up to PAGE_SIZE and the page budget. A full page ends at its last row, so rows cut from it
+    are read again; whether rows were left out for size is returned with them."""
+    budget = page_budget(options)
     rows, cursor = [], options.cursor
-    while len(rows) < PAGE_SIZE and (page := next(pages, None)) is not None:
+    while len(rows) < PAGE_SIZE and rows_bytes(rows) < budget and (page := next(pages, None)) is not None:
         rows += [row for row in page['messages'] if shown_by_read(options, row, before, default_read)]
         cursor = page['cursor']
-    if len(rows) >= PAGE_SIZE:
-        cursor = rows[PAGE_SIZE - 1]['id']
-    return rows[:PAGE_SIZE], cursor
+    counted = rows[:PAGE_SIZE]
+    kept = rows_within(counted, budget)
+    if len(rows) >= PAGE_SIZE or len(kept) < len(counted):
+        cursor = kept[-1]['id']
+    return kept, cursor, len(kept) < len(counted)
+
+
+def page_budget(options):
+    return CLIENT_PAGE_BYTES.get(selected_adapter(options), PAGE_BYTES)
+
+
+def rows_bytes(rows):
+    return sum(map(row_bytes, rows))
+
+
+def row_bytes(row):
+    return len(terminal_json(row).encode('utf-8'))
+
+
+def rows_within(rows, budget):
+    """The leading rows whose text alone fits the budget, and at least one. Marking a row only adds fields."""
+    totals = itertools.accumulate(map(row_bytes, rows))
+    count = sum(1 for total in totals if total <= budget)
+    return rows[:max(count, 1)]
 
 
 def read_shown_rows(options, key, before, default_read):
-    """Read on past records this read does not show, and return at most PAGE_SIZE rows.
+    """Read on past records this read does not show, and return at most PAGE_SIZE rows within the page budget.
 
     The service limit counts scanned records, so a full page can hold nothing to show while later records do.
     A read scans at most MAX_SCANNED_PAGES pages and stops at the stream end it saw when it started; more is
-    true when the returned cursor is short of that end."""
+    true when the returned cursor is short of that end or rows were left out for size."""
     end = service_cursor(options, key)
     headers = {'Authorization': 'Bearer ' + key}
     with http_client(base_url=channel_address(options) + '/', timeout=70, headers=headers) as client:
         pages = itertools.islice(pages_to_end(client, options, end), MAX_SCANNED_PAGES)
-        rows, cursor = collect_shown_rows(pages, options, before, default_read)
-    return {'messages': rows, 'cursor': cursor, 'more': exchange.cursor_order(cursor) < exchange.cursor_order(end)}
+        rows, cursor, left_out = collect_shown_rows(pages, options, before, default_read)
+    return {'messages': rows, 'cursor': cursor, 'more': left_out or exchange.cursor_order(cursor) < exchange.cursor_order(end)}
 
 
 class DirectConnect(connect):
@@ -1879,10 +1906,12 @@ def report_page(options, key, default_read):
     marked, evicted, reception = page_metadata(options, key, page['messages'], before)
     rows = mark_redelivered(marked, before)
     result = build_page_result(page, rows, evicted, reception)
+    budget = page_budget(options)
     # Saving marks work delivered, not done, and comes after the result exists, so a failure before printing loses nothing.
     if before:
-        settle_page_delivery(path, page['cursor'], result)
-    print(terminal_json(result))
+        print(terminal_json(settle_page_delivery(path, result, budget)))
+        return
+    print(terminal_json(fitted_history_page(result, budget)))
 
 
 def tracked_topic_state(options):
@@ -1932,11 +1961,50 @@ def build_page_result(page, rows, evicted, reception):
     return result
 
 
-def settle_page_delivery(path, cursor, result):
-    rows = result['messages']
-    shown = [row['id'] for row in rows if row['for_you']]
-    settled = exchange.settle_read(path, cursor, shown)
-    result['unconfirmed'] = settled['pending']
+def settle_page_delivery(path, result, budget):
+    """unconfirmed comes from the latest saved state, so the page is fitted to it and saved under one lock;
+    a concurrent read or ack cannot change the list after its size was taken."""
+    with exchange.locked_state(path):
+        fitted, settled = fitted_delivery(result, exchange.existing_state(path), budget)
+        exchange.write_state(path, settled)
+    return fitted
+
+
+def fitted_delivery(result, state, budget):
+    """Leave out trailing rows until the printed text fits the budget; a row that alone does not fit is returned
+    alone. unconfirmed and the state to save follow the rows kept."""
+    count = len(result['messages'])
+    fitted, settled = delivered_page(result, state)
+    while count > 1 and printed_bytes(fitted) > budget:
+        count -= 1
+        fitted, settled = delivered_page(trim_page(result, count), state)
+    return fitted, settled
+
+
+def delivered_page(page, state):
+    shown = [row['id'] for row in page['messages'] if row['for_you']]
+    settled = exchange.delivered_read(state, page['cursor'], shown)
+    return {**page, 'unconfirmed': settled['pending']}, settled
+
+
+def fitted_history_page(result, budget):
+    """Leave out trailing rows until the printed text fits the budget; a row that alone does not fit is returned alone."""
+    count = len(result['messages'])
+    fitted = result
+    while count > 1 and printed_bytes(fitted) > budget:
+        count -= 1
+        fitted = trim_page(result, count)
+    return fitted
+
+
+def trim_page(result, count):
+    """The page of the first COUNT rows; it ends at its last row, so the next read starts after it."""
+    rows = result['messages'][:count]
+    return {**result, 'messages': rows, 'cursor': rows[-1]['id'], 'more': True}
+
+
+def printed_bytes(value):
+    return len((terminal_json(value) + '\n').encode('utf-8'))
 
 
 async def read_details(options, key, rows, state):

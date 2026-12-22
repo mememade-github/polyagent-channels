@@ -19,7 +19,7 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from helpers import open_exchange
+from helpers import open_exchange, record_delivery
 from polyagent_channels import cli, exchange
 from polyagent_channels.client_config import apply_config
 from polyagent_channels.native_settings import canonical_path, wrapper_content
@@ -217,7 +217,7 @@ def test_message_read_during_the_poll_needs_no_notice(tmp_path):
     path = opened(tmp_path)
     async def run():
         def handler(request):
-            exchange.settle_read(path, '3-0', ['3-0'])
+            record_delivery(path, '3-0', ['3-0'])
             return httpx.Response(200, json={'messages': [{'id': '3-0', 'session_id': 'native-b'}], 'cursor': '3-0'})
         async with httpx.AsyncClient(base_url='http://synthetic/', transport=httpx.MockTransport(handler)) as client:
             return await exchange.next_notice(client, path, {'session_id': 'native-a', 'name': None}, 0)
@@ -226,7 +226,7 @@ def test_message_read_during_the_poll_needs_no_notice(tmp_path):
 
 def test_delivered_work_stays_unconfirmed_until_confirmed(tmp_path):
     path = opened(tmp_path)
-    exchange.settle_read(path, '3-0', ['2-0'])
+    record_delivery(path, '3-0', ['2-0'])
     delivered = exchange.read_state(path)
     exchange.confirm_processed(path, '2-0')
     confirmed = exchange.read_state(path)
@@ -236,22 +236,22 @@ def test_delivered_work_stays_unconfirmed_until_confirmed(tmp_path):
 
 def test_page_with_nothing_to_handle_moves_on_without_pending_work(tmp_path):
     path = opened(tmp_path)
-    exchange.settle_read(path, '4-0', [])
+    record_delivery(path, '4-0', [])
     saved = exchange.read_state(path)
     assert (saved['cursor'], saved['notified'], saved['pending']) == ('4-0', '4-0', [])
 
 
 def test_page_with_nothing_new_keeps_older_pending_work(tmp_path):
     path = opened(tmp_path)
-    exchange.settle_read(path, '2-0', ['2-0'])
-    exchange.settle_read(path, '4-0', [])
+    record_delivery(path, '2-0', ['2-0'])
+    record_delivery(path, '4-0', [])
     saved = exchange.read_state(path)
     assert (saved['cursor'], saved['pending'], saved['delivered']) == ('0-0', ['2-0'], '4-0')
 
 
 def test_confirming_one_message_keeps_the_others_pending(tmp_path):
     path = opened(tmp_path)
-    exchange.settle_read(path, '5-0', ['3-0', '5-0'])
+    record_delivery(path, '5-0', ['3-0', '5-0'])
     exchange.confirm_processed(path, '5-0')
     saved = exchange.read_state(path)
     assert (saved['cursor'], saved['pending']) == ('0-0', ['3-0'])
@@ -259,16 +259,16 @@ def test_confirming_one_message_keeps_the_others_pending(tmp_path):
 
 def test_late_read_cannot_restore_a_confirmed_message_or_move_the_position_back(tmp_path):
     path = opened(tmp_path)
-    exchange.settle_read(path, '5-0', ['5-0'])
+    record_delivery(path, '5-0', ['5-0'])
     exchange.confirm_processed(path, '5-0')
-    exchange.settle_read(path, '2-0', ['2-0', '5-0'])
+    record_delivery(path, '2-0', ['2-0', '5-0'])
     saved = exchange.read_state(path)
     assert (saved['cursor'], saved['delivered'], saved['pending']) == ('5-0', '5-0', [])
 
 
 def test_confirming_what_was_never_delivered_fails_and_repeating_is_harmless(tmp_path):
     path = opened(tmp_path)
-    exchange.settle_read(path, '2-0', ['2-0'])
+    record_delivery(path, '2-0', ['2-0'])
     with pytest.raises(ValueError, match='pending_message_mismatch'):
         exchange.confirm_processed(path, '9-0')
     exchange.confirm_processed(path, '2-0')
@@ -277,7 +277,7 @@ def test_confirming_what_was_never_delivered_fails_and_repeating_is_harmless(tmp
 
 def test_reply_confirms_only_the_message_it_answers(tmp_path):
     path = opened(tmp_path)
-    exchange.settle_read(path, '5-0', ['3-0', '5-0'])
+    record_delivery(path, '5-0', ['3-0', '5-0'])
     exchange.confirm_answered(tmp_path, 'native-a', TARGET, '5-0')
     first = exchange.read_state(path)
     exchange.confirm_answered(tmp_path, 'native-a', TARGET, '3-0')
@@ -292,7 +292,7 @@ def test_two_topics_redeliver_and_confirm_independently(tmp_path):
     open_exchange(tmp_path, 'native-a', second)
     paths = [exchange.owned_state(tmp_path, 'native-a', topic) for topic in (first, second)]
     for path in paths:
-        exchange.settle_read(path, '9-0', ['9-0'])
+        record_delivery(path, '9-0', ['9-0'])
     exchange.ack_exchange(tmp_path, 'native-a', second, '9-0')
     exchange.close_state(paths[1], second)
     with pytest.raises(ValueError, match='pending_ack_required'):
@@ -303,7 +303,7 @@ def test_two_topics_redeliver_and_confirm_independently(tmp_path):
 def test_resumed_session_gets_one_new_notice_for_unconfirmed_work(tmp_path):
     path = opened(tmp_path)
     rows = [{'id': '1-0', 'session_id': 'native-b', 'text': 'work'}]
-    exchange.settle_read(path, '1-0', ['1-0'])
+    record_delivery(path, '1-0', ['1-0'])
     silent = notice(path, rows)
     exchange.redeliver_unconfirmed(tmp_path, 'native-a')
     renewed = notice(path, rows)
@@ -314,7 +314,7 @@ def test_resumed_session_gets_one_new_notice_for_unconfirmed_work(tmp_path):
 def test_confirmed_work_is_not_redelivered(tmp_path):
     path = opened(tmp_path)
     rows = [{'id': '1-0', 'session_id': 'native-b', 'text': 'work'}]
-    exchange.settle_read(path, '1-0', ['1-0'])
+    record_delivery(path, '1-0', ['1-0'])
     exchange.confirm_processed(path, '1-0')
     exchange.redeliver_unconfirmed(tmp_path, 'native-a')
     assert notice(path, rows) is None
@@ -322,7 +322,7 @@ def test_confirmed_work_is_not_redelivered(tmp_path):
 
 def test_pending_message_blocks_close_until_confirmed(tmp_path):
     path = opened(tmp_path)
-    exchange.settle_read(path, '2-0', ['2-0'])
+    record_delivery(path, '2-0', ['2-0'])
     with pytest.raises(ValueError, match='pending_ack_required'):
         exchange.close_state(path, TARGET)
     exchange.confirm_processed(path, '2-0')
@@ -1268,7 +1268,7 @@ def test_agy_notifies_its_own_conversation_and_coalesces_until_read(tmp_path, mo
             return await exchange.next_notice(client, path, reader, 0)
 
     before = asyncio.run(next_arrival())
-    exchange.settle_read(path, '7-0', ['7-0'])
+    record_delivery(path, '7-0', ['7-0'])
     after = asyncio.run(next_arrival())
     assert (log.read_text().splitlines(), before, after['through']) == (
         ['agentapi', 'send-message', 'thread-under-test', cli.notice_text(notices)], None, '8-0')
@@ -1303,7 +1303,7 @@ def test_agy_status_detects_receiver_exit_even_with_fresh_callback(tmp_path, mon
     monkeypatch.setattr(cli, 'binding_diagnostics', lambda options: {'hook_binding': {'client': 'agy', 'status': 'installed'}})
     monkeypatch.setattr(cli, 'remembered_topics', lambda options: remembered)
     path = opened(tmp_path)
-    exchange.settle_read(path, '7-0', ['7-0'])
+    record_delivery(path, '7-0', ['7-0'])
     with exchange.receiver_slot(path.parent):
         cli.record_hook(selected, 'waiting')
         running = cli.reception_status(selected)
@@ -1466,7 +1466,7 @@ def receiver_slot_is_free(directory):
 
 def test_agy_watch_refuses_another_process_without_hijacking_or_redelivering(tmp_path, monkeypatch):
     with held_agy_receiver(tmp_path, monkeypatch) as (path, owner_options):
-        exchange.settle_read(path, '2-0', ['2-0'])
+        record_delivery(path, '2-0', ['2-0'])
         exchange.mark_notified(path, '5-0')
         monkeypatch.setattr(cli.os, 'getppid', lambda: 22222)
         second = agy_installed_options(tmp_path, monkeypatch, 'watch', '--redeliver')
@@ -1491,7 +1491,7 @@ def test_agy_watch_refuses_legacy_receiver_slot_with_unknown_owner_message(tmp_p
 
 def test_agy_watch_same_process_reentry_exits_without_redelivering(tmp_path, monkeypatch):
     with held_agy_receiver(tmp_path, monkeypatch) as (path, _):
-        exchange.settle_read(path, '2-0', ['2-0'])
+        record_delivery(path, '2-0', ['2-0'])
         exchange.mark_notified(path, '5-0')
         duplicate = agy_installed_options(tmp_path, monkeypatch, 'watch', '--redeliver')
         status = cli.run_receiver(duplicate, join_default=True, redeliver=True)
@@ -1743,7 +1743,7 @@ def test_owner_alive_rejects_nonpositive_pids_without_signaling(monkeypatch, pid
 def test_agy_watch_refuses_nonpositive_parent_before_any_state_or_lock_effects(tmp_path, monkeypatch, parent_pid):
     open_exchange(tmp_path, 'native-a', exchange.new_state('native-a', TARGET, 60))
     path = exchange.owned_state(tmp_path, 'native-a')
-    exchange.settle_read(path, '2-0', ['2-0'])
+    record_delivery(path, '2-0', ['2-0'])
     exchange.mark_notified(path, '5-0')
     before_topic = exchange.read_state(path)
     diagnostic = path.parent / 'last-hook.json'
@@ -1831,7 +1831,7 @@ def test_agy_watch_preserves_unrelated_files_in_session_directory(tmp_path, monk
 
 def test_agy_second_cli_recovers_notified_and_pending_work_after_owner_exits(tmp_path, monkeypatch):
     with held_agy_receiver(tmp_path, monkeypatch) as (path, _):
-        exchange.settle_read(path, '1-0', ['1-0'])
+        record_delivery(path, '1-0', ['1-0'])
         exchange.mark_notified(path, '2-0')
     monkeypatch.setenv('AGY_PID', '22222')
     monkeypatch.setattr(cli.os, 'getppid', lambda: 22222)
@@ -1940,7 +1940,7 @@ def test_receiver_retries_a_failed_notice_until_it_is_delivered(tmp_path, monkey
 
 
 def confirm_topic(path, message_id):
-    exchange.settle_read(path, message_id, [message_id])
+    record_delivery(path, message_id, [message_id])
     exchange.confirm_processed(path, message_id)
 
 
@@ -2033,7 +2033,7 @@ def test_multi_topic_retry_names_and_records_only_the_remaining_unread_topic(tmp
 def test_read_but_unconfirmed_topic_still_retries_after_initial_failure(tmp_path, monkeypatch):
     first, = due_notices(tmp_path, 'first')
     selected, result, calls, sleeps = retry_codex_queue(
-        tmp_path, monkeypatch, [first], lambda: exchange.settle_read(first['path'], '7-0', ['7-0']))
+        tmp_path, monkeypatch, [first], lambda: record_delivery(first['path'], '7-0', ['7-0']))
     saved = exchange.read_state(first['path'])
     assert (result, len(calls), sleeps, saved['delivered'], saved['pending'], selected.notice_failed) == (
         False, 2, [cli.ERROR_RETRY_SECONDS], '7-0', ['7-0'], False)
@@ -2041,7 +2041,7 @@ def test_read_but_unconfirmed_topic_still_retries_after_initial_failure(tmp_path
 
 def test_redelivered_topic_still_retries_after_initial_failure(tmp_path, monkeypatch):
     first, = due_notices(tmp_path, 'first')
-    exchange.settle_read(first['path'], '7-0', ['7-0'])
+    record_delivery(first['path'], '7-0', ['7-0'])
     exchange.redeliver_unconfirmed(tmp_path, 'thread-under-test')
     selected, result, calls, sleeps = retry_codex_queue(tmp_path, monkeypatch, [first], lambda: None)
     saved = exchange.read_state(first['path'])
@@ -2156,7 +2156,7 @@ def test_codex_idle_after_active_turn_queues_only_unresolved_topics(tmp_path, mo
 
     def read_during_turn(delay):
         confirm_topic(done['path'], '7-0')
-        exchange.settle_read(pending['path'], '7-0', ['7-0'])
+        record_delivery(pending['path'], '7-0', ['7-0'])
 
     clock = cli.time
     monkeypatch.setattr(clock, 'sleep', read_during_turn)
@@ -2190,7 +2190,7 @@ def test_uninstall_during_active_turn_preserves_pending_work_without_queueing(tm
     clock = cli.time
 
     def remove_binding(delay):
-        exchange.settle_read(path, '7-0', ['7-0'])
+        record_delivery(path, '7-0', ['7-0'])
         monkeypatch.setattr(cli, 'binding_removed', lambda options: True)
 
     monkeypatch.setattr(clock, 'sleep', remove_binding)
@@ -3073,7 +3073,7 @@ def test_concurrent_ack_during_connect_save_error_is_never_clobbered(tmp_path, m
     target = {'channel': 'work', 'conversation_id': 'main'}
     open_exchange(connect_opts.state_dir, 'native-a', exchange.new_state('native-a', {**target, 'cursor': '0-0'}, 600))
     path = exchange.owned_state(connect_opts.state_dir, 'native-a', target)
-    exchange.settle_read(path, '3-0', ['3-0'])
+    record_delivery(path, '3-0', ['3-0'])
     monkeypatch.setattr(cli, 'receive_cursor', lambda opts, key: '3-0')
     ack_thread = []
 

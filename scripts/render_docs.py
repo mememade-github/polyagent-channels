@@ -68,6 +68,8 @@ def definitions():
     values['storage.validation'] = storage_validation()
     values['cli.recipient_fields'] = ', '.join('`' + field + '`' for field in cli.RECIPIENT_FIELDS)
     values['read.scan_limit'] = format(cli.PAGE_SIZE * cli.MAX_SCANNED_PAGES, ',')
+    values['receive.page_bytes'] = format(cli.PAGE_BYTES, ',')
+    values['receive.agy_page_bytes'] = format(cli.CLIENT_PAGE_BYTES['agy'], ',')
     values['state.kib'] = exchange.STATE_MAX_BYTES // 1024
     values['tools.names'] = ', '.join('`' + tool['name'] + '`' for tool in stdio_tools.TOOLS)
     values['tools.instructions'] = stdio_tools.INSTRUCTIONS.removeprefix('Polyagent Channels:\n')

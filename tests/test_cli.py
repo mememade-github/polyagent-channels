@@ -28,7 +28,7 @@ from websockets.datastructures import Headers
 from websockets.exceptions import InvalidStatus
 from websockets.http11 import Response
 
-from helpers import open_exchange, remember_topic
+from helpers import open_exchange, record_delivery, remember_topic
 from polyagent_channels import cli, exchange, membership, setup, stdio_tools
 from polyagent_channels.client_config import apply_config
 from polyagent_channels.native_settings import wrapper_content
@@ -737,7 +737,7 @@ def full_session_with_left_pending_topic(connection_client):
     paths = sorted(exchange.list_states(session.directory, selected.session_id))
     target = {'channel': 'room-0', 'conversation_id': 'main'}
     path = exchange.owned_state(session.directory, selected.session_id, target)
-    exchange.settle_read(path, '2-0', ['2-0'])
+    record_delivery(path, '2-0', ['2-0'])
     session.invoke('close', 'room-0')
     session.invoke('connect', 'replacement')
     return selected, path, paths
@@ -787,7 +787,7 @@ def test_left_topic_stays_until_unconfirmed_work_is_confirmed(connection_client,
     cli.join_default_topic(selected, 'synthetic-connection-key')
     target = {'channel': 'review', 'conversation_id': 'main'}
     path = exchange.owned_state(session.directory, selected.session_id, target)
-    exchange.settle_read(path, '2-0', ['2-0'])
+    record_delivery(path, '2-0', ['2-0'])
     session.invoke('close', 'review')
     monkeypatch.setattr(exchange, 'watch_topics', AsyncMock(return_value=[]))
     cli.watch_once(selected, 'synthetic-connection-key')
@@ -1420,6 +1420,153 @@ def test_receive_bounded_by_pages_reports_more(connection_client, monkeypatch):
     assert connection_client.invoke('receive', '--timeout', '0')['more'] is True
 
 
+SIZED_TEXT = '검사 row "quoted" \\ tab\t line\n ASCII '
+
+
+def add_sized_rows(session, count, characters, conversation_id='main'):
+    """Peer rows whose text mixes Korean, ASCII and characters that JSON escapes."""
+    first = int(session.messages[-1]['id'].split('-')[0]) + 1
+    text = (SIZED_TEXT * (characters // len(SIZED_TEXT) + 1))[:characters]
+    session.messages.extend({'id': f'{number}-0', 'session_id': 'current-peer', 'conversation_id': conversation_id,
+                             'text': text} for number in range(first, first + count))
+
+
+def printed_receive(session, capsys, client, *arguments):
+    selected = options('--config', str(session.root / 'config.json'), '--client', client, '--session-id', 'native-self',
+                       'receive', '--timeout', '0', *arguments)
+    cli.run(selected)
+    return capsys.readouterr().out
+
+
+@pytest.mark.parametrize('client, budget', [('agy', 9000), ('codex', 32000)])
+def test_history_pages_fit_the_client_budget_and_their_cursor_reads_every_row_once(connection_client, capsys, client, budget):
+    session = connection_client
+    add_sized_rows(session, 100, 2000)
+    cursor, shown, sizes = '0-0', [], []
+    for _ in session.messages:
+        text = printed_receive(session, capsys, client, '--cursor', cursor)
+        page = json.loads(text)
+        shown += [row['id'] for row in page['messages']]
+        sizes.append(len(text.encode('utf-8')))
+        if not page['more']:
+            break
+        cursor = page['cursor']
+    assert (shown, max(sizes) <= budget, len(sizes) > 2) == ([row['id'] for row in session.messages], True, True)
+
+
+def test_cursor_read_cut_for_size_keeps_saved_state(connection_client):
+    session = connection_client
+    session.invoke('connect')
+    add_sized_rows(session, 3, 10000)
+    state_path = exchange.owned_state(session.directory, 'native-self')
+    saved_before = state_path.read_text()
+    page = session.invoke('receive', '--cursor', '1-0', '--timeout', '0')
+    assert ([row['id'] for row in page['messages']], page['more'], state_path.read_text()) == (['2-0', '3-0'], True, saved_before)
+
+
+def test_row_larger_than_the_budget_comes_alone_and_the_next_read_continues_after_it(connection_client):
+    session = connection_client
+    session.invoke('connect')
+    add_sized_rows(session, 1, 40000)
+    add_sized_rows(session, 2, 100)
+    first = session.invoke('receive', '--timeout', '0')
+    session.invoke('ack', '--message-id', '2-0')
+    second = session.invoke('receive', '--timeout', '0')
+    assert ([row['id'] for row in first['messages']], first['more'], first['cursor'], first['unconfirmed'],
+            [row['id'] for row in second['messages']]) == (['2-0'], True, '2-0', ['2-0'], ['3-0', '4-0'])
+
+
+def test_unconfirmed_rows_that_fill_a_page_return_until_they_are_confirmed(connection_client):
+    session = connection_client
+    session.invoke('connect')
+    add_sized_rows(session, 4, 10000)
+    first = session.invoke('receive', '--timeout', '0')
+    again = session.invoke('receive', '--timeout', '0')
+    for row in again['messages']:
+        session.invoke('ack', '--message-id', row['id'])
+    advanced = session.invoke('receive', '--timeout', '0')
+    pages = [([row['id'] for row in page['messages']], page['more']) for page in (first, again, advanced)]
+    assert pages == [(['2-0', '3-0'], True), (['2-0', '3-0'], True), (['4-0', '5-0'], False)]
+
+
+def test_retained_rows_left_out_for_size_are_not_reported_evicted(connection_client, monkeypatch):
+    session = connection_client
+    session.invoke('connect')
+    add_sized_rows(session, 2, 20000)
+    budget = cli.PAGE_BYTES
+    monkeypatch.setattr(cli, 'PAGE_BYTES', 100000)
+    session.invoke('receive', '--timeout', '0')
+    monkeypatch.setattr(cli, 'PAGE_BYTES', budget)
+    page = session.invoke('receive', '--timeout', '0')
+    assert ([row['id'] for row in page['messages']], 'evicted_pending' in page, page['unconfirmed']) == (
+        ['2-0'], False, ['2-0', '3-0'])
+
+
+def test_receive_stops_reading_pages_once_its_rows_fill_the_budget(connection_client):
+    session = connection_client
+    session.invoke('connect')
+    add_sized_rows(session, 50, 1000)
+    add_peer_rows(session, 'other', 'elsewhere', 50)
+    add_sized_rows(session, 50, 1000)
+    reads_before = message_reads(session)
+    session.invoke('receive', '--timeout', '0')
+    assert message_reads(session) - reads_before == 1
+
+
+def test_page_fits_unconfirmed_work_that_concurrent_reads_added(connection_client, monkeypatch, capsys):
+    """Six rows fit the page alone; meanwhile 94 more arrive and another default read of the session delivers 100."""
+    session = connection_client
+    session.invoke('connect')
+    add_sized_rows(session, 6, 900)
+    path = exchange.owned_state(session.directory, 'native-self')
+    delivered = [f'{number}-0' for number in range(2, 102)]
+    original = cli.read_details
+    async def read_concurrently(*arguments):
+        result = await original(*arguments)
+        add_peer_rows(session, 'main', 'arrived meanwhile', 94)
+        record_delivery(path, delivered[-1], delivered)
+        return result
+    monkeypatch.setattr(cli, 'read_details', read_concurrently)
+    text = printed_receive(session, capsys, 'agy')
+    page = json.loads(text)
+    assert (0 < len(page['messages']) < 6, len(text.encode('utf-8')) <= cli.CLIENT_PAGE_BYTES['agy'],
+            exchange.read_state(path)['pending']) == (True, True, delivered)
+
+
+def test_one_row_that_fits_alone_is_returned_whole_when_the_other_fields_pass_the_budget(connection_client, capsys):
+    session = connection_client
+    add_sized_rows(session, 1, 6900)
+    add_sized_rows(session, 1, 100)
+    row = session.messages[1]
+    text = printed_receive(session, capsys, 'agy', '--cursor', '1-0')
+    page = json.loads(text)
+    budget = cli.CLIENT_PAGE_BYTES['agy']
+    shown = [(message['id'], message['text']) for message in page['messages']]
+    assert (shown, page['more'], cli.row_bytes(row) < budget < len(text.encode('utf-8'))) == (
+        [(row['id'], row['text'])], True, True)
+
+
+def test_history_read_with_two_native_sessions_uses_the_default_budget(connection_client, monkeypatch, capsys):
+    session = connection_client
+    add_sized_rows(session, 20, 2000)
+    monkeypatch.setenv('CODEX_THREAD_ID', 'codex-id')
+    monkeypatch.setenv('CLAUDE_CODE_SESSION_ID', 'claude-id')
+    cli.run(options('--config', str(session.root / 'config.json'), 'receive', '--cursor', '0-0', '--timeout', '0'))
+    text = capsys.readouterr().out
+    size = len(text.encode('utf-8'))
+    assert (cli.CLIENT_PAGE_BYTES['agy'] < size <= cli.PAGE_BYTES, json.loads(text)['more']) == (True, True)
+
+
+def test_explicit_antigravity_client_uses_its_budget(connection_client, monkeypatch, capsys):
+    session = connection_client
+    add_sized_rows(session, 20, 2000)
+    monkeypatch.setenv('CODEX_THREAD_ID', 'codex-id')
+    monkeypatch.setenv('CLAUDE_CODE_SESSION_ID', 'claude-id')
+    cli.run(options('--config', str(session.root / 'config.json'), '--client', 'agy', 'receive', '--cursor', '0-0', '--timeout', '0'))
+    text = capsys.readouterr().out
+    assert (len(text.encode('utf-8')) <= cli.CLIENT_PAGE_BYTES['agy'], len(json.loads(text)['messages']) > 1) == (True, True)
+
+
 def arrival(session, seconds, session_id, conversation_id, text):
     """A record that arrives the given seconds into a waiting read."""
     def arrive():
@@ -1511,8 +1658,8 @@ def failed_receive_outcome(session, monkeypatch, capsys, target):
     directory = session.directory
     state_path = exchange.owned_state(directory, 'native-self')
     saved_before = state_path.read_text()
-    settle_spy = Mock(wraps=exchange.settle_read)
-    monkeypatch.setattr(exchange, 'settle_read', settle_spy)
+    settle_spy = Mock(wraps=exchange.delivered_read)
+    monkeypatch.setattr(exchange, 'delivered_read', settle_spy)
     monkeypatch.setattr(cli, target, raise_injected)
     with pytest.raises(RuntimeError, match='injected'):
         session.invoke('receive', '--timeout', '0')
@@ -1834,8 +1981,9 @@ def test_read_of_a_topic_replaced_meanwhile_names_the_cause(tmp_path):
         open_exchange(tmp_path, 'native-self', {**exchange.new_state('native-self', target, 60), 'deadline': 1.0 + number})
     replaced = exchange.session_directory(tmp_path, 'native-self') / exchange.topic_name(
         {'channel': 'general', 'conversation_id': 'sent-0'})
+    page = {'messages': [{'id': '99-0', 'for_you': True}], 'cursor': '99-0', 'more': False}
     with pytest.raises(ValueError, match='session_topic_replaced'):
-        exchange.settle_read(replaced, '99-0', ['99-0'])
+        cli.settle_page_delivery(replaced, page, cli.PAGE_BYTES)
 
 
 def test_unconfirmed_work_keeps_its_topic(connection_client):
@@ -2190,7 +2338,7 @@ def test_failed_connect_on_session_topic_limit_leaves_joined_topics_unchanged(co
     before_joined = joined_snapshot(session.root)
     session.invoke('publish', 'extra', '--text', 'hello')
     path = exchange.owned_state(session.directory, 'native-self', {'channel': 'extra', 'conversation_id': 'main'})
-    exchange.settle_read(path, '3-0', ['3-0'])
+    record_delivery(path, '3-0', ['3-0'])
     with pytest.raises(ValueError, match='session_topic_limit'):
         session.invoke('connect', 'work')
     assert joined_snapshot(session.root) == before_joined
@@ -2226,7 +2374,7 @@ def prepare_open_failure(path, failure_case):
     if failure_case == 'live':
         exchange.write_state(path, {**exchange.read_state(path), 'deadline': time.time() + 600})
     if failure_case == 'pending':
-        exchange.settle_read(path, '3-0', ['3-0'])
+        record_delivery(path, '3-0', ['3-0'])
 
 
 def test_failed_open_at_topic_limit_leaves_joined_topics_and_state_unchanged(connection_client):

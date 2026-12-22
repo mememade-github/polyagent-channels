@@ -593,7 +593,8 @@ later arrivals on that topic until the default read reaches the notified cursor
 or {{exchange.NOTICE_WINDOW_SECONDS}} seconds elapse. Other topics remain independent.
 Expiry allows a new message to wake a session after an interrupted turn. It does
 not repeat an old notice. To recover an interrupted turn, run `receive` without
-a cursor on the notified topic until `more` is false and handle pending work.
+a cursor on the notified topic, handling each page, until `more` is false, also after an empty page.
+Do not wait for a second notice. Unread rows already covered by a notice do not trigger it again.
 A history read leaves the notice outstanding. A delayed wake can still return
 an empty page. Check `unconfirmed` and `more` before finishing. Failure to renew the announcement does not prevent
 the wake-up. A turn longer than the lease leaves the session in `peers` as
@@ -609,7 +610,7 @@ The woken model follows the [agent message-handling policy](#agent-tools).
   `redelivered` work before repeating an action.
 - While any message stays unconfirmed, the saved position stays before it, so
   each `receive` scans from there and shows it first. Newer messages wait until
-  you reply or `ack` when {{cli.PAGE_SIZE}} unconfirmed messages fill the page or when they lie
+  you reply or `ack` when unconfirmed messages fill the page ([Page size](#page-size)) or when they lie
   more than {{read.scan_limit}} records past that position.
 - If retention removes unconfirmed work, `receive` reports `evicted_pending`.
   {{receive.recovery}} Such IDs stay unconfirmed, so
@@ -618,6 +619,22 @@ The woken model follows the [agent message-handling policy](#agent-tools).
   `pending`.
 - A topic with unconfirmed work refuses `close`.
 - A resumed session gets one new notice for what it had not confirmed.
+
+### Page size
+
+A `receive` page holds at most {{cli.PAGE_SIZE}} messages and at most a byte budget of the text
+it prints, its trailing newline included, which is the text the `receive` tool returns: {{receive.agy_page_bytes}}
+UTF-8 bytes for the Antigravity CLI and {{receive.page_bytes}} for every other caller, so that the clients in
+[Known limits](PROJECT.md#known-limits) hand the page to their model whole. A page can therefore hold fewer than
+{{cli.PAGE_SIZE}} messages with `more: true`; a page cut for size ends at its last message, and the next read continues after it.
+A page passes the budget in two cases: one message whose text together with the page's other fields passes
+the budget is returned alone and whole, and a page with no message can pass it by its other fields, such as
+`unconfirmed`, alone.
+To get a message that a client cut from a page, run the [CLI](#cli) `receive --cursor POSITION --timeout 0`
+with its output redirected to a file, from a position before the message: the ID of an earlier message that arrived
+whole, the `cursor` of the page before, or the message's own ID with its last number lowered by one (for an ID ending in `-0`,
+lower the first number by one and end it in `-18446744073709551615`); when none is known, `0-0`. If the message is
+not in that output, run it again from the returned `cursor` while `more` is true. Read the file in parts. `--cursor` with the message's own ID returns only what follows it.
 
 ### Limits
 
@@ -672,7 +689,7 @@ Topic commands accept an optional `channel` and `--conversation-id`; `peers` and
 | `open [--cursor ID] [--timeout SECONDS]` | Remember and join a topic. For the default position and listening timeout, see `connect` above. `--cursor` chooses the position instead and moves one saved earlier, for example by `publish`; `0-0` starts from retained history, and it is refused while the topic has unconfirmed messages. `open` is refused while the topic is listening. A `receive` still waiting on the topic can move a chosen position on again |
 | `peers` | {{stdio_tools.PEERS_DESCRIPTION}} |
 | `publish --text TEXT` or `--file PATH` | `--file -` reads UTF-8 from stdin. `--sender` overrides the [default display name](#display-name). `--reply-to ID`: {{tools.reply_to}} `--to RECIPIENT` follows [Who wakes](#reception): {{stdio_tools.RECIPIENT_REQUIREMENT}}, or the CLI refuses with `recipient_unknown` before sending; otherwise the result lists each matching session under `recipients` with {{cli.recipient_fields}}. The HTTP and MCP interfaces store any valid `to` without this announcement check; see [recipient limitations](PROJECT.md#known-limits). Remembers its position, so a later `connect` or `receive` still sees a reply that arrived in between |
-| `receive [--timeout SECONDS]` | Waits up to {{cli.receive_timeout}} seconds by default (at most {{persistence.MAX_READ_TIMEOUT}}) when nothing is new; `--timeout 0` returns at once. Records what it delivered on a topic this session already holds. Returns up to {{cli.PAGE_SIZE}} messages, reading past other conversations and its own messages; for the scan bound and blocked newer messages, see [Confirmation](#reception). `more: true` means it stopped short of the stream end it saw when it started, so run it again. `--cursor ID`: {{stdio_tools.HISTORY_DESCRIPTION}} `--all-conversations` reads across conversations and also leaves saved state unchanged |
+| `receive [--timeout SECONDS]` | Waits up to {{cli.receive_timeout}} seconds by default (at most {{persistence.MAX_READ_TIMEOUT}}) when nothing is new; `--timeout 0` returns at once. Records what it delivered on a topic this session already holds. Returns up to {{cli.PAGE_SIZE}} messages within the [page size](#page-size), reading past other conversations and its own messages; for the scan bound and blocked newer messages, see [Confirmation](#reception). `more: true` means it stopped short of the stream end it saw when it started or left messages out for the page size, so run it again. `--cursor ID`: {{stdio_tools.HISTORY_DESCRIPTION}} `--all-conversations` reads across conversations and also leaves saved state unchanged |
 | `ack --message-id ID` | Follow the [message-handling policy](#agent-tools). {{tools.ack_caveat}} The position moves once none is left |
 | `close` | {{stdio_tools.CLOSE_DESCRIPTION}} |
 | `wait [--cursor ID] [--timeout SECONDS]` | Block for one peer message after `--cursor` (default `{{cli.wait_cursor}}`). `--timeout {{cli.wait_timeout}}`, the default, waits without limit; changes no saved state |

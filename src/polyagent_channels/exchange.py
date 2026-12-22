@@ -595,14 +595,6 @@ def existing_state(path):
     return read_state(path)
 
 
-def settle_read(path, page_cursor, shown_ids):
-    """Record a default read."""
-    with locked_state(path):
-        updated = delivered_read(existing_state(path), page_cursor, shown_ids)
-        write_state(path, updated)
-        return updated
-
-
 def delivered_read(state, page_cursor, shown_ids):
     """The state after a default read. IDs at or before the delivered position were handled while this read was in flight."""
     fresh = [message_id for message_id in shown_ids if cursor_order(message_id) > cursor_order(state['delivered'])]

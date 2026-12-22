@@ -23,7 +23,9 @@ FOLLOW_UP_GUIDANCE = ('Ack each received part of a split answer; this does not m
                       'Never answer a confirmation; ack it with its ID.')
 HISTORY_DESCRIPTION = 'Explicit history cursor; 0-0 reads retained history without moving saved state.'
 PUBLISH_COMPLETION = ('A plain publish needs no follow-up: finish your turn. An ack records completion locally and sends no receipt to the sender; ask for a reply when you need agreement.')
-RECEIVE_ON_WAKE = ('Call the channels receive tool for each notified topic now. Follow more until false. '
+PAGE_HANDLING = ('Handle each page and confirm only messages you have handled. While more is true, call receive again '
+                 'without a cursor, even after an empty page. Do not wait for another notice.')
+RECEIVE_ON_WAKE = ('Call the channels receive tool for each notified topic now. ' + PAGE_HANDLING + ' '
                    'If all pages are empty and there are no unconfirmed IDs, finish without sending a message.')
 CLOSE_DESCRIPTION = ('Stop receiving a channel or conversation for this project. Use only when the operator '
                      'asks to leave it.')
@@ -79,8 +81,10 @@ TOOLS = [
                                'sender. A reply whose target retention or capacity has removed wakes every other session. '
                                'When you use to with these installed-client tools, ' + RECIPIENT_REQUIREMENT + ', as peers shows, '
                                'and the result lists each matching session under recipients with its state as peers describes it.'})},
-    {'name': 'receive', 'description': 'Read peer messages; when more is true, call again. ' + CONFIRMATION_RULE + ' '
-                                       'Newer messages can wait behind unconfirmed work.',
+    {'name': 'receive', 'description': 'Read peer messages. Without cursor (default read): ' + PAGE_HANDLING + ' '
+                                       + CONFIRMATION_RULE + ' Newer messages can wait behind unconfirmed work. '
+                                       'With cursor (history read): it changes no saved state and is not confirmed; '
+                                       'while more is true, call again with the returned cursor.',
      'inputSchema': schema(**TOPIC, cursor={**MESSAGE_ID, 'description': HISTORY_DESCRIPTION})},
     {'name': 'ack', 'description': ACK_GUIDANCE + ' Decide this for each message: an ack never replaces an answer '
                                    'to an outstanding request.',

@@ -21,7 +21,7 @@ import zipfile
 import httpx
 import pytest
 
-from helpers import open_exchange, remember_topic
+from helpers import open_exchange, record_delivery, remember_topic
 from polyagent_channels import agy_config, cli, exchange, membership, setup
 from polyagent_channels.native_settings import canonical_path, wrapper_content
 from polyagent_channels.stdio_tools import session_context
@@ -2975,7 +2975,7 @@ def install_with_unconfirmed_and_key(artifact, tmp_path):
     state = exchange.new_state('s1', {'channel': 'general', 'conversation_id': 'main', 'cursor': '0-0'}, 600)
     open_exchange(root / 'state', 's1', state)
     path = exchange.owned_state(root / 'state', 's1')
-    exchange.settle_read(path, '1-0', ['1-0'])
+    record_delivery(path, '1-0', ['1-0'])
     return root, key
 
 
@@ -3020,7 +3020,7 @@ def test_discard_unconfirmed_command_fails_explicitly_on_readonly_parent(artifac
     root = parent / 'root'
     state = exchange.new_state('s1', {'channel': 'general', 'conversation_id': 'main', 'cursor': '0-0'}, 600)
     open_exchange(root / 'state', 's1', state)
-    exchange.settle_read(exchange.owned_state(root / 'state', 's1'), '1-0', ['1-0'])
+    record_delivery(exchange.owned_state(root / 'state', 's1'), '1-0', ['1-0'])
     removed = json.loads(invoke(artifact, 'uninstall', '--target', root, '--project', tmp_path, '--purge-key', cwd=tmp_path).stdout)
     parent.chmod(0o500)
     try:
