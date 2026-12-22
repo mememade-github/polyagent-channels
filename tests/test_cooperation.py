@@ -2789,6 +2789,56 @@ def test_codex_watch_blocked_before_slot_past_start_timeout_is_not_duplicated_an
             queued_after_stop) == (False, False, True, 1, 'waiting', True, 0, True, [])
 
 
+def test_codex_connect_returning_before_first_report_wakes_once_on_peer_message_in_the_gap(tmp_path, monkeypatch):
+    from polyagent_channels import stdio_tools
+
+    monkeypatch.setattr(stdio_tools, 'RECEIVER_START_SECONDS', 0.25)
+    peer_messages = []
+    peer_event = Event()
+    server = make_synthetic_codex_server(peer_messages, peer_event)
+    port = server.server_address[1]
+    threading = __import__('threading')
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    root, queued = prepare_codex_mcp_env(tmp_path, monkeypatch, f'http://127.0.0.1:{port}')
+    options = argparse.Namespace(client='codex', config=str(root / 'config.json'), state_dir=str(root / 'state'))
+    report = exchange.session_directory(options.state_dir, 'thread-e2e') / 'last-hook.json'
+    ready = tmp_path / 'ready'
+    release = tmp_path / 'release'
+    source_root = os.path.dirname(os.path.dirname(os.path.abspath(cli.__file__)))
+    # The watch the connect starts holds its first report, 'waiting', until the test releases it.
+    (root / 'harness.pyz').write_text(pause_watch_script(source_root, ready, release, 'before_record', 'waiting'))
+    receivers = stdio_tools.Receivers()
+    try:
+        connected = stdio_tools.call(options, {
+            'name': 'connect', 'arguments': {'channel': 'work'}, '_meta': {'threadId': 'thread-e2e'}}, receivers)
+        deadline = time.monotonic() + PROCESS_WAIT_SECONDS
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        held_at_first_report = ready.exists()
+        report_while_held = report.exists()
+        peer_messages.append({'id': '1-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'in the gap'})
+        peer_event.set()
+        release.write_text('go')
+        notifications = wait_for_queued(queued)
+        state_after_wake = json.loads(report.read_text()).get('state')
+        work_path = exchange.owned_state(options.state_dir, 'thread-e2e', {'channel': 'work', 'conversation_id': 'main'})
+        wait_notified = time.monotonic() + PROCESS_WAIT_SECONDS
+        while exchange.read_state(work_path)['notified'] != '1-0' and time.monotonic() < wait_notified:
+            time.sleep(0.02)
+        final_notified = exchange.read_state(work_path)['notified']
+        stop_watch_processes(receivers)
+        queued_after_stop = wait_for_queued(queued)
+    finally:
+        release.write_text('go')
+        stop_watch_processes(receivers)
+        server.shutdown()
+        server.server_close()
+    assert (connected['isError'], json.loads(connected['content'][0]['text'])['reception'], held_at_first_report,
+            report_while_held, [notification[:3] for notification in notifications], state_after_wake,
+            final_notified, len(queued_after_stop)) == (
+        False, 'hook_unobserved', True, False, [['queue', '--thread', 'thread-e2e']], 'waiting', '1-0', 1)
+
+
 @pytest.mark.usefixtures('live_receiver_parent')
 def test_agy_idle_exit_releases_receiver_and_owner_locks_inside_session_lock(tmp_path, monkeypatch):
     from polyagent_channels import membership, setup
