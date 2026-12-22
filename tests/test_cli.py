@@ -58,6 +58,27 @@ def test_adapter_selects_its_native_id(monkeypatch):
     assert cli.select_session(options('--client', 'claude', 'status')) == 'claude-id'
 
 
+def test_adapter_without_client_or_session_is_the_plain_cli(monkeypatch):
+    monkeypatch.setenv('CODEX_THREAD_ID', 'codex-id')
+    monkeypatch.setenv('CLAUDE_CODE_SESSION_ID', 'claude-id')
+    selected = options('receive', '--cursor', '0-0')
+    selected.session_id = cli.select_session(selected, required=False)
+    assert cli.selected_adapter(selected) == 'cli'
+
+
+def test_adapter_matches_a_session_id_to_its_native_variable(monkeypatch):
+    monkeypatch.setenv('CODEX_THREAD_ID', 'codex-id')
+    monkeypatch.setenv('CLAUDE_CODE_SESSION_ID', 'claude-id')
+    assert cli.selected_adapter(options('--session-id', 'codex-id', 'status')) == 'codex'
+
+
+def test_default_read_with_two_native_sessions_still_requires_a_choice(monkeypatch):
+    monkeypatch.setenv('CODEX_THREAD_ID', 'codex-id')
+    monkeypatch.setenv('CLAUDE_CODE_SESSION_ID', 'claude-id')
+    with pytest.raises(ValueError, match='session_ambiguous'):
+        cli.run(options('receive', '--timeout', '0'))
+
+
 def test_explicit_neutral_override(monkeypatch):
     monkeypatch.setenv('CODEX_THREAD_ID', 'native')
     assert cli.select_session(options('--session-id', 'neutral', 'status')) == 'neutral'

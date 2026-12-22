@@ -528,12 +528,15 @@ def exchange_client(options, key):
 
 
 def selected_adapter(options):
-    adapter = options.client
-    if adapter is None:
-        selected = [client for client, name in SESSION_VARIABLES.items()
-                    if os.environ.get(name) == options.session_id]
-        adapter = selected[0] if len(selected) == 1 else 'cli'
-    return adapter
+    """An explicit client first; without one, only a session ID is matched against the native session variables."""
+    if options.client is not None:
+        return options.client
+    if options.session_id is None:
+        return 'cli'
+    selected = [client for client, name in SESSION_VARIABLES.items() if os.environ.get(name) == options.session_id]
+    if len(selected) == 1:
+        return selected[0]
+    return 'cli'
 
 
 def session_name(options):
