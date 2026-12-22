@@ -15,8 +15,10 @@ import socket
 import subprocess
 import sys
 import time
+import tomllib
 from types import SimpleNamespace
 import zipfile
+import zipimport
 
 import httpx
 import pytest
@@ -1719,6 +1721,80 @@ def test_bundle_is_client_only_and_carries_the_tool_adapter(artifact):
     assert ('uninstall' in entry, any(name.startswith(('redis/', 'starlette/', 'mcp/')) for name in names),
             any(name.endswith(('.pyc', '.so')) for name in names), 'polyagent_channels/stdio_tools.py' in names,
             'polyagent_channels/membership.py' in names) == (True, False, False, True, True)
+
+
+def project_version(root):
+    return tomllib.loads((root / 'pyproject.toml').read_text(encoding='utf-8'))['project']['version']
+
+
+def version_root(tmp_path, version):
+    """A build root whose pyproject.toml differs from the checkout's only in its version."""
+    root = tmp_path / 'build-root'
+    root.mkdir()
+    for name in ('LICENSE', 'requirements.lock', 'src'):
+        (root / name).symlink_to(ROOT / name)
+    manifest = (ROOT / 'pyproject.toml').read_text(encoding='utf-8')
+    (root / 'pyproject.toml').write_text(manifest.replace(
+        'version = "' + project_version(ROOT) + '"', 'version = ' + version, 1), encoding='utf-8')
+    return root
+
+
+def member_root(tmp_path, assignment):
+    """A build root whose cli.py assigns VERSION_MEMBER as ASSIGNMENT, or not at all when it is empty."""
+    root = tmp_path / 'member-root'
+    root.mkdir()
+    for name in ('LICENSE', 'requirements.lock', 'pyproject.toml'):
+        (root / name).symlink_to(ROOT / name)
+    shutil.copytree(ROOT / 'src', root / 'src')
+    source = root / 'src/polyagent_channels/cli.py'
+    text = source.read_text(encoding='utf-8')
+    source.write_text(text.replace("VERSION_MEMBER = '" + cli.VERSION_MEMBER + "'\n", assignment, 1), encoding='utf-8')
+    return root
+
+
+def test_build_takes_the_version_member_from_the_tree_it_archives(tmp_path):
+    root = member_root(tmp_path, "VERSION_MEMBER = 'polyagent_channels/VERSION-other'\n")
+    output = tmp_path / 'harness.pyz'
+    runpy.run_path(str(ROOT / 'scripts/build_harness.py'))['build'](output, root)
+    with zipfile.ZipFile(output) as archive:
+        names = archive.namelist()
+    assert ('polyagent_channels/VERSION-other' in names, cli.VERSION_MEMBER in names) == (True, False)
+
+
+@pytest.mark.parametrize('assignment', ['', 'VERSION_MEMBER = 1\n', "VERSION_MEMBER = ' '\n"],
+                         ids=['missing', 'non-string', 'blank'])
+def test_build_refuses_a_missing_or_non_string_version_member(tmp_path, assignment):
+    root = member_root(tmp_path, assignment)
+    with pytest.raises(ValueError, match='VERSION_MEMBER'):
+        runpy.run_path(str(ROOT / 'scripts/build_harness.py'))['build'](tmp_path / 'harness.pyz', root)
+
+
+def test_archive_carries_the_version_pyproject_names(artifact):
+    loader = zipimport.zipimporter(str(artifact / 'polyagent_channels'))
+    assert cli.archive_version(loader) == project_version(ROOT)
+
+
+def test_rebuilt_archive_follows_a_changed_version(tmp_path):
+    root = version_root(tmp_path, '"9.8.7-synthetic"')
+    output = tmp_path / 'harness.pyz'
+    runpy.run_path(str(ROOT / 'scripts/build_harness.py'))['build'](output, root)
+    assert cli.archive_version(zipimport.zipimporter(str(output / 'polyagent_channels'))) == '9.8.7-synthetic'
+
+
+@pytest.mark.parametrize('version', ['""', '"  "', '1'])
+def test_build_refuses_a_blank_or_non_string_version(tmp_path, version):
+    root = version_root(tmp_path, version)
+    with pytest.raises(ValueError, match='project.version'):
+        runpy.run_path(str(ROOT / 'scripts/build_harness.py'))['build'](tmp_path / 'harness.pyz', root)
+
+
+def test_client_loaded_from_the_archive_reads_its_version(artifact, tmp_path):
+    probe = ('import sys; sys.path.insert(0, sys.argv[1]); from polyagent_channels import cli; '
+             'print(cli.archive_version(cli.__spec__.loader))')
+    environment = {key: value for key, value in os.environ.items() if not key.startswith(('CHANNEL_', 'PYTHON'))}
+    completed = subprocess.run([sys.executable, '-c', probe, str(artifact)], cwd=tmp_path, env=environment,
+                               text=True, capture_output=True, timeout=30)
+    assert (completed.returncode, completed.stdout) == (0, project_version(ROOT) + '\n')
 
 
 def test_uninstall_keeps_joined_topics(artifact, tmp_path):

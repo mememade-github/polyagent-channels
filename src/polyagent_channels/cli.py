@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+import zipimport
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -112,6 +113,8 @@ SESSION_START_EVENT = 'SessionStart'
 STOP_EVENT = 'Stop'
 WINDOW_END_EVENT = 'SessionEnd'
 HOOK_EVENTS = (SESSION_START_EVENT, STOP_EVENT, WINDOW_END_EVENT)
+# scripts/build_harness.py writes project.version from pyproject.toml here; only the client archive has it.
+VERSION_MEMBER = 'polyagent_channels/VERSION'
 
 
 class HookInputRequired(ValueError):
@@ -1853,7 +1856,7 @@ def client_status(options, key):
     if options.session_id is None and options.client is None and sum(bool(os.getenv(name)) for name in SESSION_VARIABLES.values()) > 1:
         session_status = 'session_ambiguous'
     result = {'status': 'ready', 'url': options.url, 'session_id': options.session_id,
-              'service': 'ready',
+              'service': 'ready', 'client_version': archive_version(getattr(__spec__, 'loader', None)),
               'session': session_status,
               'key_path': options.key_file, 'exchange': 'absent', 'last_callback': None}
     reception, callback = reception_report(options)
@@ -1869,6 +1872,13 @@ def client_status(options, key):
             result['exchange'] = 'live' if any(topic['state'] == 'live' for topic in topics) else 'not_listening'
         result['last_callback'] = callback
     print(json.dumps({**result, **reception}))
+
+
+def archive_version(loader):
+    """The version of the client archive that loaded this module, or None when it was not loaded from an archive."""
+    if not isinstance(loader, zipimport.zipimporter):
+        return None
+    return loader.get_data(VERSION_MEMBER).decode('utf-8')
 
 
 def brief_reception(options):

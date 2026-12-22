@@ -789,7 +789,12 @@ Topic commands accept an optional `channel` and `--conversation-id`; `peers` and
 `publish` and `receive` never join a topic. The client adapters run `watch`, `hook` and `mcp`. Use the returned `next_action` for receiver recovery.
 
 `status` reports service access separately from reception. Its `url` field shows
-the configured service address. If the service cannot be reached, the command
+the configured service address. Its `client_version` field is the version of the
+client archive that ran this `status` call, as `pyproject.toml` named it when the
+archive was built. Processes already running, such as the tool server and a
+receiver, keep the code they started with, so the field does not show theirs.
+Run outside a client archive, for example from a source checkout, it is `null`.
+If the service cannot be reached, the command
 prints `service_unreachable url=<address>` to stderr instead of returning status
 JSON, so the address is visible even when the service is down. A trailing
 `cause=certificate_not_trusted` means the client does not trust the service's

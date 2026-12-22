@@ -2044,6 +2044,10 @@ def test_status_reports_the_configured_url(connection_client):
     assert connection_client.invoke('status')['url'] == 'http://synthetic-service'
 
 
+def test_status_run_from_source_reports_no_client_version(connection_client):
+    assert connection_client.invoke('status')['client_version'] is None
+
+
 def test_status_and_publish_do_not_announce_presence(connection_client):
     session = connection_client
     session.invoke('status')

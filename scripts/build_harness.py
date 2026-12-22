@@ -1,8 +1,10 @@
 """Build the client archive with pinned pure-Python dependencies."""
 import argparse
+import ast
 import importlib.metadata as metadata
 import re
 from pathlib import Path
+import tomllib
 import zipfile
 
 PACKAGES = ('httpx', 'httpcore', 'h11', 'certifi', 'idna', 'anyio', 'typing-extensions',
@@ -24,6 +26,7 @@ def build(output, root):
     with zipfile.ZipFile(output, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr('__main__.py', ENTRY)
         archive.writestr('POLYAGENT-HARNESS', '1\n')
+        archive.writestr(version_member(root), project_version(root))
         archive.write(root / 'LICENSE', 'LICENSE')
         for name in SOURCES:
             archive.write(root / 'src/polyagent_channels' / name, 'polyagent_channels/' + name)
@@ -48,6 +51,29 @@ def build(output, root):
                 if not source.is_file():
                     raise ValueError('Missing client resource: ' + name + '/' + path)
                 archive.write(source, path)
+
+
+def project_version(root):
+    """The archive reports the version that pyproject.toml, its only owner, names at build time."""
+    version = tomllib.loads((root / 'pyproject.toml').read_text(encoding='utf-8'))['project']['version']
+    if not isinstance(version, str) or not version.strip():
+        raise ValueError('pyproject.toml project.version must be a nonblank string')
+    return version
+
+
+def version_member(root):
+    """cli.VERSION_MEMBER, its only owner, read from the tree being archived, never from an installed copy."""
+    tree = ast.parse((root / 'src/polyagent_channels/cli.py').read_text(encoding='utf-8'))
+    values = [node.value for node in tree.body
+              if isinstance(node, ast.Assign) and assigned_names(node) == ['VERSION_MEMBER']]
+    literals = [value.value for value in values if isinstance(value, ast.Constant) and isinstance(value.value, str)]
+    if len(values) == 1 and literals and literals[0].strip():
+        return literals[0]
+    raise ValueError('src/polyagent_channels/cli.py must assign VERSION_MEMBER one nonblank string')
+
+
+def assigned_names(node):
+    return [getattr(target, 'id', None) for target in node.targets]
 
 
 if __name__ == '__main__':
