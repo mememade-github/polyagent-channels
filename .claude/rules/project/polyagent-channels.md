@@ -53,6 +53,8 @@ When planning and reviewing an integration, map each requested outcome to the en
 
 The supplied code guide is not a claim that current source mechanically satisfies every item. When an item conflicts with a required library interface or minimal standard idiom, surface the specific conflict and its consequences for resolution within the task's authorized scope; do not assume a blanket waiver or silently redefine the item.
 
+**Release.** The operator approves each release, and that approval covers every step below. Bump `pyproject.toml` and re-render `REFERENCE.md` in `chore: release Channels X.Y.Z`. Push `main` and the annotated tag `vX.Y.Z` together (`--atomic` when supported), then confirm with `git ls-remote` that `refs/heads/main` and `refs/tags/vX.Y.Z^{}` both name the tested final commit. Only after that confirmation, verify that each earlier release commit is reachable from `main`, then delete every earlier tag locally and on the remote so the repository keeps only `vX.Y.Z` and `main` never stays ahead of the tag. Commit messages carry no `Claude-Session:` line. Close out by verifying that no stash, additional worktree, in-progress Git operation or running `git` process exists and inspecting the unreachable object list (`git fsck --full --unreachable --no-reflogs`), then prune those objects in the working repository; defer the pruning while any listed object is unaccounted for or concurrent writes cannot be excluded.
+
 ## Licensing and attribution
 
 Preserve the notices and distribution locations specified in [README.md § License & attribution](../../../README.md#license--attribution).
