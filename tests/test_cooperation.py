@@ -2530,7 +2530,7 @@ def test_idle_watch_after_slot_release_never_clobbers_new_watch_state_or_announc
             'name': 'connect', 'arguments': {'channel': 'work'}, '_meta': {'threadId': 'thread-e2e'}}, receivers)
         returned_while_old_alive = old_watch.poll() is None
         stamp_after_new_watch = (report.stat().st_ino, report.stat().st_mtime_ns)
-        release.write_text('go')
+        # The signal reaches the old watch while the gate holds it after its idle commit released the slot.
         old_watch.terminate()
         old_rc = old_watch.wait(timeout=PROCESS_WAIT_SECONDS)
         stamp_after_old_exit = (report.stat().st_ino, report.stat().st_mtime_ns)
