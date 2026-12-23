@@ -13,7 +13,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
-from threading import Barrier, Event
+from threading import Barrier, Event, Thread
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
@@ -2287,21 +2288,34 @@ def prepare_codex_mcp_env(tmp_path, monkeypatch, url):
 
 # Bounds waits on fresh Python processes on a loaded host; each wait ends as soon as its condition holds.
 PROCESS_WAIT_SECONDS = 60
+GATE_NOT_REACHED = 'the paused watch did not reach its gate'
 
 
 def process_deadline():
     return time.monotonic() + PROCESS_WAIT_SECONDS
 
 
+def time_left(deadline):
+    return time.monotonic() < deadline
+
+
+# Each wait below judges and returns its last observation; a second read could differ from the one that ended the wait.
 def wait_for_queued(queued, deadline):
-    while not queued_text(queued).endswith('\n') and time.monotonic() < deadline:
+    text = queued_text(queued)
+    while not text.endswith('\n') and time_left(deadline):
         time.sleep(0.05)
-    return read_queued(queued)
+        text = queued_text(queued)
+    return queue_calls(text)
 
 
 def read_queued(queued):
-    """A queue call still being written fails the test, so it never reads as one call fewer."""
-    *complete_lines, unfinished_line = queued_text(queued).split('\n')
+    return queue_calls(queued_text(queued))
+
+
+def queue_calls(text):
+    """No text, from an absent or empty file, is no call. A last line without its newline, alone or after complete
+    lines, is a call still being written: it fails the test, so it never reads as one call fewer."""
+    *complete_lines, unfinished_line = text.split('\n')
     if unfinished_line:
         pytest.fail(f'queue call not finished: {unfinished_line!r}')
     return [json.loads(line) for line in complete_lines]
@@ -2314,15 +2328,35 @@ def queued_text(queued):
 
 
 def wait_for_gate(ready, deadline):
-    while not ready.exists() and time.monotonic() < deadline:
+    reached = ready.exists()
+    while not reached and time_left(deadline):
         time.sleep(0.02)
-    return ready.exists()
+        reached = ready.exists()
+    return reached
 
 
 def wait_for_notified(work_path, position, deadline):
-    while exchange.read_state(work_path)['notified'] != position and time.monotonic() < deadline:
+    notified = exchange.read_state(work_path)['notified']
+    while notified != position and time_left(deadline):
         time.sleep(0.02)
-    return exchange.read_state(work_path)['notified']
+        notified = exchange.read_state(work_path)['notified']
+    return notified
+
+
+def wait_for_reported_state(report, state, deadline):
+    reported = read_report(report).get('state')
+    while reported != state and time_left(deadline):
+        time.sleep(0.02)
+        reported = read_report(report).get('state')
+    return reported
+
+
+def read_report(report):
+    """The last receiver report; a missing one reads as its own state, so a comparison shows it."""
+    if not report.exists():
+        return {'state': 'no report'}
+    recorded = report.read_text()
+    return json.loads(recorded)
 
 
 def test_codex_mcp_connect_after_closing_all_topics_wakes_on_peer_message(tmp_path, monkeypatch):
@@ -2458,9 +2492,10 @@ def test_codex_connect_during_idle_watch_shutdown_still_wakes_on_peer_message(
     revives_existing = pause_point in ('before_join_missing', 'before_lock')
     blocks_on_lock = pause_point == 'before_record'
     call_bound = stdio_tools.CLI_TIMEOUT_SECONDS + PROCESS_WAIT_SECONDS
-    sync_ok = True
-    try:
-        assert wait_for_gate(ready, process_deadline())
+
+    def observe():
+        if not wait_for_gate(ready, process_deadline()):
+            return GATE_NOT_REACHED
         def run_connect():
             connected_box.append(stdio_tools.call(options, {
                 'name': 'connect', 'arguments': {'channel': 'work'}, '_meta': {'threadId': 'thread-e2e'}}, receivers))
@@ -2479,8 +2514,16 @@ def test_codex_connect_during_idle_watch_shutdown_still_wakes_on_peer_message(
         peer_messages.append({'id': '1-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'wake up'})
         peer_event.set()
         notifications = wait_for_queued(queued, process_deadline())
-        old_watch_outcome = old_watch.poll() if revives_existing else old_watch.wait(timeout=PROCESS_WAIT_SECONDS)
+        if not revives_existing:
+            old_watch.wait(timeout=PROCESS_WAIT_SECONDS)
+        old_watch_outcome = old_watch.poll()
         old_stderr_text = old_stderr.read_text()
+        return (caller_finished, [connected_outcome(result) for result in connected_box],
+                old_watch_outcome, sync_ok, old_stderr_text, len(notifications),
+                [notification[:3] for notification in notifications][:1])
+
+    try:
+        outcome = observe()
     finally:
         release.write_text('go')
         stop_watch_processes(receivers, old_watch)
@@ -2488,9 +2531,7 @@ def test_codex_connect_during_idle_watch_shutdown_still_wakes_on_peer_message(
         server.shutdown()
         server.server_close()
     expected_old = None if revives_existing else 0
-    assert (caller_finished, [connected_outcome(result) for result in connected_box],
-            old_watch_outcome, sync_ok, old_stderr_text, len(notifications),
-            [notification[:3] for notification in notifications][:1]) == (
+    assert outcome == (
         True, [(False, 'connected', 'waiting')], expected_old, True, '', 1, [['queue', '--thread', 'thread-e2e']])
 
 
@@ -2499,14 +2540,54 @@ def connected_outcome(result):
     return result['isError'], connected_json['type'], connected_json['reception']
 
 
-def test_idle_watch_after_slot_release_never_clobbers_new_watch_state_or_announces_closed(tmp_path, monkeypatch):
-    from polyagent_channels import stdio_tools
-
-    monkeypatch.setattr(stdio_tools, 'RECEIVER_START_SECONDS', PROCESS_WAIT_SECONDS)
+@contextmanager
+def codex_environment(tmp_path, monkeypatch):
+    """A Codex project installed against the synthetic service. Stop the test's receivers before leaving it."""
     peer_messages = []
     peer_event = Event()
-    announced_states = []
     server = make_synthetic_codex_server(peer_messages, peer_event)
+    _, port = server.server_address
+    service = Thread(target=server.serve_forever, daemon=True)
+    service.start()
+
+    def send_peer_message(text):
+        peer_messages.append({'id': '1-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': text})
+        peer_event.set()
+
+    try:
+        root, queued = prepare_codex_mcp_env(tmp_path, monkeypatch, f'http://127.0.0.1:{port}')
+        state_dir = str(root / 'state')
+        options = argparse.Namespace(client='codex', config=str(root / 'config.json'), state_dir=state_dir)
+        folder = exchange.session_directory(state_dir, 'thread-e2e')
+        yield SimpleNamespace(server=server, root=root, queued=queued, options=options,
+                              report=folder / 'last-hook.json', send_peer_message=send_peer_message)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def gated_watch_script(ready, release, pause_point, idle_state):
+    module = Path(cli.__file__)
+    package = module.parent
+    return pause_watch_script(str(package.parent), ready, release, pause_point, idle_state)
+
+
+def connect_to_work(options, receivers):
+    from polyagent_channels import stdio_tools
+
+    return stdio_tools.call(options, {
+        'name': 'connect', 'arguments': {'channel': 'work'}, '_meta': {'threadId': 'thread-e2e'}}, receivers)
+
+
+def wait_for_work_delivery(options, deadline):
+    """The position recorded as notified for the topic of connect_to_work."""
+    state_dir = options.state_dir
+    work_path = exchange.owned_state(state_dir, 'thread-e2e', {'channel': 'work', 'conversation_id': 'main'})
+    return wait_for_notified(work_path, '1-0', deadline)
+
+
+def record_announced_states(server):
+    announced_states = []
 
     def recording_post(handler):
         length = int(handler.headers.get('Content-Length', '0'))
@@ -2514,56 +2595,105 @@ def test_idle_watch_after_slot_release_never_clobbers_new_watch_state_or_announc
         announced_states.append(body.get('state'))
         handler.send_json(200, {'session_id': 'thread-e2e', 'state': body.get('state', 'waiting')})
 
-    server.RequestHandlerClass.do_POST = recording_post
-    port = server.server_address[1]
-    threading = __import__('threading')
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    root, queued = prepare_codex_mcp_env(tmp_path, monkeypatch, f'http://127.0.0.1:{port}')
-    options = argparse.Namespace(client='codex', config=str(root / 'config.json'), state_dir=str(root / 'state'))
-    report = exchange.session_directory(options.state_dir, 'thread-e2e') / 'last-hook.json'
-    report.parent.mkdir(parents=True, exist_ok=True)
-    exchange.write_state(report, {
-        'session_id': 'thread-e2e', 'state': 'error', 'timestamp': time.time(),
-        'outage': {'since': time.time() - 10, 'told': False, 'cause': 'transient'},
-    })
+    handler_class = server.RequestHandlerClass
+    handler_class.do_POST = recording_post
+    return announced_states
+
+
+@contextmanager
+def idle_watch_held_after_slot_release(tmp_path, monkeypatch):
+    """A Codex environment whose old watch is held by its gate after its idle commit released the slot."""
+    from polyagent_channels import stdio_tools
+
+    monkeypatch.setattr(stdio_tools, 'RECEIVER_START_SECONDS', PROCESS_WAIT_SECONDS)
     ready = tmp_path / 'ready'
     release = tmp_path / 'release'
     paused_runner = tmp_path / 'paused_watch.py'
-    source_root = os.path.dirname(os.path.dirname(os.path.abspath(cli.__file__)))
-    paused_runner.write_text(pause_watch_script(source_root, ready, release, 'after_record', 'absent'))
-    old_watch = subprocess.Popen(
-        [sys.executable, str(paused_runner), '--config', str(root / 'config.json'), '--client', 'codex',
-         '--session-id', 'thread-e2e', '--project', str(tmp_path / 'project'), 'watch'],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    receivers = stdio_tools.Receivers()
-    receivers.processes['thread-e2e'] = (old_watch, stdio_tools.REPORT_OBSERVED)
-    try:
-        assert wait_for_gate(ready, process_deadline())
-        idle_report = json.loads(report.read_text())
-        connected = stdio_tools.call(options, {
-            'name': 'connect', 'arguments': {'channel': 'work'}, '_meta': {'threadId': 'thread-e2e'}}, receivers)
-        returned_while_old_alive = old_watch.poll() is None
-        stamp_after_new_watch = (report.stat().st_ino, report.stat().st_mtime_ns)
-        # The signal reaches the old watch while the gate holds it after its idle commit released the slot.
-        old_watch.terminate()
-        old_rc = old_watch.wait(timeout=PROCESS_WAIT_SECONDS)
-        stamp_after_old_exit = (report.stat().st_ino, report.stat().st_mtime_ns)
-        report_after_old_exit = json.loads(report.read_text())
-        peer_messages.append({'id': '1-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'wake late'})
-        peer_event.set()
-        notifications = wait_for_queued(queued, process_deadline())
-        closed_before_teardown = 'closed' in announced_states
-    finally:
-        release.write_text('go')
-        stop_watch_processes(receivers, old_watch)
-        server.shutdown()
-        server.server_close()
-    connected_json = json.loads(connected['content'][0]['text'])
-    assert (connected['isError'], connected_json['reception'], returned_while_old_alive,
-            idle_report.get('state'), 'outage' in idle_report, old_rc,
-            stamp_after_old_exit == stamp_after_new_watch, report_after_old_exit.get('state'),
-            closed_before_teardown, len(notifications)) == (
-        False, 'waiting', True, 'absent', False, 0, True, 'waiting', False, 1)
+    paused_runner.write_text(gated_watch_script(ready, release, 'after_record', 'absent'))
+    with codex_environment(tmp_path, monkeypatch) as environment:
+        announced_states = record_announced_states(environment.server)
+        report = environment.report
+        folder = report.parent
+        folder.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        exchange.write_state(report, {
+            'session_id': 'thread-e2e', 'state': 'error', 'timestamp': now,
+            'outage': {'since': now - 10, 'told': False, 'cause': 'transient'},
+        })
+        options = environment.options
+        command = [
+            sys.executable, str(paused_runner),
+            '--config', options.config, '--client', 'codex',
+            '--session-id', 'thread-e2e', '--project', str(tmp_path / 'project'), 'watch']
+        discard = subprocess.DEVNULL
+        old_watch = subprocess.Popen(command, stdin=discard, stdout=discard, stderr=discard)
+        receivers = stdio_tools.Receivers()
+        processes = receivers.processes
+        processes['thread-e2e'] = (old_watch, stdio_tools.REPORT_OBSERVED)
+        try:
+            yield SimpleNamespace(**vars(environment), ready=ready, release=release, old_watch=old_watch,
+                                  receivers=receivers, announced_states=announced_states)
+        finally:
+            release.write_text('go')
+            stop_watch_processes(receivers, old_watch)
+
+
+def file_stamp(path):
+    details = path.stat()
+    inode = details.st_ino
+    return inode, details.st_mtime_ns
+
+
+def connect_beside_held_watch(held):
+    """The connect starts the new watch while the gate still holds the old one."""
+    idle_report = read_report(held.report)
+    options = held.options
+    connected = connect_to_work(options, held.receivers)
+    old_watch = held.old_watch
+    returned_while_old_alive = old_watch.poll() is None
+    return connected_outcome(connected), returned_while_old_alive, idle_report.get('state'), 'outage' in idle_report
+
+
+def new_watch_beyond_old_exit(held, stamp_after_new_watch):
+    """What the ending old watch left of the new watch's report, and every queue call for one later peer message."""
+    old_watch = held.old_watch
+    old_rc = old_watch.wait(timeout=PROCESS_WAIT_SECONDS)
+    report = held.report
+    stamp_kept = file_stamp(report) == stamp_after_new_watch
+    state_after_old_exit = read_report(report).get('state')
+    held.send_peer_message('wake late')
+    notified = wait_for_work_delivery(held.options, process_deadline())
+    closed_before_teardown = 'closed' in held.announced_states
+    stop_watch_processes(held.receivers)
+    return old_rc, stamp_kept, state_after_old_exit, closed_before_teardown, notified, len(read_queued(held.queued))
+
+
+def test_idle_watch_after_slot_release_never_clobbers_new_watch_state_or_announces_closed(tmp_path, monkeypatch):
+    outcome = GATE_NOT_REACHED
+    with idle_watch_held_after_slot_release(tmp_path, monkeypatch) as held:
+        if wait_for_gate(held.ready, process_deadline()):
+            connected = connect_beside_held_watch(held)
+            stamp_after_new_watch = file_stamp(held.report)
+            old_watch = held.old_watch
+            # The signal reaches the old watch while the gate holds it after its idle commit released the slot.
+            old_watch.terminate()
+            outcome = (*connected, *new_watch_beyond_old_exit(held, stamp_after_new_watch))
+    assert outcome == (
+        (False, 'connected', 'waiting'), True, 'absent', False, 0, True, 'waiting', False, '1-0', 1)
+
+
+def test_idle_watch_after_slot_release_exits_without_a_signal_and_keeps_new_watch_state(tmp_path, monkeypatch):
+    outcome = GATE_NOT_REACHED
+    with idle_watch_held_after_slot_release(tmp_path, monkeypatch) as held:
+        if wait_for_gate(held.ready, process_deadline()):
+            connected = connect_beside_held_watch(held)
+            stamp_after_new_watch = file_stamp(held.report)
+            release = held.release
+            # The open gate lets the old watch return from its idle commit and end by itself.
+            release.write_text('go')
+            outcome = (*connected, *new_watch_beyond_old_exit(held, stamp_after_new_watch))
+    assert outcome == (
+        (False, 'connected', 'waiting'), True, 'absent', False, 0, True, 'waiting', False, '1-0', 1)
 
 
 def test_codex_connect_during_mid_handoff_keeps_watch_without_duplicate_queue(tmp_path, monkeypatch):
@@ -2601,8 +2731,10 @@ def test_codex_connect_during_mid_handoff_keeps_watch_without_duplicate_queue(tm
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     receivers = stdio_tools.Receivers()
     receivers.processes['thread-e2e'] = (old_watch, stdio_tools.REPORT_OBSERVED)
-    try:
-        assert wait_for_gate(ready, process_deadline())
+
+    def observe():
+        if not wait_for_gate(ready, process_deadline()):
+            return GATE_NOT_REACHED
         connected = stdio_tools.call(options, {
             'name': 'connect', 'arguments': {'channel': 'work'}, '_meta': {'threadId': 'thread-e2e'}}, receivers)
         kept_same_watch = receivers.processes['thread-e2e'][0] is old_watch
@@ -2613,13 +2745,16 @@ def test_codex_connect_during_mid_handoff_keeps_watch_without_duplicate_queue(tm
         final_notified = exchange.read_state(work_path)['notified']
         notifications = wait_for_queued(queued, process_deadline())
         closed_before_teardown = 'closed' in announced_states
+        return connected['isError'], kept_same_watch, final_notified, len(notifications), closed_before_teardown
+
+    try:
+        outcome = observe()
     finally:
         release.write_text('go')
         stop_watch_processes(receivers, old_watch)
         server.shutdown()
         server.server_close()
-    assert (connected['isError'], kept_same_watch, final_notified, len(notifications),
-            closed_before_teardown) == (False, True, '1-0', 1, False)
+    assert outcome == (False, True, '1-0', 1, False)
 
 
 def test_tool_calls_after_slot_handoff_do_not_duplicate_or_orphan(tmp_path, monkeypatch):
@@ -2670,8 +2805,10 @@ def test_tool_calls_after_slot_handoff_do_not_duplicate_or_orphan(tmp_path, monk
     monkeypatch.setattr(stdio_tools.subprocess, 'Popen', tracking_popen)
     receivers = stdio_tools.Receivers()
     receivers.processes['thread-e2e'] = (old_watch, stdio_tools.REPORT_OBSERVED)
-    try:
-        assert wait_for_gate(ready, process_deadline())
+
+    def observe():
+        if not wait_for_gate(ready, process_deadline()):
+            return GATE_NOT_REACHED
         arm_delay.set()
         threading.Timer(0.1, delay_watch_announce.set).start()
         first_connect = stdio_tools.call(options, {
@@ -2687,18 +2824,21 @@ def test_tool_calls_after_slot_handoff_do_not_duplicate_or_orphan(tmp_path, monk
         peer_event.set()
         notifications = wait_for_queued(queued, process_deadline())
         receivers.stop()
-        spawned_rc_after_stop = spawned[0].wait(timeout=PROCESS_WAIT_SECONDS)
+        tracked_rc_after_stop = tracked.wait(timeout=PROCESS_WAIT_SECONDS)
+        return ([process is tracked for process in spawned], first_connect['isError'], first_status['isError'],
+                second_connect['isError'], json.loads(first_connect['content'][0]['text'])['reception'],
+                json.loads(first_status['content'][0]['text'])['reception'], len(notifications),
+                tracked_rc_after_stop)
+
+    try:
+        outcome = observe()
     finally:
         delay_watch_announce.set()
         release.write_text('go')
         stop_watch_processes(receivers, old_watch, *spawned)
         server.shutdown()
         server.server_close()
-    assert (len(spawned), tracked is spawned[0], first_connect['isError'], first_status['isError'],
-            second_connect['isError'], json.loads(first_connect['content'][0]['text'])['reception'],
-            json.loads(first_status['content'][0]['text'])['reception'], len(notifications),
-            spawned_rc_after_stop) == (
-        1, True, False, False, False, 'waiting', 'waiting', 1, 0)
+    assert outcome == ([True], False, False, False, 'waiting', 'waiting', 1, 0)
 
 
 def test_codex_watch_blocked_before_slot_past_start_timeout_is_not_duplicated_and_stops_cleanly(tmp_path, monkeypatch):
@@ -2755,8 +2895,10 @@ def test_codex_watch_blocked_before_slot_past_start_timeout_is_not_duplicated_an
     monkeypatch.setattr(stdio_tools.subprocess, 'Popen', tracking_popen)
     receivers = stdio_tools.Receivers()
     receivers.processes['thread-e2e'] = (old_watch, stdio_tools.REPORT_OBSERVED)
-    try:
-        assert wait_for_gate(ready, process_deadline())
+
+    def observe():
+        if not wait_for_gate(ready, process_deadline()):
+            return GATE_NOT_REACHED
         lock_armed.set()
         connect_res = stdio_tools.call(options, {
             'name': 'connect', 'arguments': {'channel': 'work'}, '_meta': {'threadId': 'thread-e2e'}}, receivers)
@@ -2766,10 +2908,7 @@ def test_codex_watch_blocked_before_slot_past_start_timeout_is_not_duplicated_an
         for fd in lock_holder_fd:
             os.close(fd)
         lock_holder_fd.clear()
-        wait_waiting = time.monotonic() + PROCESS_WAIT_SECONDS
-        while json.loads(report.read_text()).get('state') != 'waiting' and time.monotonic() < wait_waiting:
-            time.sleep(0.02)
-        state_before_stop = json.loads(report.read_text()).get('state')
+        state_before_stop = wait_for_reported_state(report, 'waiting', process_deadline())
         release.write_text('go')
         old_watch.wait(timeout=PROCESS_WAIT_SECONDS)
         tracked_before_stop = receivers.processes['thread-e2e'][0]
@@ -2780,6 +2919,12 @@ def test_codex_watch_blocked_before_slot_past_start_timeout_is_not_duplicated_an
         peer_event.set()
         time.sleep(0.3)
         queued_after_stop = read_queued(queued)
+        return (connect_res['isError'], status_res['isError'], slot_free_before_status, state_before_stop,
+                [process is tracked_before_stop for process in spawned], watch_rc_after_stop, slot_free_after_stop,
+                queued_after_stop)
+
+    try:
+        outcome = observe()
     finally:
         for fd in lock_holder_fd:
             os.close(fd)
@@ -2787,55 +2932,44 @@ def test_codex_watch_blocked_before_slot_past_start_timeout_is_not_duplicated_an
         stop_watch_processes(receivers, old_watch, *spawned)
         server.shutdown()
         server.server_close()
-    assert (connect_res['isError'], status_res['isError'], slot_free_before_status, len(spawned),
-            state_before_stop, tracked_before_stop is spawned[0], watch_rc_after_stop, slot_free_after_stop,
-            queued_after_stop) == (False, False, True, 1, 'waiting', True, 0, True, [])
+    assert outcome == (False, False, True, 'waiting', [True], 0, True, [])
 
 
 def test_codex_connect_returning_before_first_report_wakes_once_on_peer_message_in_the_gap(tmp_path, monkeypatch):
     from polyagent_channels import stdio_tools
 
     monkeypatch.setattr(stdio_tools, 'RECEIVER_START_SECONDS', 0.25)
-    peer_messages = []
-    peer_event = Event()
-    server = make_synthetic_codex_server(peer_messages, peer_event)
-    port = server.server_address[1]
-    threading = __import__('threading')
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    root, queued = prepare_codex_mcp_env(tmp_path, monkeypatch, f'http://127.0.0.1:{port}')
-    options = argparse.Namespace(client='codex', config=str(root / 'config.json'), state_dir=str(root / 'state'))
-    report = exchange.session_directory(options.state_dir, 'thread-e2e') / 'last-hook.json'
     ready = tmp_path / 'ready'
     release = tmp_path / 'release'
-    source_root = os.path.dirname(os.path.dirname(os.path.abspath(cli.__file__)))
-    # The watch the connect starts holds its first report, 'waiting', until the test releases it.
-    (root / 'harness.pyz').write_text(pause_watch_script(source_root, ready, release, 'before_record', 'waiting'))
     receivers = stdio_tools.Receivers()
-    # One bound covers the scenario, so a step that never happens does not give each later wait its own bound.
-    deadline = process_deadline()
-    try:
-        connected = stdio_tools.call(options, {
-            'name': 'connect', 'arguments': {'channel': 'work'}, '_meta': {'threadId': 'thread-e2e'}}, receivers)
-        held_at_first_report = wait_for_gate(ready, deadline)
-        report_while_held = report.exists()
-        peer_messages.append({'id': '1-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'in the gap'})
-        peer_event.set()
-        release.write_text('go')
-        notifications = wait_for_queued(queued, deadline)
-        state_after_wake = json.loads(report.read_text()).get('state')
-        work_path = exchange.owned_state(options.state_dir, 'thread-e2e', {'channel': 'work', 'conversation_id': 'main'})
-        final_notified = wait_for_notified(work_path, '1-0', deadline)
-        stop_watch_processes(receivers)
-        queued_after_stop = read_queued(queued)
-    finally:
-        release.write_text('go')
-        stop_watch_processes(receivers)
-        server.shutdown()
-        server.server_close()
-    assert (connected['isError'], json.loads(connected['content'][0]['text'])['reception'], held_at_first_report,
-            report_while_held, [notification[:3] for notification in notifications], state_after_wake,
+    with codex_environment(tmp_path, monkeypatch) as environment:
+        options = environment.options
+        report = environment.report
+        queued = environment.queued
+        runner = environment.root / 'harness.pyz'
+        # The watch the connect starts holds its first report, 'waiting', until the test releases it.
+        runner.write_text(gated_watch_script(ready, release, 'before_record', 'waiting'))
+        # One bound covers the scenario, so a step that never happens does not give each later wait its own bound.
+        deadline = process_deadline()
+        try:
+            connected = connect_to_work(options, receivers)
+            held_at_first_report = wait_for_gate(ready, deadline)
+            report_while_held = report.exists()
+            environment.send_peer_message('in the gap')
+            release.write_text('go')
+            notifications = wait_for_queued(queued, deadline)
+            state_after_wake = read_report(report).get('state')
+            final_notified = wait_for_work_delivery(options, deadline)
+            stop_watch_processes(receivers)
+            queued_after_stop = read_queued(queued)
+        finally:
+            release.write_text('go')
+            stop_watch_processes(receivers)
+    assert (connected_outcome(connected), held_at_first_report, report_while_held,
+            [notification[:3] for notification in notifications], state_after_wake,
             final_notified, len(queued_after_stop)) == (
-        False, 'hook_unobserved', True, False, [['queue', '--thread', 'thread-e2e']], 'waiting', '1-0', 1)
+        (False, 'connected', 'hook_unobserved'), True, False, [['queue', '--thread', 'thread-e2e']], 'waiting',
+        '1-0', 1)
 
 
 @pytest.mark.usefixtures('live_receiver_parent')
