@@ -2549,11 +2549,19 @@ def test_codex_connect_during_idle_watch_shutdown_still_wakes_on_peer_message(
 
 def connected_outcome(result):
     """A refused connect answers with text that need not be JSON, so its outcome is that text."""
-    text = result['content'][0]['text']
+    text = tool_text(result)
     if result['isError']:
         return True, text
     connected_json = json.loads(text)
     return False, connected_json['type'], connected_json['reception']
+
+
+def refused_status(result):
+    return 'status refused', tool_text(result)
+
+
+def tool_text(result):
+    return result['content'][0]['text']
 
 
 @pytest.fixture
@@ -2857,7 +2865,7 @@ def test_tool_calls_after_slot_handoff_do_not_duplicate_or_orphan(tmp_path, monk
         first_status = stdio_tools.call(options, {
             'name': 'status', 'arguments': {}, '_meta': {'threadId': 'thread-e2e'}}, receivers)
         if first_status['isError']:
-            return 'status refused', first_status['content'][0]['text']
+            return refused_status(first_status)
         second_connect = stdio_tools.call(options, {
             'name': 'connect', 'arguments': {'channel': 'work'}, '_meta': {'threadId': 'thread-e2e'}}, receivers)
         if second_connect['isError']:
@@ -2953,7 +2961,7 @@ def test_codex_watch_blocked_before_slot_past_start_timeout_is_not_duplicated_an
         status_result = stdio_tools.call(options, {
             'name': 'status', 'arguments': {}, '_meta': {'threadId': 'thread-e2e'}}, receivers)
         if status_result['isError']:
-            return 'status refused', status_result['content'][0]['text']
+            return refused_status(status_result)
         for fd in lock_holder_fd:
             os.close(fd)
         lock_holder_fd.clear()
