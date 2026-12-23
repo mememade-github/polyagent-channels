@@ -2378,23 +2378,30 @@ def test_codex_mcp_connect_after_closing_all_topics_wakes_on_peer_message(tmp_pa
     report.parent.mkdir(parents=True, exist_ok=True)
     exchange.write_state(report, {'session_id': 'thread-e2e', 'state': 'absent', 'timestamp': 1.0})
     receivers = stdio_tools.Receivers()
-    try:
+
+    def observe():
         connected = stdio_tools.call(options, {
             'name': 'connect', 'arguments': {'channel': 'work'}, '_meta': {'threadId': 'thread-e2e'}}, receivers)
+        if connected['isError']:
+            return connected_outcome(connected)
         hook_after_connect = json.loads(report.read_text())['state']
         peer_messages.append({'id': '1-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'wake up'})
         peer_event.set()
         notifications = wait_for_queued(queued, process_deadline())
+        connected_json = json.loads(connected['content'][0]['text'])
+        return (connected['isError'], connected_json['type'], connected_json['reception'],
+                'absent' in connected_json['next_action'], hook_after_connect,
+                [notification[:3] for notification in notifications])
+
+    try:
+        outcome = observe()
     finally:
         receivers.stop()
         for process, _ in receivers.processes.values():
             process.wait(timeout=5)
         server.shutdown()
         server.server_close()
-    connected_json = json.loads(connected['content'][0]['text'])
-    assert (connected['isError'], connected_json['type'], connected_json['reception'],
-            'absent' in connected_json['next_action'], hook_after_connect,
-            [notification[:3] for notification in notifications]) == (
+    assert outcome == (
         False, 'connected', 'waiting', False, 'waiting', [['queue', '--thread', 'thread-e2e']])
 
 
@@ -2505,14 +2512,17 @@ def test_codex_connect_during_idle_watch_shutdown_still_wakes_on_peer_message(
         caller.start()
         if blocks_on_lock:
             time.sleep(0.15)
-            sync_ok = caller.is_alive()
+            synchronization_matched = caller.is_alive()
             release.write_text('go')
             caller.join(timeout=call_bound)
         if not blocks_on_lock:
             caller.join(timeout=call_bound)
-            sync_ok = not caller.is_alive()
+            synchronization_matched = not caller.is_alive()
             release.write_text('go')
         caller_finished = not caller.is_alive()
+        connected_outcomes = [connected_outcome(result) for result in connected_box]
+        if not caller_finished or not connected_box or connected_box[0]['isError']:
+            return caller_finished, connected_outcomes, synchronization_matched
         peer_messages.append({'id': '1-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'wake up'})
         peer_event.set()
         notifications = wait_for_queued(queued, process_deadline())
@@ -2520,8 +2530,8 @@ def test_codex_connect_during_idle_watch_shutdown_still_wakes_on_peer_message(
             old_watch.wait(timeout=PROCESS_WAIT_SECONDS)
         old_watch_outcome = old_watch.poll()
         old_stderr_text = old_stderr.read_text()
-        return (caller_finished, [connected_outcome(result) for result in connected_box],
-                old_watch_outcome, sync_ok, old_stderr_text, len(notifications),
+        return (caller_finished, connected_outcomes,
+                old_watch_outcome, synchronization_matched, old_stderr_text, len(notifications),
                 [notification[:3] for notification in notifications][:1])
 
     try:
@@ -2764,6 +2774,8 @@ def test_codex_connect_during_mid_handoff_keeps_watch_without_duplicate_queue(tm
             return GATE_NOT_REACHED
         connected = stdio_tools.call(options, {
             'name': 'connect', 'arguments': {'channel': 'work'}, '_meta': {'threadId': 'thread-e2e'}}, receivers)
+        if connected['isError']:
+            return connected_outcome(connected)
         kept_same_watch = receivers.processes['thread-e2e'][0] is old_watch
         release.write_text('go')
         work_path = exchange.owned_state(options.state_dir, 'thread-e2e', {'channel': 'work', 'conversation_id': 'main'})
@@ -2840,10 +2852,16 @@ def test_tool_calls_after_slot_handoff_do_not_duplicate_or_orphan(tmp_path, monk
         threading.Timer(0.1, delay_watch_announce.set).start()
         first_connect = stdio_tools.call(options, {
             'name': 'connect', 'arguments': {'channel': 'work'}, '_meta': {'threadId': 'thread-e2e'}}, receivers)
+        if first_connect['isError']:
+            return connected_outcome(first_connect)
         first_status = stdio_tools.call(options, {
             'name': 'status', 'arguments': {}, '_meta': {'threadId': 'thread-e2e'}}, receivers)
+        if first_status['isError']:
+            return 'status refused', first_status['content'][0]['text']
         second_connect = stdio_tools.call(options, {
             'name': 'connect', 'arguments': {'channel': 'work'}, '_meta': {'threadId': 'thread-e2e'}}, receivers)
+        if second_connect['isError']:
+            return connected_outcome(second_connect)
         release.write_text('go')
         old_watch.wait(timeout=PROCESS_WAIT_SECONDS)
         tracked = receivers.processes['thread-e2e'][0]
@@ -2927,11 +2945,15 @@ def test_codex_watch_blocked_before_slot_past_start_timeout_is_not_duplicated_an
         if not wait_for_gate(ready, process_deadline()):
             return GATE_NOT_REACHED
         lock_armed.set()
-        connect_res = stdio_tools.call(options, {
+        connect_result = stdio_tools.call(options, {
             'name': 'connect', 'arguments': {'channel': 'work'}, '_meta': {'threadId': 'thread-e2e'}}, receivers)
+        if connect_result['isError']:
+            return connected_outcome(connect_result)
         slot_free_before_status = stdio_tools.slot_is_free(stdio_tools.lock_path(options, 'thread-e2e'))
-        status_res = stdio_tools.call(options, {
+        status_result = stdio_tools.call(options, {
             'name': 'status', 'arguments': {}, '_meta': {'threadId': 'thread-e2e'}}, receivers)
+        if status_result['isError']:
+            return 'status refused', status_result['content'][0]['text']
         for fd in lock_holder_fd:
             os.close(fd)
         lock_holder_fd.clear()
@@ -2946,7 +2968,7 @@ def test_codex_watch_blocked_before_slot_past_start_timeout_is_not_duplicated_an
         peer_event.set()
         time.sleep(0.3)
         queued_after_stop = read_queued(queued)
-        return (connect_res['isError'], status_res['isError'], slot_free_before_status, state_before_stop,
+        return (connect_result['isError'], status_result['isError'], slot_free_before_status, state_before_stop,
                 [process is tracked_before_stop for process in spawned], watch_exit_status, slot_free_after_stop,
                 queued_after_stop)
 
