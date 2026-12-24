@@ -4,6 +4,27 @@ The procedure, backup and rollback are in
 [REFERENCE.md § Upgrade and rollback](REFERENCE.md#upgrade-and-rollback). This
 file lists only what a release needs beyond that procedure.
 
+## 0.4.14
+
+### Upgrading from 0.4.13 or earlier — container rebuild required
+
+The agents' pre-push gate now parses commands with `shfmt`, which only the
+rebuilt image has. The same image carries the updated Codex launcher and startup
+script. Recreate the service container from it with the
+[upgrade procedure](REFERENCE.md#upgrade-and-rollback), then start the agent
+sessions again in the new container.
+
+To confirm, run `bash .devcontainer/verify-template.sh` there from the root of
+the Git checkout. Expect status 0. If the check exits 2 naming `shfmt` as
+missing, or if session-start context reports `shfmt` or `agy` not found in
+container, check the session's `PATH` and confirm that the service container was
+recreated from the rebuilt image.
+
+Until the rebuild, session-start context reports `shfmt not found in container`.
+The gate still blocks a command whose text matches a credential pattern, but
+reports one that contains `git` and `push` as not checked and does not read the
+stored Git configuration, so a credential stored there does not block a push.
+
 ## 0.4.9
 
 For the updated Codex notification behavior, [update the client](REFERENCE.md#updating-a-client)

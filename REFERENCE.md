@@ -1192,7 +1192,7 @@ docker compose --env-file .devcontainer/.env -f "<old-compose-file>" up -d --no-
 
 ## DevContainer lifecycle
 
-See the [upstream lifecycle reference](https://github.com/mememade-github/polyagent-devcontainer/blob/74318ca8f9a8e9796530ea2d8c98410807bb2615/REFERENCE.md#devcontainer-lifecycle) for the base.
+See the [upstream lifecycle reference](https://github.com/mememade-github/polyagent-devcontainer/blob/71e50c29cced723fb6d1c910092aeedf1d30376c/REFERENCE.md#devcontainer-lifecycle) for the base.
 The imported base files cite REFERENCE sections that this file does not
 have: Hooks, Codex sandbox bypass, Runtime layout and Tool versioning policy.
 They are sections of that upstream reference.
@@ -1279,7 +1279,8 @@ runs the tests above or starts the service.
 `completion-checker.sh` needs no Docker or network and checks the checkout
 that contains the script, such as a fresh clone or a worktree. A missing `jq`
 fails it. Without python3 `tomllib` or `tomli` it reports the TOML parse as
-`NOT CHECKED` and can still exit 0. `verify-template.sh` exits 2 when nothing
+`NOT CHECKED` and can still exit 0. The hook cases of `verify-template.sh` need
+`git`, `jq` and `shfmt` on the runner. The script exits 2 when nothing
 failed but a required check could not run. It starts no container and observes
 no agent session: its hook cases show only the scripts' output for synthetic
 input.
