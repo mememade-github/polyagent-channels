@@ -11,7 +11,7 @@ Governance for any coding agent working in this repository. Claude Code loads th
 - **Evidence from behavior.** A claim holds once the real behavior was run and observed.
 - **No proof by form.** Counting items, checklists, gates and repeated audits do not show compliance.
 - **Knowledge SoT/DAG.** Each fact has one owner; every other place links to it or is derived from it, and derivation runs one way. The aim is knowledge free of duplication and contradiction in meaning, which rewording sentences does not give.
-- **Occam's razor.** Use the fewest mechanisms that meet the need.
+- **Occam's razor.** Use the fewest mechanisms that meet the need; for code, the need includes the structure that the [behavioral rules](../../../AGENTS.md#behavioral-rules) require.
 - **Concurrency.** State that several sessions or processes change at once stays correct; show it by running them together.
 - **Concurrent throughput.** After a change the service still serves many sessions at once.
 
@@ -45,9 +45,9 @@ Governance for any coding agent working in this repository. Claude Code loads th
 
 ## Development
 
-Keep changes within the requested scope and avoid unrelated cleanup. State assumptions. Apply the [Core principles](#core-principles) when verifying results and the [supplied code guide](#supplied-code-guide) when implementing or reviewing code.
+Keep changes within the scope that [AGENTS.md § Automated workflow](../../../AGENTS.md#automated-workflow) sets for the request and avoid unrelated cleanup. State assumptions. Apply the [Core principles](#core-principles) when verifying results and the [supplied code guide](#supplied-code-guide) under the [behavioral rules](../../../AGENTS.md#behavioral-rules) when implementing or reviewing code.
 
-Use explicit failures and clear error boundaries. Keep secrets out of tracked files, logs and messages. Read the README for public use and [REFERENCE.md](../../../REFERENCE.md) for operating constraints. Use isolated synthetic test data. At each milestone, inventory task-owned temporary resources (files, processes, worktrees and Docker resources), release only those no longer needed and verify what remains. Preserve live settings, rollback assets, requested evidence and others' work. Run checks appropriate to the changed behavior and report actual commands, results and limitations. Documentation work alone does not authorize source refactoring.
+Use explicit failures and clear error boundaries. Keep secrets out of tracked files, logs and messages. Read the README for public use and [REFERENCE.md](../../../REFERENCE.md) for operating constraints. Use isolated synthetic test data. When a check needs an existing workload, observe its relevant characteristics without changing live state or copying live content, then reproduce them in isolation. At each milestone, inventory task-owned temporary resources (files, processes, worktrees and Docker resources), release only those no longer needed and verify what remains. Preserve live settings, rollback assets, requested evidence and others' work. Run checks appropriate to the changed behavior and report actual commands, results and limitations. Documentation work alone does not authorize source refactoring.
 
 When planning and reviewing an integration, map each requested outcome to the environment and observation that can establish it. For deployment or cross-client claims use [Independent client verification](../../../REFERENCE.md#independent-client-verification). Give reviewers the original scope, actual changes and access to relevant sources and safe evidence. Ask them to identify missing scenarios and challenge the adequacy of the evidence, including after corrections. Report what a reviewer could not inspect. A passing suite or an agreement limited to previously reported defects leaves other claims open.
 
@@ -61,7 +61,7 @@ Preserve the notices and distribution locations specified in [README.md § Licen
 
 ## Specific guide conflicts
 
-The following exceptions retain existing Python/library idioms at the named boundaries. They do not waive the guide for other code or declare the remaining code smells resolved. Module names below refer to the product's Python package.
+The following exceptions retain existing Python/library idioms at the named boundaries. They do not waive the guide for other code or declare the remaining code smells resolved. These exceptions apply only to the named project guidance. Apply the [behavioral rules](../../../AGENTS.md#behavioral-rules) in their stated order of precedence and handle any violation under [Automated workflow](../../../AGENTS.md#automated-workflow). Module names below refer to the product's Python package.
 
 | Rule | Location and reason | Consequence and limit |
 | --- | --- | --- |
@@ -139,18 +139,14 @@ The following exceptions retain existing Python/library idioms at the named boun
 #### Improving understanding
 
 - Be consistent: apply a chosen approach consistently wherever it is used.
-- Use explanatory variables.
-- Encapsulate boundary conditions.
+- For explanatory variables and encapsulated boundary conditions, see [behavioral rule 6](../../../AGENTS.md#6-clean-code-craft).
 - For dedicated objects instead of primitives, see [C005](#c005).
 - <a id="logical-dependency"></a>Avoid logical dependencies: do not write a method that depends on something else in the same class to work correctly.
 - Avoid negative conditions.
 
 #### Naming rules
 
-- Use clear names.
-- Make meaningful distinctions.
-- Use pronounceable names.
-- Use searchable names.
+- For clear, meaningfully distinct, pronounceable and searchable names, see [behavioral rule 6](../../../AGENTS.md#6-clean-code-craft).
 - Replace magic numbers (numeric literals embedded in code) with named constants.
 - Avoid encodings: do not add prefixes or type information to names.
 
@@ -160,7 +156,7 @@ The following exceptions retain existing Python/library idioms at the named boun
 - A function should perform one operation.
 - For descriptive function names, see [Naming rules](#naming-rules).
 - For fewer arguments, see [S004](#s004).
-- Avoid side effects: external effects beyond the function's purpose.
+- For side effects, see [behavioral rule 6](../../../AGENTS.md#6-clean-code-craft).
 - <a id="flag-arguments"></a>Do not use flag arguments.
 
 #### Comment rules
@@ -169,23 +165,15 @@ The following exceptions retain existing Python/library idioms at the named boun
 - For repeating information, apply [Knowledge SoT/DAG](#core-principles).
 - Do not add noise.
 - Do not add comments at closing braces.
-- Delete commented-out code.
-- Use comments to explain intent.
+- For commented-out code and comments that explain intent or warn of consequences, see [behavioral rule 6](../../../AGENTS.md#6-clean-code-craft).
 - Use comments to clarify meaning.
-- Use comments to warn of consequences.
 
 #### Source code structure
 
-- Separate concepts with blank lines.
-- Keep related code vertically close.
-- Declare variables close to their use.
-- For dependent methods, apply the related-code placement rule above.
-- For similar functionality, apply the related-code placement rule above.
+- For blank lines between concepts, vertical closeness of related, similar and dependent code, variables declared near their use, whitespace grouping and indentation, see [behavioral rule 6](../../../AGENTS.md#6-clean-code-craft).
 - Order functions downward from callers to the functions they call.
 - For short code units, see [C008](#c008).
 - Do not align code horizontally.
-- For whitespace that groups related code and separates unrelated code, apply the placement rules above.
-- Preserve indentation.
 
 #### Objects and data structures
 
@@ -201,11 +189,8 @@ The following exceptions retain existing Python/library idioms at the named boun
 
 #### Tests
 
-- <a id="one-assert"></a>One assertion per test, interpreted under [No proof by form](#core-principles) and the [scoped exception](#specific-guide-conflicts).
-- Make tests readable.
-- Make tests fast.
-- Make tests independent.
-- Make tests repeatable.
+- <a id="one-assert"></a>One assertion per test, interpreted under [No proof by form](#core-principles) and the [project guidance on grouping observations](#specific-guide-conflicts).
+- For readable, fast, independent and repeatable tests, see [behavioral rule 5](../../../AGENTS.md#5-lean-falsification-and-mandatory-double-check).
 
 #### Code smells
 
