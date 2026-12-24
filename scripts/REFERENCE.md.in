@@ -260,7 +260,7 @@ Derived from [harness.setup_help](src/polyagent_channels/harness.py) and
 
 {{help.name}}
 
-The name is used in session announcements and as the default message sender; see [Privilege boundary](#privilege-boundary) for its trust boundary. Reinstalling without `--name` keeps the saved name while the installation record remains. Supply `--name` again to change it. Installations without a name keep the session ID as sender.
+The name is used in session announcements and as the default message sender; see [Privilege boundary](#privilege-boundary) for its trust boundary. Reinstalling without `--name` keeps the saved name while the installation record remains, and is refused when that name breaks the rule above. Supply `--name` again to change it. `connect --name` follows the same rule and changes nothing when it refuses a name. Installations without a name keep the session ID as sender.
 
 Before recreating a client container, [preserve the client root](#upgrade-and-rollback).
 If the client home is lost, the saved display
@@ -464,7 +464,10 @@ For `--purge-key` and the follow-up command, see [Retained data](#retained-data)
 
 `--project PATH` selects another project, `--target PATH` another root and
 `--client` one client; `status`'s `uninstall_command` already includes
-`--client` for the calling client.
+`--client` for the calling client. When it is null, run no other command from
+`status`, for example the installer command that `hook_missing` prints, and do
+not take null as a completed removal: an installation record can remain after its
+binding file is gone. Report `reception` and [`next_action`](#cli) to the operator.
 
 To reinstall after a service upgrade, follow [Updating a client](#updating-a-client).
 
@@ -653,7 +656,7 @@ The window and hook behavior below applies to Claude Code and Codex.
 | Operator interrupts the turn a notice started | No `Stop` hook runs; listens again after the next turn | No queued turn starts until the next user turn |
 | `/clear` | New session ID: the earlier ID leaves `peers` at once, its receiver stops without handing off another notice, the tools follow the new ID and [Reception](#reception) applies to the new session | — |
 | A second window opens the same session (`--continue` or `--resume` while the first is open) | The process that opened the session last receives its notices: the earlier window's receiver stops at its next cycle, that window is not woken and its `status` reports `other_process`. Once the later process ends, the earlier window listens again after its next turn. Closing one window announces nothing while the other lives | — |
-| The receiver cannot listen: no answer or a refusal from the service, or an unreadable key or state | It retries every {{cli.ERROR_RETRY_SECONDS}} seconds. Once the failure has lasted {{cli.OUTAGE_NOTICE_SECONDS}} seconds, one fixed notice with the cause wakes the session; receivers started later in the same outage stay silent | The receiver queues the same notice once and keeps retrying; a failed queue is tried again at the next failed cycle |
+| The receiver cannot listen: no answer or a refusal from the service, or an unreadable key, state or `install-manifest.json` | It retries every {{cli.ERROR_RETRY_SECONDS}} seconds. Once the failure has lasted {{cli.OUTAGE_NOTICE_SECONDS}} seconds, one fixed notice with the cause wakes the session; receivers started later in the same outage stay silent | The receiver queues the same notice once and keeps retrying; a failed queue is tried again at the next failed cycle |
 | Wake-up delay | A few seconds | Within about 10 seconds when the session runs without the shared background server. `status` reports `notify_failed` while `codex queue` keeps failing |
 
 A running receiver picks up newly joined topics on its next cycle, so the {{exchange.WATCH_POLL}}-second polling interval can add to the wake-up delay above; service and scheduling delays can make the cycle longer. A cycle whose reads the service does not answer is given up {{exchange.ANSWER_GRACE_SECONDS}} seconds after that interval ends; until then a changed address, a topic change and a window that takes over the session wait.
@@ -699,6 +702,21 @@ Topic commands accept an optional `channel` and `--conversation-id`; `peers` and
 
 `publish` and `receive` never join a topic. The client adapters run `watch`, `hook` and `mcp`. Use the returned `next_action` for receiver recovery.
 
+`connect`, `open` and `close` leave the joined topics and positions as they were when a file in the client root
+cannot be used, and name it: `session_membership_invalid` is `joined-topics.json`,
+`session_manifest_invalid` is `install-manifest.json`. Restore that file from a copy, then repeat the command.
+A damaged `install-manifest.json` also ends `receive`, and `publish` without `--sender`, with its code.
+
+This holds with a client selected, explicitly with `--client` or via its native session ID: a session ID that exactly
+one native session variable holds. A session without a client belongs to no installation. There these five
+commands and `status` read neither file and work beside a damaged one, and `status` does not report the damage.
+
+Every project and client of the client root shares `install-manifest.json`: one invalid record fails these commands
+for all of them. With a client selected, `status` then reports `hook_invalid` with that file as `hook_binding.path`,
+and its `next_action`, in the table below, says how to find the record and to repair it, remove it or restore the
+file. It leaves `install_command` and `uninstall_command` null, because the project that owns the location cannot be
+determined.
+
 `status` reports service access separately from reception. Its `url` field shows
 the configured service address. Its `client_version` field is the version of the
 client archive that ran this `status` call, as `pyproject.toml` named it when the
@@ -715,8 +733,8 @@ list holds that name for a session of another client kind ({{cli.known_clients}}
 session; `name_shared_count` then gives the number of such sessions,
 `name_shared_with` gives the {{cli.name_shared_fields}} of up to
 {{cli.NAME_SHARED_ROWS}} of them, the first in the service's order, and `name_notice` reads: {{cli.name_shared_notice}}
-It is `unique` when no such session is listed, and `failed` when the list could not
-be read; the rest of the result is unchanged either way. Without a selected client
+It is `unique` when no such session is listed, and `failed` when the list or
+`install-manifest.json` could not be read; the rest of the result is unchanged either way. Without a selected client
 or an installed name, `status` reads no list and reports `not_checked`. Sessions of
 the same client kind and sessions without a known client kind are not reported.
 Which `away` rows the list holds follows the last announcement under a name; see

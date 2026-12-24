@@ -2,6 +2,7 @@
 
 The service and the client installer both use these formats, so each rule is written once here; callers keep their
 own error messages, which belong to their interfaces."""
+import argparse
 import re
 
 DEFAULT_CHANNEL = 'general'
@@ -53,6 +54,15 @@ def is_session_id(value):
 def validate_session_id(session_id):
     if not is_session_id(session_id):
         raise ValueError(f'session_id must use 1..{MAX_SESSION_ID_LENGTH} ASCII letters, digits, . _ : or -')
+
+
+def installation_name(value):
+    """A display name given on the command line of the installer or of a channel command."""
+    try:
+        validate_member_label(value, 'name')
+    except ValueError:
+        raise argparse.ArgumentTypeError(f'name must be nonblank and <={MAX_MEMBER_LABEL_BYTES} UTF-8 bytes') from None
+    return value
 
 
 def validate_sender(sender):

@@ -135,6 +135,12 @@ NAME_SHARED_NOTICE = ('The display name installed for this project and client is
                       + str(NAME_SHARED_ROWS) + ' of them and name_shared_count their number. Sessions that joined '
                       'a topic under the same name can all receive a message addressed to that name. Tell the '
                       'operator. To give this installation its own name, install it again with another --name.')
+INVALID_MANIFEST = ('The installation record of this client root cannot be used. Inspect the reported file. Every project and '
+                    'client of the root shares {manifest}, and one invalid record makes connect, open and close '
+                    'fail for all of them. Find that record; it may belong to another project or client. If its name is not '
+                    'valid, for example blank or too long, repair it with {installer} install --target {root} --url {url} '
+                    '--project <project> --client <client> --name <valid>, or remove it with {installer} uninstall '
+                    '--target {root} --project <project> --client <client>. Otherwise restore {manifest} from a copy.')
 # scripts/build_harness.py writes project.version from pyproject.toml here; only the client archive has it.
 VERSION_MEMBER = 'polyagent_channels/VERSION'
 
@@ -206,7 +212,8 @@ def add_connection_commands(commands):
     connection = commands.add_parser('connect', help=CONNECT_DESCRIPTION)
     connection.add_argument('channel', nargs='?')
     connection.add_argument('--conversation-id')
-    connection.add_argument('--name', help='Announced display name; the receiver restores the installed name on its next cycle')
+    connection.add_argument('--name', type=identity.installation_name,
+                            help='Announced display name; the receiver restores the installed name on its next cycle')
     connection.add_argument('--timeout', type=exchange.positive_seconds, default=exchange.RECEPTION_TIMEOUT,
                             help=f'listening seconds; default %(default)s, maximum {exchange.RECEPTION_TIMEOUT}')
     commands.add_parser('peers', help=PEERS_DESCRIPTION)
@@ -593,19 +600,24 @@ def selected_adapter(options):
 
 def session_name(options):
     """Use the explicit name or the name of this client's deepest installed project."""
-    from polyagent_channels.native_settings import canonical_path
-    from polyagent_channels.setup import installed_project, manifest_data, recorded_bindings
     name = getattr(options, 'name', None)
     if name is not None:
         return name
+    binding = session_binding(options)
+    if binding is None:
+        return None
+    return binding.get('name')
+
+
+def session_binding(options):
+    """The record of the installation this session belongs to, or None. A session without a client belongs to none, so
+    it reads no manifest and a damaged one cannot stop it."""
+    from polyagent_channels.native_settings import canonical_path
+    from polyagent_channels.setup import installed_binding
     adapter = selected_adapter(options)
     if adapter == 'cli':
         return None
-    root = canonical_path(installation_root(options))
-    project = installed_project(root, canonical_path(options.project), adapter)
-    if project is None:
-        return None
-    return recorded_bindings(manifest_data(root), project, adapter)[0].get('name')
+    return installed_binding(canonical_path(installation_root(options)), canonical_path(options.project), adapter)
 
 
 def session_reader(options):
@@ -621,22 +633,28 @@ def live_topic_labels(options):
 
 
 def presence_payload(options, state='connected', ttl_seconds=600, topics=None):
-    """TOPICS are the live topics a caller already chose STATE by; without them they are read here."""
-    adapter = selected_adapter(options)
-    if topics is None:
-        topics = live_topic_labels(options)
-    payload = {'session_id': options.session_id, 'client': adapter, 'state': state, 'ttl_seconds': ttl_seconds,
-               'topics': topics}
+    payload = unnamed_presence(options, state, ttl_seconds, topics)
     name = session_name(options)
     if name is not None:
         payload['name'] = name
     return payload
 
 
-def announce_presence(options, key, state='connected', ttl_seconds=600, timeout=PRESENCE_TIMEOUT_SECONDS, topics=None):
+def unnamed_presence(options, state, ttl_seconds, topics=None):
+    """TOPICS are the live topics a caller already chose STATE by; without them they are read here."""
+    adapter = selected_adapter(options)
+    if topics is None:
+        topics = live_topic_labels(options)
+    return {'session_id': options.session_id, 'client': adapter, 'state': state, 'ttl_seconds': ttl_seconds, 'topics': topics}
+
+
+def announce_presence(options, key, state='connected', ttl_seconds=600, topics=None):
+    post_presence(options, key, presence_payload(options, state, ttl_seconds, topics), PRESENCE_TIMEOUT_SECONDS)
+
+
+def post_presence(options, key, payload, timeout):
     with http_client(timeout=timeout) as client:
-        response = client.post(options.url.rstrip('/') + '/sessions', headers={'Authorization': 'Bearer ' + key},
-                               json=presence_payload(options, state, ttl_seconds, topics))
+        response = client.post(options.url.rstrip('/') + '/sessions', headers={'Authorization': 'Bearer ' + key}, json=payload)
         response.raise_for_status()
 
 
@@ -667,10 +685,12 @@ def ensure_topic(options, key):
 
 def membership_owner(options):
     from polyagent_channels.native_settings import canonical_path
-    from polyagent_channels.setup import installed_project
     root = canonical_path(installation_root(options))
     client = selected_adapter(options)
-    return root, installed_project(root, canonical_path(options.project), client), client
+    binding = session_binding(options)
+    if binding is None:
+        return root, None, client
+    return root, Path(binding['project']), client
 
 
 def remembered_topics(options):
@@ -805,23 +825,56 @@ def installation_root(options):
 
 def binding_diagnostics(options):
     from polyagent_channels.native_settings import canonical_path
-    from polyagent_channels.setup import hook_binding_status, installed_project, native_resume_command
+    from polyagent_channels.setup import (ManifestInvalid, containing_project, installed_manifest, native_resume_command,
+                                          recorded_binding_status, unusable_manifest_status)
     adapter = selected_adapter(options)
     if adapter == 'cli':
         return {}
     root = canonical_path(installation_root(options))
     project = canonical_path(options.project)
+    resume = native_resume_command(adapter, Path.cwd(), options.session_id)
+    try:
+        manifest = installed_manifest(root)
+    except ManifestInvalid:
+        # The project that owns this location is unknown; a command for the location itself could install a second
+        # time below it.
+        return {'reception': 'hook_invalid', 'next_action': invalid_manifest_action(options, root),
+                'hook_binding': unusable_manifest_status(root, project, adapter),
+                'install_command': None, 'uninstall_command': None, 'resume_command': resume}
     # A session in a subdirectory uses the installed ancestor's binding; never suggest a second install below it.
-    project = installed_project(root, project, adapter) or project
-    binding = hook_binding_status(root, project, adapter)
-    install = shlex.join(['python3', str(root / 'harness.pyz'), 'install', '--target', str(root),
-                          '--url', options.url, '--client', adapter, '--project', str(project)])
-    uninstall = shlex.join(['python3', str(root / 'harness.pyz'), 'uninstall', '--target', str(root),
-                            '--project', str(project), '--client', adapter])
-    available = (root / 'harness.pyz').is_file()
-    return {'hook_binding': binding, 'install_command': install if available else None,
-            'uninstall_command': uninstall if available and binding['status'] != 'hook_missing' else None,
-            'resume_command': native_resume_command(adapter, Path.cwd(), options.session_id)}
+    owner = containing_project(manifest, project, adapter) or project
+    binding = recorded_binding_status(root, manifest, owner, adapter)
+    result = {'hook_binding': binding, **installer_commands(options, root, binding), 'resume_command': resume}
+    if binding['status'] == 'installed':
+        return result
+    return {'reception': binding['status'], 'next_action': missing_binding_action(options, result, binding), **result}
+
+
+def installer_commands(options, root, binding):
+    """The install and uninstall commands for the project of BINDING; None for one that cannot be run."""
+    program = root / 'harness.pyz'
+    commands = {'install_command': None, 'uninstall_command': None}
+    if not program.is_file():
+        return commands
+    commands['install_command'] = shlex.join(['python3', str(program), 'install', '--target', str(root), '--url', options.url,
+                                              '--client', binding['client'], '--project', binding['project']])
+    if binding['status'] != 'hook_missing':
+        commands['uninstall_command'] = shlex.join(['python3', str(program), 'uninstall', '--target', str(root),
+                                                    '--project', binding['project'], '--client', binding['client']])
+    return commands
+
+
+def invalid_manifest_action(options, root):
+    """The record to repair is unknown here, so the commands leave its project and client open."""
+    from polyagent_channels.setup import MANIFEST_FILE
+    program = root / 'harness.pyz'
+    installer = shlex.join(['python3', str(program)])
+    download = ''
+    if not program.is_file():
+        installer = 'python3 harness.pyz'
+        download = ' Download the installer following ' + options.url + '/help.'
+    return INVALID_MANIFEST.format(manifest=MANIFEST_FILE, installer=installer, root=shlex.quote(str(root)),
+                                   url=shlex.quote(options.url)) + download
 
 
 def missing_binding_action(options, result, binding):
@@ -874,7 +927,6 @@ def reception_report(options):
               **binding_diagnostics(options)}
     binding = result.get('hook_binding')
     if binding and binding['status'] != 'installed':
-        result.update(reception=binding['status'], next_action=missing_binding_action(options, result, binding))
         return result, session_last_callback(options), None
     if not options.session_id:
         result['next_action'] = 'Select --client in its native session, or provide --session-id.'
@@ -1224,12 +1276,21 @@ def slot_wait(options):
 
 
 def binding_removed(options):
-    """Uninstall removed this receiver's project and client, whether or not other installations keep the root."""
+    """Uninstall removed this receiver's project and client, whether or not other installations keep the root.
+    A manifest that cannot be used shows no removal; the receiver's next cycle fails on it and records the outage.
+    Without --client no record can match, whatever the manifest holds, so it is not read."""
     if not options.config:
         return False
+    if options.client is None:
+        return True
     from polyagent_channels.native_settings import canonical_path
-    from polyagent_channels.setup import installed_project
-    return installed_project(canonical_path(installation_root(options)), canonical_path(options.project), options.client) is None
+    from polyagent_channels.setup import ManifestInvalid, installed_project
+    root = canonical_path(installation_root(options))
+    project = canonical_path(options.project)
+    try:
+        return installed_project(root, project, options.client) is None
+    except ManifestInvalid:
+        return False
 
 
 def live_topic_paths(options):
@@ -1561,7 +1622,7 @@ def outage_cause(options, failure):
                 + str(failure.response.status_code))
     if isinstance(failure, httpx.HTTPError):
         return 'no answer from the channel service at ' + options.url
-    return 'the receiver cannot read its key or state'
+    return 'the receiver cannot read its key, state or installation record'
 
 
 def certificate_not_trusted(failure):
@@ -1700,7 +1761,16 @@ def announce_closed(options):
     """Closing the announcement lets the session or removed installation's name leave peers. Presence is advisory:
     no key or an unreachable service must neither block removal nor change the exit status."""
     with contextlib.suppress(httpx.HTTPError, ValueError, OSError):
-        announce_presence(options, read_secret(options.key_file), 'closed', CLOSED_LEASE_SECONDS, timeout=CLOSED_TIMEOUT_SECONDS)
+        post_presence(options, read_secret(options.key_file), closed_presence(options), CLOSED_TIMEOUT_SECONDS)
+
+
+def closed_presence(options):
+    """The service closes by session ID, so omit the name if the manifest cannot be read or validated."""
+    from polyagent_channels.setup import ManifestInvalid
+    try:
+        return presence_payload(options, 'closed', CLOSED_LEASE_SECONDS)
+    except ManifestInvalid:
+        return unnamed_presence(options, 'closed', CLOSED_LEASE_SECONDS)
 
 
 def open_exchange_command(options, target):
@@ -1737,11 +1807,23 @@ def require_closable(options, target):
 
 def close_topic(options, target):
     """Close a topic that require_closable accepted; another process may have closed or reopened it since."""
-    path = exchange.owned_state(options.state_dir, options.session_id, target)
+    owner = membership_owner(options)
+    with membership.locked(owner[0], owner[1]):
+        remove_closed_topic(options, owner, target)
+
+
+def remove_closed_topic(options, owner, target):
     label = identity.topic_label(target['channel'], target['conversation_id'])
-    if path is not None:
-        exchange.close_state(path, target)
-    membership.forget(*membership_owner(options), label)
+    with membership_rollback(owner[0]) as saved, closing_state(options, target):
+        saved[:] = membership.save_forgotten(*owner, label)
+
+
+def closing_state(options, target):
+    """The session's topic file, locked until it is removed; a topic only the project remembers has none to lock."""
+    path = exchange.owned_state(options.state_dir, options.session_id, target)
+    if path is None:
+        return contextlib.nullcontext()
+    return exchange.locked_close_state(path, target)
 
 
 async def run_exchange(options, key):
@@ -1970,15 +2052,18 @@ def client_status(options, key):
 
 def name_check(options):
     """Report sessions of another client kind that the service lists under this installation's display name.
-    A failed lookup is reported as such and leaves the rest of status unchanged."""
+    A failed lookup of the name or of the sessions is reported as such and leaves the rest of status unchanged."""
+    try:
+        return installed_name_check(options)
+    except NAME_CHECK_ERRORS:
+        return {'name_check': 'failed'}
+
+
+def installed_name_check(options):
     name = session_name(options)
     if name is None:
         return {'name_check': 'not_checked'}
-    try:
-        rows = listed_sessions(options)
-    except NAME_CHECK_ERRORS:
-        return {'name_check': 'failed'}
-    return shared_name_report(name_sharers(options, name, rows))
+    return shared_name_report(name_sharers(options, name, listed_sessions(options)))
 
 
 def listed_sessions(options):
@@ -2297,9 +2382,14 @@ def print_session_context(options):
 
 
 def context_name(options):
-    """The display name of the installation that applies to the hook's project, which Claude Code names."""
+    """The display name of the installation that applies to the hook's project, which Claude Code names.
+    A manifest that cannot be used gives no name; the channel tools the context names report it."""
+    from polyagent_channels.setup import ManifestInvalid
     options.project = Path(os.environ.get('CLAUDE_PROJECT_DIR') or options.project)
-    return session_name(options)
+    try:
+        return session_name(options)
+    except ManifestInvalid:
+        return None
 
 
 def run_long_lived(options):

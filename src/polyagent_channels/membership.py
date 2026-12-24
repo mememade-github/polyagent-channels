@@ -28,7 +28,7 @@ def read_memberships(root):
         document = json.loads(path.read_text(encoding='utf-8'))
         validate_memberships(document)
         return document
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, RecursionError):
         raise ValueError('session_membership_invalid') from None
 
 
@@ -87,9 +87,23 @@ def save_added(root, project, client, label):
         return False, None
     document = read_memberships(root)
     labels = project_topics(document, project, client)
-    updated = added_topic(labels, label)
+    document.setdefault(str(project), {})[client] = added_topic(labels, label)
+    return replace_memberships(root, document)
+
+
+def save_forgotten(root, project, client, label):
+    """Persist the topics without LABEL while the caller holds membership.locked(root, project); return
+    (saved, previous_bytes)."""
+    if project is None:
+        return False, None
+    document = read_memberships(root)
+    labels = project_topics(document, project, client)
+    document.setdefault(str(project), {})[client] = [topic for topic in labels if topic != label]
+    return replace_memberships(root, document)
+
+
+def replace_memberships(root, document):
     snapshot = read_snapshot(root / 'joined-topics.json')
-    document.setdefault(str(project), {})[client] = updated
     save_topics(root, document)
     return True, snapshot
 
@@ -109,13 +123,8 @@ def added_topic(labels, label):
 
 
 def forget(root, project, client, label):
-    if project is None:
-        return
     with locked(root, project):
-        document = read_memberships(root)
-        labels = project_topics(document, project, client)
-        document.setdefault(str(project), {})[client] = [topic for topic in labels if topic != label]
-        save_topics(root, document)
+        save_forgotten(root, project, client, label)
 
 
 def save_topics(root, document):

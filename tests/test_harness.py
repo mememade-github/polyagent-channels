@@ -1554,6 +1554,130 @@ def test_installed_project_finds_the_deepest_containing_installation(artifact, t
             installed_project(root, tmp_path, 'codex'), installed_project(root, inner, 'claude')) == (inner, outer, None, None)
 
 
+SOUND_RECORD = {'client': 'codex', 'project': '/project'}
+
+
+@pytest.mark.parametrize('content', [
+    '', '{', '[]', 'null', pytest.param('[' * 200000, id='nested too deep'), '{"version": 1, "files": {}}', '{"version": 2, "files": {}, "hooks": []}',
+    *(json.dumps({'version': 1, 'files': {}, 'hooks': [SOUND_RECORD, record]}) for record in (
+        None, 'codex', {}, {'client': 'codex'}, {'project': '/project'}, {**SOUND_RECORD, 'client': 'unknown'},
+        {**SOUND_RECORD, 'client': []}, {**SOUND_RECORD, 'project': 1}, {**SOUND_RECORD, 'project': 'project'},
+        {**SOUND_RECORD, 'name': 1}, {**SOUND_RECORD, 'name': None}, {**SOUND_RECORD, 'name': ' '},
+        {**SOUND_RECORD, 'name': 'é' * 128 + 'n'}))])
+def test_installed_project_fails_on_a_manifest_that_cannot_be_used(tmp_path, content):
+    (tmp_path / 'install-manifest.json').write_text(content)
+    with pytest.raises(ValueError, match='^session_manifest_invalid$'):
+        installed_project(tmp_path, Path('/project'), 'codex')
+
+
+@pytest.mark.parametrize('naming', [{}, {'name': 'é' * 128}], ids=['without a name', 'longest name'])
+def test_installed_project_accepts_a_record_without_a_name_and_the_longest_name(tmp_path, naming):
+    manifest = {'version': 1, 'files': {}, 'hooks': [{**SOUND_RECORD, **naming}]}
+    (tmp_path / 'install-manifest.json').write_text(json.dumps(manifest))
+    assert installed_project(tmp_path, Path('/project'), 'codex') == Path('/project')
+
+
+def test_binding_status_reports_a_manifest_that_cannot_be_used(tmp_path):
+    manifest = tmp_path / 'install-manifest.json'
+    manifest.write_text('{')
+    status = hook_binding_status(tmp_path, tmp_path / 'project', 'codex')
+    assert (status['status'], status['reason'], status['project'], status['path']) == (
+        'hook_invalid', 'binding_unreadable_or_invalid', str(tmp_path / 'project'), str(manifest))
+
+
+INVALID_NAMES = pytest.mark.parametrize('name', [' ', 'é' * 128 + 'n', None], ids=['blank', '257 bytes', 'null'])
+
+
+def record_name(root, name):
+    """Put NAME into the first installation record, as no installer of the product does."""
+    path = root / 'install-manifest.json'
+    manifest = json.loads(path.read_text())
+    manifest['hooks'][0]['name'] = name
+    path.write_text(json.dumps(manifest))
+
+
+def recorded_names(root):
+    return [record.get('name') for record in json.loads((root / 'install-manifest.json').read_text())['hooks']]
+
+
+@pytest.mark.parametrize('action', ['install', 'plan'])
+@pytest.mark.parametrize('wrapper', ['kept', 'missing'])
+@INVALID_NAMES
+def test_install_without_a_name_refuses_to_keep_an_invalid_recorded_name(artifact, tmp_path, name, wrapper, action):
+    """With the wrapper kept, only the name tells this installation from an unchanged one."""
+    root = tmp_path / 'root'
+    invoke(artifact, 'install', *args(tmp_path, 'codex'), '--name', 'saved name', cwd=tmp_path)
+    record_name(root, name)
+    if wrapper == 'missing':
+        (root / 'bin/channels').unlink()
+    before = tree_snapshot(root, tmp_path / '.codex')
+    refused = invoke(artifact, action, *args(tmp_path, 'codex'), cwd=tmp_path)
+    assert (refused.returncode, refused.stdout, refused.stderr, tree_snapshot(root, tmp_path / '.codex')) == (
+        1, '', f'channel setup failed: The name recorded for this project and client in {root}/install-manifest.json is not '
+        'valid. Install again with a valid --name, uninstall this project and client, or restore that file from a backup\n',
+        before)
+
+
+@pytest.fixture
+def announced_names(monkeypatch):
+    """The names a synthetic service receives with announcements; it answers what connect and close ask."""
+    names = []
+    def answer(request):
+        if request.method == 'POST':
+            names.append(json.loads(request.content)['name'])
+        return httpx.Response(200, json={'status': 'ready', 'cursor': '1-0', 'time_ms': 1000, 'sessions': []})
+    transport, synchronous, asynchronous = httpx.MockTransport(answer), httpx.Client, httpx.AsyncClient
+    monkeypatch.setattr(cli.httpx, 'Client', lambda **settings: synchronous(transport=transport, **settings))
+    monkeypatch.setattr(cli.httpx, 'AsyncClient', lambda **settings: asynchronous(transport=transport, **settings))
+    return names
+
+
+def topics_after(root, project, command, channel):
+    """Run a channel command of the project's Codex session; return the topics the project then remembers."""
+    from polyagent_channels.client_config import apply_config
+    arguments = ['--config', str(root / 'config.json'), '--client', 'codex', '--session-id', 's1', '--project', str(project),
+                 command, channel]
+    selected = cli.command_parser().parse_args(arguments)
+    apply_config(selected, arguments)
+    cli.run(selected)
+    return membership.topics(root, project, 'codex')
+
+
+@INVALID_NAMES
+def test_install_with_a_name_repairs_an_invalid_recorded_name(artifact, tmp_path, announced_names, name):
+    root, key = tmp_path / 'root', tmp_path / 'private/key'
+    key.parent.mkdir(mode=0o700)
+    key.write_text('synthetic-key\n')
+    key.chmod(0o600)
+    invoke(artifact, 'install', *args(tmp_path, 'codex'), '--name', 'saved name', '--key-file', key, cwd=tmp_path)
+    record_name(root, name)
+    repaired = invoke(artifact, 'install', *args(tmp_path, 'codex'), '--name', 'new name', cwd=tmp_path)
+    joined = topics_after(root, tmp_path, 'connect', 'review')
+    left = topics_after(root, tmp_path, 'close', 'review')
+    assert (repaired.returncode, recorded_names(root), joined, left, announced_names) == (
+        0, ['new name'], ['general/main', 'review/main'], ['general/main'], ['new name', 'new name'])
+
+
+@INVALID_NAMES
+def test_uninstall_removes_an_installation_with_an_invalid_recorded_name(artifact, tmp_path, name):
+    root, project = tmp_path / 'root', project_directory(tmp_path / 'project')
+    invoke(artifact, 'install', *args(tmp_path, 'codex', project), '--name', 'saved name', cwd=tmp_path)
+    record_name(root, name)
+    removed = invoke(artifact, 'uninstall', '--target', root, '--project', project, '--client', 'codex', cwd=tmp_path)
+    assert (removed.returncode, list(project.iterdir()), root.exists()) == (0, [], False)
+
+
+def test_a_manifest_removed_while_it_is_read_names_no_installation(tmp_path, monkeypatch):
+    manifest = tmp_path / 'install-manifest.json'
+    manifest.write_text(json.dumps({'version': 1, 'files': {}, 'hooks': [SOUND_RECORD]}))
+    read_text = Path.read_text
+    def read_after_removal(path, *arguments, **settings):
+        path.unlink()
+        return read_text(path, *arguments, **settings)
+    monkeypatch.setattr(Path, 'read_text', read_after_removal)
+    assert installed_project(tmp_path, Path('/project'), 'codex') is None
+
+
 @pytest.mark.parametrize('client', ['claude', 'codex'])
 def test_install_and_reinstall_emit_current_native_resume_command(artifact, tmp_path, monkeypatch, client):
     project = project_directory(tmp_path / "project 'quoted' $(false)")
@@ -2667,6 +2791,83 @@ def status_report(root, project, client, session_id='s1'):
     parsed = cli.command_parser().parse_args(arguments)
     apply_config(parsed, arguments)
     return cli.reception_status(parsed)
+
+
+@pytest.mark.parametrize('action, names', [('install', ['one', 'repaired']), ('uninstall', ['one'])])
+@pytest.mark.parametrize('location', ['one', 'one/nested'])
+@pytest.mark.parametrize('name', [' ', 'é' * 128 + 'n'], ids=['blank', '257 bytes'])
+def test_status_leads_from_a_sound_project_to_the_invalid_record_of_another_one(artifact, tmp_path, name, location, action, names):
+    """The commands status prints are run as printed, with only their placeholders filled in."""
+    root, one, two = tmp_path / 'client root', project_directory(tmp_path / 'one'), project_directory(tmp_path / 'two')
+    selected = project_directory(tmp_path / location)
+    for project in (two, one):
+        invoke(artifact, 'install', *args(tmp_path, 'codex', project), '--target', root, '--name', project.name, cwd=tmp_path)
+    record_name(root, name)
+    damaged = status_report(root, selected, 'codex')
+    guidance = damaged['next_action']
+    printed = re.findall('python3 .*?--client <client>(?: --name <valid>)?', guidance)
+    chosen = dict(zip(('install', 'uninstall'), printed, strict=True))[action]
+    command = chosen.replace('<project>', shlex.quote(str(two))).replace('<client>', 'codex').replace('<valid>', 'repaired')
+    done = subprocess.run(['sh', '-c', command], cwd=selected, capture_output=True, text=True, timeout=30)
+    repaired = status_report(root, selected, 'codex')
+    assert (damaged['hook_binding']['path'], 'Inspect the reported file.' in guidance, 'explicit installer' in guidance,
+            str(one) in guidance, done.returncode, sorted(recorded_names(root)), repaired['hook_binding']['status'],
+            commanded_projects(damaged), commanded_projects(repaired)) == (
+        str(root / 'install-manifest.json'), True, False, False, 0, names, 'installed', [None, None], [str(one)] * 2)
+
+
+def commanded_projects(status):
+    """The --project of status's install and uninstall commands, or None for a command that is null."""
+    return [status[key] and argument_after(shlex.split(status[key]), '--project')
+            for key in ('install_command', 'uninstall_command')]
+
+
+def argument_after(command, option):
+    return command[command.index(option) + 1]
+
+
+@pytest.mark.parametrize('location', ['one', 'one/nested'])
+def test_status_beside_an_invalid_record_without_the_installer_says_how_to_get_it(artifact, tmp_path, location):
+    root, one = tmp_path / 'root', project_directory(tmp_path / 'one')
+    selected = project_directory(tmp_path / location)
+    invoke(artifact, 'install', *args(tmp_path, 'codex', one), cwd=tmp_path)
+    record_name(root, ' ')
+    (root / 'harness.pyz').unlink()
+    status = status_report(root, selected, 'codex')
+    guidance = status['next_action']
+    assert (commanded_projects(status), status['hook_binding']['path'], str(root / 'harness.pyz') in guidance,
+            f'python3 harness.pyz install --target {root} ' in guidance, guidance.endswith('/help.')) == (
+        [None, None], str(root / 'install-manifest.json'), False, True, True)
+
+
+def test_status_judges_a_manifest_repaired_while_it_answers_by_one_reading(artifact, tmp_path, monkeypatch):
+    """The first reading finds the manifest unusable; a second one would find it sound and the subdirectory uninstalled."""
+    root, one = tmp_path / 'root', project_directory(tmp_path / 'one')
+    nested = project_directory(tmp_path / 'one/nested')
+    invoke(artifact, 'install', *args(tmp_path, 'codex', one), cwd=tmp_path)
+    manifest = root / 'install-manifest.json'
+    sound = manifest.read_bytes()
+    record_name(root, ' ')
+    read = setup.manifest_data
+    def read_before_the_repair(path):
+        content = read(path)
+        manifest.write_bytes(sound)
+        return content
+    monkeypatch.setattr(setup, 'manifest_data', read_before_the_repair)
+    during, after = (status_report(root, nested, 'codex') for _ in range(2))
+    assert (during['reception'], during['hook_binding']['path'], commanded_projects(during),
+            after['hook_binding']['status'], commanded_projects(after)) == (
+        'hook_invalid', str(manifest), [None, None], 'installed', [str(one)] * 2)
+
+
+def test_reading_a_channel_command_line_does_not_load_the_installer():
+    """Importing cli loads setup through membership, so the module is forgotten before the parser is built."""
+    program = ('import sys\nfrom polyagent_channels import cli\n'
+               "del sys.modules['polyagent_channels.setup']\n"
+               "cli.command_parser().parse_args(['connect', 'build', '--name', 'reader'])\n"
+               "print('polyagent_channels.setup' in sys.modules)")
+    done = subprocess.run([sys.executable, '-c', program], capture_output=True, text=True, timeout=30)
+    assert (done.returncode, done.stdout) == (0, 'False\n')
 
 
 @pytest.mark.parametrize('client', ['claude', 'codex', 'agy'])

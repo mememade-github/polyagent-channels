@@ -28,7 +28,8 @@ def test_uninstalled_session_remembers_nothing(tmp_path):
     assert (membership.topics(tmp_path, None, 'cli'), list(tmp_path.iterdir())) == (None, [])
 
 
-@pytest.mark.parametrize('content', ['broken', '[]', '{"project": []}', '{"project": {"codex": ["bad"]}}'])
+@pytest.mark.parametrize('content', ['broken', '[]', '{"project": []}', '{"project": {"codex": ["bad"]}}',
+                                     pytest.param('[' * 200000, id='nested too deep')])
 def test_invalid_membership_fails_explicitly(tmp_path, content):
     (tmp_path / 'joined-topics.json').write_text(content)
     with pytest.raises(ValueError, match='session_membership_invalid'):

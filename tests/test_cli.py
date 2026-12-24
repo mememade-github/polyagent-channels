@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import datetime
+import fcntl
 import io
 import ipaddress
 import itertools
@@ -1237,19 +1238,51 @@ def test_missing_binding_points_to_installation_and_changes_nothing(connection_c
             and manifest_path.read_bytes() == before)
 
 
-@pytest.mark.parametrize('damage', ['command', 'json_manifest', 'wrapper'])
+def unrelated_command(session):
+    session.binding.write_text('[mcp_servers.channels]\ncommand = "unrelated-command"\n')
+
+
+def damaged_manifest(session):
+    (session.root / 'install-manifest.json').write_text('{')
+
+
+def unrelated_wrapper(session):
+    (session.root / 'bin/channels').write_text('#!/bin/sh\nexit 0\n')
+
+
+@pytest.mark.parametrize('damage', [unrelated_command, damaged_manifest, unrelated_wrapper])
 def test_invalid_binding_is_distinct_from_an_unobserved_receiver(connection_client, damage):
     session = connection_client
-    if damage == 'command':
-        session.binding.write_text('[mcp_servers.channels]\ncommand = "unrelated-command"\n')
-    if damage == 'json_manifest':
-        (session.root / 'install-manifest.json').write_text('{')
-    if damage == 'wrapper':
-        (session.root / 'bin/channels').write_text('#!/bin/sh\nexit 0\n')
+    damage(session)
     before = session.binding.read_bytes()
     result = session.invoke('status')
     assert (result['reception'] == 'hook_invalid' and 'Inspect the reported file' in result['next_action']
             and session.binding.read_bytes() == before)
+
+
+@pytest.mark.parametrize('damage', [unrelated_command, unrelated_wrapper])
+def test_an_invalid_binding_of_a_sound_manifest_keeps_the_removal_command_of_its_project(connection_client, damage):
+    session = connection_client
+    damage(session)
+    subdirectory = session.root / 'nested'
+    subdirectory.mkdir()
+    found = cli.binding_diagnostics(options('--config', str(session.root / 'config.json'), '--client', 'codex',
+                                            '--session-id', 'native-self', '--project', str(subdirectory), 'status'))
+    assert (found['reception'], shlex.split(found['uninstall_command'])[2:]) == (
+        'hook_invalid', ['uninstall', '--target', str(session.root), '--project', str(session.root), '--client', 'codex'])
+
+
+def test_diagnosing_a_sound_installation_reads_its_manifest_once(connection_client, monkeypatch):
+    session = connection_client
+    selected = options('--config', str(session.root / 'config.json'), '--client', 'codex', '--session-id', 'native-self', 'status')
+    read_text = Path.read_text
+    reads = []
+    def recorded_read(path, *arguments, **settings):
+        reads.append(path.name)
+        return read_text(path, *arguments, **settings)
+    monkeypatch.setattr(Path, 'read_text', recorded_read)
+    found = cli.binding_diagnostics(selected)
+    assert (found['hook_binding']['status'], reads.count('install-manifest.json')) == ('installed', 1)
 
 
 def test_binding_inspection_accepts_unrelated_settings(connection_client):
@@ -2290,10 +2323,13 @@ def run_with_refused_announcement(session, monkeypatch, capsys, *arguments):
 
 
 def run_failing(session, monkeypatch, capsys, client, *arguments):
-    """Run a command that fails as a process does; return its exit status and what it says."""
+    """Run a client's command that fails as a process does; return its exit status and what it says."""
+    return run_failing_process(session, monkeypatch, capsys, '--client', client, '--session-id', 'native-self', *arguments)
+
+
+def run_failing_process(session, monkeypatch, capsys, *arguments):
     config = session.config
-    monkeypatch.setattr('sys.argv', ['channels', '--config', config, '--client', client,
-                                     '--session-id', 'native-self', *arguments])
+    monkeypatch.setattr('sys.argv', ['channels', '--config', config, *arguments])
     with pytest.raises(SystemExit) as raised:
         cli.main()
     exited = raised.value
@@ -2421,6 +2457,12 @@ def deliver_unconfirmed(session, channel):
     record_delivery(path, '2-0', ['2-0'])
 
 
+def file_mark(path):
+    """What a write or a replacement of PATH changes, also while its content cannot be read."""
+    details = path.stat()
+    return details.st_ino, details.st_mtime_ns, details.st_size
+
+
 def local_state(session):
     """Every topic file of the session, with its position and unconfirmed messages, and the project's topics."""
     paths = [*session.folder.glob('topic-*.json'), session.root / 'joined-topics.json']
@@ -2467,16 +2509,18 @@ def test_close_refuses_a_missing_or_unconfirmed_topic_before_it_reads_the_recept
 
 def test_close_refuses_work_delivered_after_its_first_check(joined_session, monkeypatch):
     session = joined_session('claude')
-    close_state = exchange.close_state
-    def deliver_then_close(path, target):
+    joined_topics = session.root / 'joined-topics.json'
+    before = file_mark(joined_topics)
+    close_topic = cli.close_topic
+    def deliver_then_close(selected, target):
         deliver_unconfirmed(session, 'review')
-        close_state(path, target)
-    monkeypatch.setattr(exchange, 'close_state', deliver_then_close)
+        close_topic(selected, target)
+    monkeypatch.setattr(cli, 'close_topic', deliver_then_close)
     with pytest.raises(ValueError, match='session_pending_ack_required'):
         session.invoke('claude', 'close', 'review')
     unconfirmed = ('1-0', '2-0', ['2-0'])
-    assert (saved_topics(session), session.presence) == (
-        ([('general', *unconfirmed), ('review', *unconfirmed)], ['general/main', 'review/main']), [])
+    assert (saved_topics(session), file_mark(joined_topics), session.presence) == (
+        ([('general', *unconfirmed), ('review', *unconfirmed)], ['general/main', 'review/main']), before, [])
 
 
 def test_closing_a_topic_only_the_project_remembers_keeps_the_session_active(joined_session):
@@ -2549,15 +2593,427 @@ def test_a_topic_joined_while_the_last_one_closes_is_announced_as_connected(join
     session = joined_session('claude')
     session.invoke('claude', 'close', 'review')
     session.invoke('claude', 'ack', 'general', '--message-id', '2-0')
-    close_state = exchange.close_state
+    close_topic = cli.close_topic
     build = session.select('claude', 'connect', 'build')
-    def close_then_join(path, target):
-        close_state(path, target)
+    def close_then_join(selected, target):
+        close_topic(selected, target)
         cli.connect_topics(build, 'synthetic-connection-key')
-    monkeypatch.setattr(exchange, 'close_state', close_then_join)
+    monkeypatch.setattr(cli, 'close_topic', close_then_join)
     damage(session)
     session.invoke('claude', 'close', 'general')
     assert announced(session) == (*CONNECTED_FOR_CLOSE, ['build/main'])
+
+
+def test_a_topic_joined_after_the_last_close_read_the_topics_is_not_announced_as_closed(joined_session, monkeypatch):
+    session = joined_session('claude')
+    session.invoke('claude', 'close', 'review')
+    session.invoke('claude', 'ack', 'general', '--message-id', '2-0')
+    presence_after_close = cli.presence_after_close
+    build = session.select('claude', 'connect', 'build')
+    def join_then_decide(topics, listening):
+        cli.connect_topics(build, 'synthetic-connection-key')
+        return presence_after_close(topics, listening)
+    monkeypatch.setattr(cli, 'presence_after_close', join_then_decide)
+    session.invoke('claude', 'close', 'general')
+    assert announced(session) == ('closed', cli.CLOSED_LEASE_SECONDS, [])
+
+
+def test_a_topic_joined_while_the_close_waits_for_the_project_is_closed_too(joined_session, monkeypatch):
+    session = joined_session('claude')
+    remember_topic(session.root, session.root, 'claude', 'build/main')
+    build = session.select('claude', 'connect', 'build')
+    close_topic, locked = cli.close_topic, membership.locked
+    @contextlib.contextmanager
+    def join_before_the_lock(*owner):
+        monkeypatch.setattr(membership, 'locked', locked)
+        cli.connect_topics(build, 'synthetic-connection-key')
+        with locked(*owner):
+            yield
+    def close_behind_a_join(selected, target):
+        monkeypatch.setattr(membership, 'locked', join_before_the_lock)
+        close_topic(selected, target)
+    monkeypatch.setattr(cli, 'close_topic', close_behind_a_join)
+    session.invoke('claude', 'close', 'build')
+    assert topic_names(session) == (['general', 'review'], ['general/main', 'review/main'])
+
+
+def topic_names(session):
+    """The channels the session holds a topic file for, and the topics its project remembers."""
+    subscriptions, topics = saved_topics(session)
+    return [channel for channel, *_ in subscriptions], topics
+
+
+@contextlib.contextmanager
+def content_replaced(path, content):
+    sound = path.read_bytes()
+    path.write_bytes(content)
+    yield
+    path.write_bytes(sound)
+
+
+@contextlib.contextmanager
+def mode_changed(path, mode):
+    sound = path.stat().st_mode
+    path.chmod(mode)
+    try:
+        yield
+    finally:
+        path.chmod(sound)
+
+
+def corrupt_topics(session):
+    return content_replaced(session.root / 'joined-topics.json', b'{')
+
+
+def unreadable_topics(session):
+    return mode_changed(session.root / 'joined-topics.json', 0)
+
+
+def root_refusing_the_lock(session):
+    (session.root / 'joined-topics.lock').unlink()
+    return mode_changed(session.root, 0o500)
+
+
+def root_refusing_the_write(session):
+    return mode_changed(session.root, 0o500)
+
+
+def corrupt_manifest(session):
+    return content_replaced(session.root / 'install-manifest.json', b'{')
+
+
+def unreadable_manifest(session):
+    return mode_changed(session.root / 'install-manifest.json', 0)
+
+
+def malformed_record(session):
+    """A record of another installation whose client is none that the product knows."""
+    path = session.root / 'install-manifest.json'
+    manifest = json.loads(path.read_bytes())
+    records = [*manifest['hooks'], {**manifest['hooks'][0], 'client': 'unknown'}]
+    return content_replaced(path, json.dumps({**manifest, 'hooks': records}).encode())
+
+
+def blank_name(session):
+    return installation_renamed(session, ' ')
+
+
+def long_name(session):
+    """257 bytes of UTF-8 in 129 characters."""
+    return installation_renamed(session, 'é' * 128 + 'n')
+
+
+def installation_renamed(session, name):
+    path = session.root / 'install-manifest.json'
+    manifest = json.loads(path.read_bytes())
+    manifest['hooks'][0]['name'] = name
+    return content_replaced(path, json.dumps(manifest).encode())
+
+
+TOPICS_INVALID = 'channel client failed: session_membership_invalid\n'
+MANIFEST_INVALID = 'channel client failed: session_manifest_invalid\n'
+ROOT_REFUSES = 'channel client failed: check key permissions, input, state and service\n'
+DAMAGED_MANIFESTS = (corrupt_manifest, unreadable_manifest, malformed_record, blank_name, long_name)
+MANIFEST_DAMAGES = pytest.mark.parametrize('damage', DAMAGED_MANIFESTS)
+
+
+def root_marks(session):
+    """Every topic file of the session and the root's records of topics and installations."""
+    root = session.root
+    paths = [*session.folder.glob('topic-*.json'), root / 'joined-topics.json', root / 'install-manifest.json']
+    return {path.name: file_mark(path) for path in paths}
+
+
+@pytest.mark.parametrize('command, channel, names', [
+    ('close', 'review', ['general']), ('connect', 'build', ['build', 'general', 'review']),
+    ('open', 'build', ['build', 'general', 'review'])])
+@pytest.mark.parametrize('damage, message', [
+    (corrupt_topics, TOPICS_INVALID), (unreadable_topics, TOPICS_INVALID),
+    (root_refusing_the_lock, ROOT_REFUSES), (root_refusing_the_write, ROOT_REFUSES),
+    *((damage, MANIFEST_INVALID) for damage in DAMAGED_MANIFESTS)])
+def test_a_client_root_that_cannot_be_used_changes_nothing_and_the_command_can_be_repeated(
+        joined_session, monkeypatch, capsys, command, channel, names, damage, message):
+    session = joined_session('claude')
+    with damage(session):
+        before = root_marks(session)
+        failure = run_failing(session, monkeypatch, capsys, 'claude', command, channel)
+        after = root_marks(session)
+    session.invoke('claude', command, channel)
+    posted = [request_line(request) for request in session.requests if request.method == 'POST']
+    announcements = {'close': 1, 'connect': 1, 'open': 0}[command]
+    assert (failure, after, topic_names(session), posted) == (
+        (1, message), before, (names, [name + '/main' for name in names]), [('POST', '/sessions')] * announcements)
+
+
+def test_a_blank_name_of_another_installation_fails_the_commands_of_this_project_too(joined_session, monkeypatch, capsys):
+    session = joined_session('claude')
+    path = session.root / 'install-manifest.json'
+    manifest = json.loads(path.read_bytes())
+    manifest['hooks'].append({**manifest['hooks'][0], 'project': '/another/project', 'name': ' '})
+    path.write_text(json.dumps(manifest))
+    before = root_marks(session)
+    failures = [run_failing(session, monkeypatch, capsys, 'claude', *arguments)
+                for arguments in (('close', 'review'), ('connect', 'build'), ('open', 'build'))]
+    assert (failures, root_marks(session), session.presence) == ([(1, MANIFEST_INVALID)] * 3, before, [])
+
+
+@pytest.mark.parametrize('name', ['', ' \t', 'é' * 128 + 'n'], ids=['empty', 'blank', '257 bytes'])
+def test_connect_refuses_an_invalid_name_before_it_changes_anything(joined_session, monkeypatch, capsys, name):
+    session = joined_session('claude')
+    before = root_marks(session)
+    code, error = run_failing(session, monkeypatch, capsys, 'claude', 'connect', 'build', '--name', name)
+    after = root_marks(session)
+    refused = len(session.requests)
+    session.invoke('claude', 'connect', 'build', '--name', 'é' * 128)
+    assert (code, error.splitlines()[-1], after, refused, [row['name'] for row in session.presence], topic_names(session)[0]) == (
+        2, 'channels connect: error: argument --name: name must be nonblank and <=256 UTF-8 bytes', before, 0,
+        ['é' * 128], ['build', 'general', 'review'])
+
+
+def test_a_close_holds_the_project_and_the_topic_from_the_membership_write_to_the_removal(joined_session, monkeypatch):
+    session = joined_session('claude')
+    review = exchange.owned_state(session.directory, 'native-self', {'channel': 'review', 'conversation_id': 'main'})
+    locks = [session.root / 'joined-topics.lock', review.with_suffix('.lock')]
+    steps = []
+    write, unlink = membership.atomic_write, Path.unlink
+    def observed_write(path, *arguments, **settings):
+        steps.append(('write', path.name, [exchange.probe_lock(lock) for lock in locks]))
+        write(path, *arguments, **settings)
+    def observed_unlink(path, **settings):
+        if path == review:
+            steps.append(('remove', path.name, [exchange.probe_lock(lock) for lock in locks]))
+        unlink(path, **settings)
+    monkeypatch.setattr(membership, 'atomic_write', observed_write)
+    monkeypatch.setattr(Path, 'unlink', observed_unlink)
+    session.invoke('claude', 'close', 'review')
+    held = ['held', 'held']
+    assert steps == [('write', 'joined-topics.json', held), ('remove', review.name, held)]
+
+
+@pytest.mark.parametrize('remembered', [True, False])
+def test_a_close_that_cannot_remove_the_topic_file_restores_the_joined_topics(joined_session, monkeypatch, capsys,
+                                                                             remembered):
+    session = joined_session('claude')
+    joined_topics = session.root / 'joined-topics.json'
+    if not remembered:
+        joined_topics.unlink()
+    before = joined_snapshot(session.root)
+    with mode_changed(session.folder, 0o500):
+        code, _ = run_failing(session, monkeypatch, capsys, 'claude', 'close', 'review')
+    after = joined_snapshot(session.root)
+    session.invoke('claude', 'close', 'review')
+    assert (code, after, topic_names(session), len(session.presence)) == (1, before, (['general'], ['general/main']), 1)
+
+
+def test_a_close_whose_restore_fails_raises_that_failure(joined_session, monkeypatch):
+    session = joined_session('claude')
+    write = membership.atomic_write
+    refusal = OSError('synthetic restore failure')
+    writes = iter([write, Mock(side_effect=refusal)])
+    monkeypatch.setattr(membership, 'atomic_write', lambda *arguments, **settings: next(writes)(*arguments, **settings))
+    with mode_changed(session.folder, 0o500), pytest.raises(OSError) as raised:
+        session.invoke('claude', 'close', 'review')
+    assert (raised.value, type(refusal.__context__), session.presence) == (refusal, PermissionError, [])
+
+
+def lock_refused(path):
+    """Whether another descriptor of PATH is refused its exclusive lock."""
+    with path.open() as other:
+        try:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+def test_a_close_restores_the_joined_topics_while_it_holds_the_project(joined_session, monkeypatch):
+    session = joined_session('claude')
+    lock = session.root / 'joined-topics.lock'
+    restore = membership.restore_memberships
+    during = []
+    def observed_restore(*arguments):
+        during.append(lock_refused(lock))
+        restore(*arguments)
+    monkeypatch.setattr(membership, 'restore_memberships', observed_restore)
+    with mode_changed(session.folder, 0o500), pytest.raises(PermissionError):
+        session.invoke('claude', 'close', 'review')
+    assert (during, lock_refused(lock)) == ([True], False)
+
+
+UNUSABLE_RECORDS = pytest.mark.parametrize('damage', [corrupt_manifest, blank_name])
+
+
+@UNUSABLE_RECORDS
+def test_a_session_without_a_client_works_beside_a_manifest_that_cannot_be_used(joined_session, capsys, damage):
+    session = joined_session('claude')
+    records = [session.root / 'joined-topics.json', session.root / 'install-manifest.json']
+    with damage(session):
+        before = [file_mark(path) for path in records]
+        for command in (('connect', 'build', '--name', 'Research'), ('open', 'lab'), ('close', 'build'),
+                        ('publish', 'general', '--text', 'work'), ('receive', 'general', '--timeout', '0'), ('status',)):
+            capsys.readouterr()
+            cli.run(options('--config', session.config, '--session-id', 'operator', *command))
+        after = [file_mark(path) for path in records]
+    status = json.loads(capsys.readouterr().out)
+    assert (after, [row['topics'] for row in session.presence], 'hook_binding' in status, status['name_check']) == (
+        before, [['build/main'], ['lab/main']], False, 'not_checked')
+
+
+@pytest.mark.parametrize('command', [
+    ('connect', 'build'), ('connect', 'build', '--name', 'Research'), ('open', 'build'), ('close', 'review'),
+    ('publish', '--text', 'work'), ('receive', 'review', '--timeout', '0')], ids=' '.join)
+@UNUSABLE_RECORDS
+def test_a_native_session_id_selects_the_client_whose_manifest_cannot_be_used(joined_session, monkeypatch, capsys,
+                                                                             damage, command):
+    session = joined_session('claude')
+    monkeypatch.setenv('CLAUDE_CODE_SESSION_ID', 'native-self')
+    sent = list(session.messages)
+    with damage(session):
+        before = root_marks(session)
+        failure = run_failing_process(session, monkeypatch, capsys, '--session-id', 'native-self', *command)
+        after = root_marks(session)
+    assert (failure, after, session.presence, session.messages) == ((1, MANIFEST_INVALID), before, [], sent)
+
+
+def test_a_native_session_id_alone_finds_the_name_and_the_topics_of_its_installation(named_connection_client, monkeypatch):
+    session = named_connection_client
+    monkeypatch.setenv('CODEX_THREAD_ID', 'native-self')
+    cli.run(options('--config', str(session.root / 'config.json'), '--session-id', 'native-self', 'connect', 'review'))
+    assert ([row.get('name') for row in session.presence], membership.read_memberships(session.root)) == (
+        ['검사 agent'], {str(session.root): {'codex': ['general/main', 'review/main']}})
+
+
+@UNUSABLE_RECORDS
+def test_an_announcement_of_an_open_session_fails_beside_a_manifest_that_cannot_be_used(joined_session, damage):
+    session = joined_session('claude')
+    with damage(session), pytest.raises(setup.ManifestInvalid, match='^session_manifest_invalid$'):
+        cli.announce_presence(session.select('claude', 'status'), 'synthetic-connection-key', 'waiting')
+    assert session.presence == []
+
+
+def end_window(session, monkeypatch):
+    """Run the SessionEnd callback of this process, which stands for the window's Claude process."""
+    event = {'session_id': 'native-self', 'hook_event_name': 'SessionEnd', 'cwd': str(session.root)}
+    monkeypatch.setattr('sys.stdin', io.StringIO(json.dumps(event)))
+    return cli.run_hook(options('--config', session.config, '--client', 'claude', 'hook'))
+
+
+@UNUSABLE_RECORDS
+def test_a_window_that_ends_beside_a_manifest_that_cannot_be_used_is_announced_closed_without_a_name(
+        joined_session, monkeypatch, damage):
+    session = joined_session('claude')
+    with damage(session):
+        status = end_window(session, monkeypatch)
+    assert (status, [{**row, 'topics': sorted(row['topics'])} for row in session.presence]) == (
+        0, [{'session_id': 'native-self', 'client': 'claude', 'state': 'closed', 'ttl_seconds': cli.CLOSED_LEASE_SECONDS,
+             'topics': ['general/main', 'review/main']}])
+
+
+def test_a_window_that_ends_beside_a_corrupt_manifest_and_another_live_window_announces_nothing(
+        joined_session, monkeypatch, later_process):
+    session = joined_session('claude')
+    pointer = exchange.client_pointer(session.directory, later_process.pid)
+    pointer.parent.mkdir(parents=True, exist_ok=True)
+    pointer.write_text('native-self')
+    with corrupt_manifest(session):
+        status = end_window(session, monkeypatch)
+    assert (status, session.presence) == (0, [])
+
+
+@MANIFEST_DAMAGES
+def test_status_beside_a_manifest_that_cannot_be_used_reports_it_and_keeps_the_rest(joined_session, damage):
+    session = joined_session('claude')
+    sound = session.invoke('claude', 'status')
+    with damage(session):
+        damaged = session.invoke('claude', 'status')
+    binding = damaged['hook_binding']
+    assert (sound['name_check'], damaged['name_check'], damaged['reception'], binding['reason'], binding['path'],
+            damaged['install_command'], damaged['uninstall_command'], damaged['topics']) == (
+        'not_checked', 'failed', 'hook_invalid', 'binding_unreadable_or_invalid',
+        str(session.root / 'install-manifest.json'), None, None, sound['topics'])
+
+
+@pytest.mark.parametrize('arguments', [('publish', '--text', 'work'), ('receive', 'review', '--timeout', '0')])
+def test_publish_and_receive_fail_beside_a_manifest_that_cannot_be_used(joined_session, monkeypatch, capsys, arguments):
+    session = joined_session('claude')
+    sent = list(session.messages)
+    with corrupt_manifest(session):
+        before = root_marks(session)
+        failure = run_failing(session, monkeypatch, capsys, 'claude', *arguments)
+        after = root_marks(session)
+    assert (failure, after, session.messages) == ((1, MANIFEST_INVALID), before, sent)
+
+
+@MANIFEST_DAMAGES
+def test_a_receiver_beside_a_manifest_that_cannot_be_used_reports_an_outage_and_listens_after_repair(
+        joined_session, monkeypatch, damage):
+    session = joined_session('claude')
+    selected = session.select('claude', 'watch')
+    monkeypatch.setattr(cli.os, 'getppid', os.getpid)
+    monkeypatch.setattr(cli.signal, 'signal', lambda *arguments: None)
+    damaged = contextlib.ExitStack()
+    damaged.enter_context(damage(session))
+    observed = []
+    def repair_after_the_failed_cycle(delay):
+        record = cli.last_callback(selected)
+        observed.append((record['state'], record['outage']['cause'], list(session.presence)))
+        damaged.close()
+    async def uninstall_while_polling(*arguments):
+        manifest = setup.manifest_data(session.root)
+        setup.write_manifest(session.root, {**manifest, 'hooks': []})
+        return []
+    monkeypatch.setattr(cli.time, 'sleep', repair_after_the_failed_cycle)
+    monkeypatch.setattr(cli, 'poll_live_topics', uninstall_while_polling)
+    status = cli.run(selected)
+    assert (status, observed, [row['state'] for row in session.presence]) == (
+        0, [('error', 'the receiver cannot read its key, state or installation record', [])], ['waiting', 'closed'])
+
+
+def sound_manifest(session):
+    return contextlib.nullcontext()
+
+
+@pytest.mark.parametrize('manifest', [sound_manifest, corrupt_manifest, blank_name])
+def test_an_installed_watch_without_a_client_ends_closed_whatever_the_manifest_holds(joined_session, monkeypatch, manifest):
+    session = joined_session('claude')
+    without_records = {**setup.manifest_data(session.root), 'hooks': []}
+    cli.run(options('--config', session.config, '--session-id', 'operator', 'open', 'lab'))
+    monkeypatch.setattr(cli.os, 'getppid', os.getpid)
+    monkeypatch.setattr(cli.signal, 'signal', lambda *arguments: None)
+    async def end_a_receiver_that_listens(*arguments):
+        setup.write_manifest(session.root, without_records)
+        return []
+    monkeypatch.setattr(cli, 'poll_live_topics', end_a_receiver_that_listens)
+    monkeypatch.setattr(cli.time, 'sleep', lambda delay: pytest.fail('the receiver retries instead of ending'))
+    with manifest(session):
+        status = cli.run(options('--config', session.config, '--session-id', 'operator', 'watch'))
+    assert (status, [row['state'] for row in session.presence]) == (0, ['closed'])
+
+
+def test_a_watch_without_a_configuration_is_never_ended_as_removed():
+    assert not cli.binding_removed(options('--session-id', 'operator', 'watch'))
+
+
+def test_a_receive_loop_that_ends_while_its_window_lives_beside_a_corrupt_manifest_announces_nothing(named_connection_client, monkeypatch):
+    session = named_connection_client
+    selected, _ = receiver_during_removal(session, monkeypatch, [])
+    before = list(session.presence)
+    monkeypatch.setattr(cli, 'watch_cycles', lambda options, join_default, owner: 0)
+    with corrupt_manifest(session):
+        status = cli.run_receiver(selected)
+    assert (status, session.presence) == (0, before)
+
+
+def test_a_notice_stays_due_beside_a_corrupt_manifest(named_connection_client):
+    session = named_connection_client
+    session.invoke('connect')
+    add_peer_rows(session, 'main', 'question', 1)
+    selected = options('--config', str(session.root / 'config.json'), '--client', 'codex',
+                       '--session-id', 'native-self', 'watch')
+    notices, _ = cli.watch_once(selected, 'synthetic-connection-key')
+    with corrupt_manifest(session):
+        due = cli.pending_notices(selected, notices)
+    assert (len(due), due) == (1, notices)
 
 
 def connected_while_its_topic_ends(session, monkeypatch, reading):

@@ -3,6 +3,7 @@ import argparse
 import ast
 from contextlib import redirect_stdout
 import hashlib
+import html
 from io import StringIO
 import inspect
 import os
@@ -212,8 +213,11 @@ def diagnostics():
     result = {'install_command': None, 'resume_command': None}
     missing = cli.missing_binding_action(options, result, {'status': 'hook_missing'})
     invalid = cli.missing_binding_action(options, result, {'status': 'hook_invalid'})
+    shared = cli.invalid_manifest_action(argparse.Namespace(url='<service-url>'), Path('<client-root>'))
     rows = [('hook_missing', 'Nothing is installed for this project and client', missing),
             ('hook_invalid', 'The native binding differs from its record or cannot be read', invalid),
+            ('hook_invalid', '`hook_binding.path` is `' + setup.MANIFEST_FILE + '`: the record shared by the client root '
+             'cannot be used', html.escape(shared, quote=False)),
             ('receiver_stopped', 'The Antigravity conversation has joined topics and no running receiver',
              'Run the exact background command from `next_action` in this conversation'),
             ('not_open', 'No topic is listening', not_open_action())]

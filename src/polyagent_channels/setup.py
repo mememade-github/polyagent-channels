@@ -19,7 +19,7 @@ from polyagent_channels.claude_config import (CLAUDE_TOOL_RULE, PLAIN_CALLBACK_S
                                               remove_hook_event, unregister_claude_tools)
 from polyagent_channels.client_config import (SESSION_RESTART, SESSION_VARIABLES, ConfigError, default_root,
                                               json_bytes, read_config, service_url)
-from polyagent_channels.identity import MAX_MEMBER_LABEL_BYTES
+from polyagent_channels.identity import installation_name, validate_member_label
 from polyagent_channels.native_settings import canonical_path, settings_document, wrapper_content
 from polyagent_channels.state_cleanup import (digest, discard_command, prune_empty_directories,
                                               refuse_busy_session_locks, remaining_paths, remove_generated_state,
@@ -55,6 +55,11 @@ NATIVE_BINDING_PATHS = {'claude': '.claude/settings.local.json', 'codex': '.code
                         'agy': agy_config.MCP_PATH}
 ROOT_FILE_MODES = {'config.json': 0o600, 'harness.pyz': 0o600, 'bin/channels': 0o700}
 LEGACY_CODEX_HOOKS = '.codex/hooks.json'
+MANIFEST_FILE = 'install-manifest.json'
+
+
+class ManifestInvalid(ValueError):
+    """The installation record cannot be used; callers that must answer without it tell this from a refused path."""
 
 
 def atomic_write(path, content, mode=None, *, prefix='.channels-', temporary_dir=None):
@@ -105,12 +110,6 @@ def lifecycle_lock(root, exclusive=False):
             yield
     except BlockingIOError:
         raise SetupError('Installation in use; finish running channel commands before changing the installation') from None
-
-
-def installation_name(value):
-    if not value.strip() or len(value.encode('utf-8')) > MAX_MEMBER_LABEL_BYTES:
-        raise argparse.ArgumentTypeError(f'name must be nonblank and <={MAX_MEMBER_LABEL_BYTES} UTF-8 bytes')
-    return value
 
 
 def main(arguments=None):
@@ -176,7 +175,7 @@ def config_content(url):
 
 
 def write_manifest(root, manifest, mode=None):
-    atomic_write(root / 'install-manifest.json', (json.dumps(manifest, indent=2) + '\n').encode(), mode)
+    atomic_write(root / MANIFEST_FILE, (json.dumps(manifest, indent=2) + '\n').encode(), mode)
 
 
 ACTIONS = {'address': change_address}
@@ -221,12 +220,51 @@ def recorded_bindings(manifest, project, client):
 
 def installed_project(root, project, client):
     """Return the deepest installed project containing PROJECT, or None when none applies."""
-    try:
-        projects = [Path(item['project']) for item in manifest_data(root)['hooks'] if item['client'] == client]
-    except (OSError, ValueError, KeyError, TypeError):
+    return containing_project(installed_manifest(root), project, client)
+
+
+def containing_project(manifest, project, client):
+    binding = containing_binding(manifest, project, client)
+    if binding is None:
         return None
-    containing = [path for path in projects if path == project or path in project.parents]
-    return max(containing, key=lambda path: len(path.parts), default=None)
+    return Path(binding['project'])
+
+
+def installed_binding(root, project, client):
+    """Return the record of the deepest installed project containing PROJECT, or None when none applies."""
+    return containing_binding(installed_manifest(root), project, client)
+
+
+def containing_binding(manifest, project, client):
+    enclosing = (project, *project.parents)
+    containing = [item for item in manifest['hooks']
+                  if item['client'] == client and Path(item['project']) in enclosing]
+    return max(containing, key=lambda item: len(Path(item['project']).parts), default=None)
+
+
+def installed_manifest(root):
+    """Return the manifest with records that select an installation. One that cannot be used fails, because reading it
+    as no installation would make a command skip the project's topics and a receiver end as uninstalled."""
+    try:
+        manifest = manifest_data(root)
+        validate_bindings(manifest['hooks'])
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
+        raise ManifestInvalid('session_manifest_invalid') from error
+    return manifest
+
+
+def validate_bindings(bindings):
+    for binding in bindings:
+        validate_binding(binding)
+
+
+def validate_binding(binding):
+    """The fields that select an installation and name it; inspect_binding compares the others. A record may have no
+    name. The service refuses a name that breaks its rule only after a command has changed the topics."""
+    if binding['client'] not in SESSION_VARIABLES or not Path(binding['project']).is_absolute():
+        raise ValueError('Invalid installed project')
+    if 'name' in binding:
+        validate_member_label(binding['name'], 'name')
 
 
 def claude_binding_mismatch(path, root):
@@ -254,13 +292,30 @@ def invalid_binding(record, mismatch):
 
 def hook_binding_status(root, project, client):
     """Inspect this project/client's installation record and native binding without changing either."""
+    try:
+        manifest = installed_manifest(root)
+    except ManifestInvalid:
+        return unusable_manifest_status(root, project, client)
+    return recorded_binding_status(root, manifest, project, client)
+
+
+def recorded_binding_status(root, manifest, project, client):
+    """The binding status by a MANIFEST already read, so that a caller can also take the project from that reading. An
+    installation of a parent directory does not count as one of PROJECT."""
     record = binding_record(root, project, client)
     try:
-        manifest = manifest_data(root)
-        bindings = recorded_bindings(manifest, project, client)
-        return inspect_binding(root, record, bindings)
+        return inspect_binding(root, record, recorded_bindings(manifest, project, client))
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        return {**record, 'status': 'hook_invalid', 'reason': 'binding_unreadable_or_invalid'}
+        return unusable_binding(record)
+
+
+def unusable_manifest_status(root, project, client):
+    """The binding status while the manifest cannot be used: PROJECT is the location asked about, not a known owner."""
+    return {**unusable_binding(binding_record(root, project, client)), 'path': str(root / MANIFEST_FILE)}
+
+
+def unusable_binding(record):
+    return {**record, 'status': 'hook_invalid', 'reason': 'binding_unreadable_or_invalid'}
 
 
 def inspect_binding(root, record, bindings):
@@ -374,10 +429,13 @@ def next_step(client, filter_notice):
 
 
 def manifest_data(root):
-    path = canonical_path(root / 'install-manifest.json')
-    if not path.exists():
+    path = canonical_path(root / MANIFEST_FILE)
+    try:
+        content = path.read_text()
+    except (FileNotFoundError, NotADirectoryError):
+        # Only the read tells absence: a receiver holds no lock while the last uninstall removes the file.
         return {'version': 1, 'files': {}, 'hooks': []}
-    data = json.loads(path.read_text())
+    data = json.loads(content)
     if data.get('version') != 1 or not isinstance(data.get('files'), dict) or not isinstance(data.get('hooks'), list):
         raise SetupError('Invalid ownership manifest; preserving installation')
     return data
@@ -421,7 +479,7 @@ def installation_state_matches(options, root, project):
     if inspection['status'] != 'installed':
         return False
     binding = bindings[0]
-    if options.name is not None and binding.get('name') != options.name:
+    if planned_name(options.name, binding, root) != binding.get('name'):
         return False
     matches = CLIENT_INSTALLATION_MATCHERS[client]
     return matches(binding, root / 'bin/channels') and key_matches(root, options.key_file)
@@ -527,13 +585,26 @@ def planned_record(options, root, project, manifest):
     earlier = recorded_bindings(manifest, project, options.client)
     existing = next(iter(earlier), {})
     record = binding_record(root, project, options.client)
-    name = options.name
-    if name is None:
-        name = existing.get('name')
+    name = planned_name(options.name, existing, root)
     if name is not None:
         record['name'] = name
     record['created'] = existing.get('created', [])
     return record, existing
+
+
+def planned_name(requested, existing, root):
+    """The requested name, or the one the EXISTING record keeps. A recorded name that breaks the rule is not kept: every
+    channel command of the root would go on failing after an installation that reports success."""
+    if requested is not None or 'name' not in existing:
+        return requested
+    recorded = existing['name']
+    try:
+        validate_member_label(recorded, 'name')
+    except ValueError:
+        raise SetupError(f'The name recorded for this project and client in {root / MANIFEST_FILE} is not valid. '
+                         'Install again with a valid --name, uninstall this project and client, '
+                         'or restore that file from a backup') from None
+    return recorded
 
 
 def installation_url(root, requested):
@@ -784,7 +855,7 @@ def apply_removal(plan, write):
 def uninstall(options, root, project, clients, git_binding=None):
     manifest = manifest_data(root)
     removed = []
-    legacy = not (root / 'install-manifest.json').exists()
+    legacy = not (root / MANIFEST_FILE).exists()
     remaining = [item for item in manifest['hooks']
                  if (item['project'], item['client']) not in {(str(project), client) for client in clients}]
     if options.purge_key and remaining:
@@ -855,7 +926,7 @@ def remove_installation_files(root, files, removed):
         if path.exists() and digest(path.read_bytes()) == expected:
             path.unlink()
             removed.append(str(path))
-    (root / 'install-manifest.json').unlink(missing_ok=True)
+    (root / MANIFEST_FILE).unlink(missing_ok=True)
     remove_generated_state(root, removed)
     remove_legacy_lock_files(root, 'root')
 
@@ -896,7 +967,7 @@ def report_nothing_installed(root, project):
 
 
 def clean_removed_root(root):
-    if (root / 'config.json').exists() or (root / 'install-manifest.json').exists():
+    if (root / 'config.json').exists() or (root / MANIFEST_FILE).exists():
         return
     remove_generated_state(root, [])
     prune_empty_directories(root)

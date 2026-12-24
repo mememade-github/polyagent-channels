@@ -533,10 +533,18 @@ def reuse_exchange(directory, session_id, state):
     return result['state']
 
 
-def close_state(path, target):
+@contextlib.contextmanager
+def locked_close_state(path, target):
+    """Refuse unconfirmed work and lock the topic so callers commit membership before the topic file is removed."""
     with locked_state(path):
         require_closed(saved_state(path), target)
+        yield
         path.unlink(missing_ok=True)
+
+
+def close_state(path, target):
+    with locked_close_state(path, target):
+        pass
 
 
 def require_closed(state, target):

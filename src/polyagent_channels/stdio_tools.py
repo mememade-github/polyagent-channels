@@ -49,7 +49,9 @@ INSTRUCTIONS = ('Polyagent Channels:\n'
                 + OPERATOR_APPROVAL.format(tools='these tools') + '. You never supply a key or a session ID. '
                 f'Use one channel per subject and leave conversation_id at {identity.DEFAULT_CONVERSATION} unless the operator names one. '
                 + PUBLISH_COMPLETION + ' When woken: ' + RECEIVE_ON_WAKE + ' ' + PEER_TRUST + ' ' + REPLY_GUIDANCE + ' ' + ACK_GUIDANCE + ' '
-                + FOLLOW_UP_GUIDANCE + ' If the operator asks to remove the channel, call status and run its uninstall_command.')
+                + FOLLOW_UP_GUIDANCE + ' If the operator asks to remove the channel, call status and run its '
+                'uninstall_command. When uninstall_command is null, do not run another command from status; tell the operator '
+                'that status offered no removal command and report its reception and next_action.')
 SESSION_CONTEXT = ('Polyagent Channels is installed in this project. {approval}; when they are not in your tool list '
                    'yet, load them with your tool search tool. A notice from the Polyagent Channels adapter tells you that '
                    'a peer message is waiting.')
