@@ -110,7 +110,7 @@ import the reviewed pin.
 ```
 
 Identify conflicts between the [project rule](.claude/rules/project/polyagent-channels.md)
-and behavioral rules 1–5 in the new `AGENTS.md`; resolve those you are
+and behavioral rules 1–6 in the new `AGENTS.md`; resolve those you are
 authorized to change, and report each conflict that needs the project owner's
 decision.
 
