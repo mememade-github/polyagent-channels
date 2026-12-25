@@ -803,7 +803,7 @@ def test_receiver_start_at_topic_limit_keeps_watching(full_session_with_left_pen
     wanted = iter([True, False])
     monkeypatch.setattr(cli, 'receiver_wanted', lambda options, owner: next(wanted))
     monkeypatch.setattr(cli, 'ERROR_RETRY_SECONDS', 0)
-    status = cli.watch_cycles(selected, True, cli.receiver_owner(selected))
+    status = cli.watch_cycles(selected, cli.JoiningStart(), cli.receiver_owner(selected))
     watched = [sorted(call.args[1]) for call in watcher.await_args_list]
     assert (status, watched, exchange.read_state(path)['pending'], cli.last_callback(selected)['state']) == (
         0, [original_paths], ['2-0'], 'waiting')
@@ -1116,7 +1116,7 @@ def receiver_during_removal(session, monkeypatch, removed):
     monkeypatch.setattr(cli.signal, 'signal', lambda *arguments: None)
     monkeypatch.setattr(setup, 'finish_removal_waiting', lambda root: finished.append(root))
 
-    def watch_until_removed(options, join_default, owner):
+    def watch_until_removed(options, start, owner):
         for name in removed:
             (session.root / name).unlink()
         return 0
@@ -1129,8 +1129,8 @@ def receiver_during_removal(session, monkeypatch, removed):
 def test_receiver_ended_by_removal_announces_closed(named_connection_client, monkeypatch):
     session = named_connection_client
     selected, finished = receiver_during_removal(session, monkeypatch, LAST_REMOVAL)
-    assert (cli.run_receiver(selected), finished, session.presence[-1]['state'], session.presence[-1]['ttl_seconds']) == (
-        0, [session.root], 'closed', 1)
+    assert (cli.run_receiver(selected, cli.ContinuingStart()), finished, session.presence[-1]['state'],
+            session.presence[-1]['ttl_seconds']) == (0, [session.root], 'closed', 1)
 
 
 def test_receiver_of_one_uninstalled_project_announces_closed_while_the_root_stays(named_connection_client, monkeypatch):
@@ -1142,12 +1142,12 @@ def test_receiver_of_one_uninstalled_project_announces_closed_while_the_root_sta
     manifest_path.write_text(json.dumps({**manifest, 'hooks': [*manifest['hooks'], remaining]}))
     selected, finished = receiver_during_removal(session, monkeypatch, [])
 
-    def uninstall_this_project(options, join_default, owner):
+    def uninstall_this_project(options, start, owner):
         manifest_path.write_text(json.dumps({**manifest, 'hooks': [remaining]}))
         return 0
 
     monkeypatch.setattr(cli, 'watch_cycles', uninstall_this_project)
-    assert (cli.run_receiver(selected), finished, session.presence[-1]['state']) == (0, [], 'closed')
+    assert (cli.run_receiver(selected, cli.ContinuingStart()), finished, session.presence[-1]['state']) == (0, [], 'closed')
 
 
 @pytest.mark.parametrize('status', [0, 2], ids=['ended', 'handed-off'])
@@ -1155,8 +1155,8 @@ def test_receiver_that_ends_while_installed_announces_nothing(named_connection_c
     session = named_connection_client
     selected, finished = receiver_during_removal(session, monkeypatch, [])
     announced = list(session.presence)
-    monkeypatch.setattr(cli, 'watch_cycles', lambda options, join_default, owner: status)
-    assert (cli.run_receiver(selected), finished, session.presence) == (status, [], announced)
+    monkeypatch.setattr(cli, 'watch_cycles', lambda options, start, owner: status)
+    assert (cli.run_receiver(selected, cli.ContinuingStart()), finished, session.presence) == (status, [], announced)
 
 
 # The client class itself, read at import before a fixture replaces it.
@@ -1170,7 +1170,7 @@ def refuse_connection(request):
 def test_removal_finishes_without_a_key(named_connection_client, monkeypatch):
     session = named_connection_client
     selected, finished = receiver_during_removal(session, monkeypatch, [*LAST_REMOVAL, '.env/channel.key'])
-    assert (cli.run_receiver(selected), finished) == (0, [session.root])
+    assert (cli.run_receiver(selected, cli.ContinuingStart()), finished) == (0, [session.root])
 
 
 @pytest.mark.parametrize('handler', [lambda request: httpx.Response(503), refuse_connection], ids=['refused', 'unreachable'])
@@ -1178,7 +1178,7 @@ def test_removal_finishes_when_the_service_fails(named_connection_client, monkey
     session = named_connection_client
     selected, finished = receiver_during_removal(session, monkeypatch, LAST_REMOVAL)
     monkeypatch.setattr(cli.httpx, 'Client', lambda **settings: HTTP_CLIENT(transport=httpx.MockTransport(handler), **settings))
-    assert (cli.run_receiver(selected), finished) == (0, [session.root])
+    assert (cli.run_receiver(selected, cli.ContinuingStart()), finished) == (0, [session.root])
 
 
 def test_only_the_announcement_at_an_end_has_the_short_timeout(named_connection_client, monkeypatch):
@@ -3186,9 +3186,9 @@ def test_a_receive_loop_that_ends_while_its_window_lives_beside_a_corrupt_manife
     session = named_connection_client
     selected, _ = receiver_during_removal(session, monkeypatch, [])
     before = list(session.presence)
-    monkeypatch.setattr(cli, 'watch_cycles', lambda options, join_default, owner: 0)
+    monkeypatch.setattr(cli, 'watch_cycles', lambda options, start, owner: 0)
     with corrupt_manifest(session):
-        status = cli.run_receiver(selected)
+        status = cli.run_receiver(selected, cli.ContinuingStart())
     assert (status, session.presence) == (0, before)
 
 

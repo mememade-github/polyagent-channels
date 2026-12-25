@@ -1539,9 +1539,9 @@ async def poll_live_topics(options, key, live):
         return await exchange.watch_topics(client, live, reader)
 
 
-def watch_cycles(options, join_default, owner):
+def watch_cycles(options, start, owner):
     """Notify about peer messages until no topic is open, the session ends or it no longer applies."""
-    topics = ReceiverTopics(join_default)
+    topics = ReceiverTopics(start)
     outages = ReceiverOutages()
     result = None
     while result is None and receiver_wanted(options, owner):
@@ -1565,18 +1565,49 @@ def watch_cycle(options, topics, outages):
 
 
 class ReceiverTopics:
-    """Retry the initial join until it succeeds, even if a later poll fails."""
+    """Prepare each cycle as the start does until that succeeds once, even if a later poll fails; then continue."""
 
-    def __init__(self, join_default):
-        self._join_pending = join_default
+    def __init__(self, start):
+        self._start = start
 
     def prepare(self, options):
-        if not self._join_pending:
-            return active_cycle_key(options)
+        key = self._start.prepare(options)
+        self._start = ContinuingStart()
+        return key
+
+
+class ContinuingStart:
+    """The receiver goes on with the topics that are open: it joins none first and repeats no notice."""
+
+    def begin(self, options):
+        """What the start does once, as soon as the receiver holds its slot."""
+
+    def prepare(self, options):
+        """Make the topics of a cycle ready and return the key, or None when the cycle does not need it yet."""
+        return active_cycle_key(options)
+
+
+class JoiningStart(ContinuingStart):
+    """The receiver first joins the project's remembered topics, or the default topic of a project without a record."""
+
+    def prepare(self, options):
         key = read_secret(options.key_file)
         join_default_topic(options, key)
-        self._join_pending = False
         return key
+
+
+class RedeliveringStart:
+    """A session that came back: START, with one new notice for the work that is still unconfirmed."""
+
+    def __init__(self, start):
+        self._start = start
+
+    def begin(self, options):
+        self._start.begin(options)
+        exchange.redeliver_unconfirmed(options.state_dir, options.session_id)
+
+    def prepare(self, options):
+        return self._start.prepare(options)
 
 
 class ReceiverOutages:
@@ -1705,7 +1736,7 @@ def prepare_receiver_directory(options):
     return directory
 
 
-def run_receiver(options, join_default=False, redeliver=False):
+def run_receiver(options, start):
     # For watch the owner is the parent at start; after the parent dies os.getppid() names another live process.
     owner = receiver_owner(options)
     if options.client == 'agy':
@@ -1720,9 +1751,8 @@ def run_receiver(options, join_default=False, redeliver=False):
                 return 0
             options.slot_lease = SlotLease(slot)
             renew_after_slot(options)
-            if redeliver:
-                exchange.redeliver_unconfirmed(options.state_dir, options.session_id)
-            status = watch_until_window_ends(options, join_default, owner)
+            start.begin(options)
+            status = watch_until_window_ends(options, start, owner)
         if status == 0 and slot_held(options) and binding_removed(options):
             announce_closed(options)
         return status
@@ -1747,11 +1777,11 @@ def renew_after_slot(options):
         renew_live_topics(options)
 
 
-def watch_until_window_ends(options, join_default, owner):
+def watch_until_window_ends(options, start, owner):
     """A window ends with SIGTERM to its receiver or with its owner gone; the receiver announces closed while it
     still holds the slot. Claude Code sends SIGKILL about a second after SIGTERM, so this is one attempt."""
     try:
-        status = watch_cycles(options, join_default, owner)
+        status = watch_cycles(options, start, owner)
     except SystemExit:
         if slot_held(options):
             announce_window_closed(options, owner)
@@ -1992,9 +2022,15 @@ def activate_hook_receiver(options, event):
     source = event.get('source')
     # Compaction continues an existing window and must not take ownership from a later one.
     if event.get('hook_event_name') != SESSION_START_EVENT or source == 'compact':
-        return run_receiver(options, join_default=False, redeliver=False)
+        return run_receiver(options, ContinuingStart())
     remember_client_session(options)
-    return run_receiver(options, join_default=True, redeliver=source == 'resume')
+    return run_receiver(options, window_start(source))
+
+
+def window_start(source):
+    if source == 'resume':
+        return RedeliveringStart(JoiningStart())
+    return JoiningStart()
 
 
 def report_hook_runtime_failure(options):
@@ -2368,7 +2404,7 @@ def run(options):
         return watch_agy(options)
     if options.command == 'watch':
         options.session_id = exchange.validate_session_id(options.session_id)
-        return run_receiver(options, redeliver=options.redeliver)
+        return run_receiver(options, requested_start(options, ContinuingStart()))
     options.session_id = command_session(options)
     key = connection_key(options) if options.command == 'connect' else read_secret(options.key_file)
     if options.command == 'connect':
@@ -2413,7 +2449,14 @@ def watch_agy(options):
     options.session_id = select_session(options)
     if not agy_native_conversation(options):
         raise ValueError('session_missing: start the receiver from the current Antigravity run_command tool')
-    return run_receiver(options, join_default=True, redeliver=options.redeliver)
+    return run_receiver(options, requested_start(options, JoiningStart()))
+
+
+def requested_start(options, start):
+    """START of the watch command, as --redeliver asks for it."""
+    if options.redeliver:
+        return RedeliveringStart(start)
+    return start
 
 
 def print_agy_context(options):

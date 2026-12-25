@@ -525,25 +525,51 @@ def test_hook_without_topic_records_absent_and_needs_no_key(tmp_path, monkeypatc
     assert diagnostic['state'] == 'absent' and diagnostic['session_id'] == 'new-session'
 
 
-@pytest.mark.parametrize('event_fields, remembered, start_options', [
-    ({'hook_event_name': 'SessionStart', 'source': 'startup'}, ['lifecycle-session'], (True, False)),
-    ({'hook_event_name': 'SessionStart', 'source': 'clear'}, ['lifecycle-session'], (True, False)),
-    ({'hook_event_name': 'SessionStart'}, ['lifecycle-session'], (True, False)),
-    ({'hook_event_name': 'SessionStart', 'source': 'resume'}, ['lifecycle-session'], (True, True)),
-    ({'hook_event_name': 'SessionStart', 'source': 'compact'}, [], (False, False)),
-    ({'hook_event_name': 'Stop', 'source': 'resume'}, [], (False, False)),
-    ({}, [], (False, False)),
+@pytest.fixture
+def start_effects(monkeypatch):
+    """What the start does that an entry point hands to run_receiver: once with the slot held, then in its first cycle."""
+    effects = []
+    monkeypatch.setattr(exchange, 'redeliver_unconfirmed', lambda directory, session_id: effects.append('redeliver'))
+    monkeypatch.setattr(cli, 'read_secret', lambda path: 'synthetic-key')
+    monkeypatch.setattr(cli, 'join_default_topic', lambda options, key: effects.append('join'))
+    monkeypatch.setattr(cli, 'active_cycle_key', lambda options: effects.append('continue'))
+    def observe(options, start):
+        start.begin(options)
+        effects.append('cycle')
+        start.prepare(options)
+        return 2
+    monkeypatch.setattr(cli, 'run_receiver', observe)
+    return effects
+
+
+@pytest.mark.parametrize('event_fields, remembered, expected', [
+    ({'hook_event_name': 'SessionStart', 'source': 'startup'}, ['lifecycle-session'], ['cycle', 'join']),
+    ({'hook_event_name': 'SessionStart', 'source': 'clear'}, ['lifecycle-session'], ['cycle', 'join']),
+    ({'hook_event_name': 'SessionStart'}, ['lifecycle-session'], ['cycle', 'join']),
+    ({'hook_event_name': 'SessionStart', 'source': 'resume'}, ['lifecycle-session'], ['redeliver', 'cycle', 'join']),
+    ({'hook_event_name': 'SessionStart', 'source': 'compact'}, [], ['cycle', 'continue']),
+    ({'hook_event_name': 'Stop', 'source': 'resume'}, [], ['cycle', 'continue']),
+    ({}, [], ['cycle', 'continue']),
 ])
-def test_hook_lifecycle_dispatch(tmp_path, monkeypatch, event_fields, remembered, start_options):
+def test_hook_lifecycle_dispatch(tmp_path, monkeypatch, start_effects, event_fields, remembered, expected):
     event = {'session_id': 'lifecycle-session', **event_fields}
     monkeypatch.setattr('sys.stdin', io.StringIO(json.dumps(event)))
     sessions = []
     monkeypatch.setattr(cli, 'remember_client_session', lambda options: sessions.append(options.session_id))
-    with patch.object(cli, 'run_receiver', return_value=2) as receiver:
-        status = cli.run_hook(hook_options(tmp_path))
-    join, replay = start_options
-    expected = {'join_default': join, 'redeliver': replay}
-    assert (status, sessions, receiver.call_count, receiver.call_args.kwargs) == (2, remembered, 1, expected)
+    status = cli.run_hook(hook_options(tmp_path))
+    assert (status, sessions, start_effects) == (2, remembered, expected)
+
+
+@pytest.mark.parametrize('client, arguments, expected', [
+    ('codex', [], ['cycle', 'continue']), ('codex', ['--redeliver'], ['redeliver', 'cycle', 'continue']),
+    ('agy', [], ['cycle', 'join']), ('agy', ['--redeliver'], ['redeliver', 'cycle', 'join'])])
+def test_watch_start_by_client_and_option(tmp_path, monkeypatch, start_effects, client, arguments, expected):
+    monkeypatch.setenv('ANTIGRAVITY_CONVERSATION_ID', 'native-a')
+    monkeypatch.setenv('ANTIGRAVITY_AGENTAPI_EXE', '/synthetic/agy')
+    selected = cli.command_parser().parse_args(['--state-dir', str(tmp_path), '--client', client, '--session-id', 'native-a',
+                                                'watch', *arguments])
+    apply_config(selected, [])
+    assert (cli.run(selected), start_effects) == (2, expected)
 
 
 def test_hook_stdin_owns_the_session_and_other_events_do_nothing(tmp_path, monkeypatch):
@@ -690,7 +716,7 @@ def test_the_process_that_announced_a_session_last_runs_its_receiver(tmp_path, t
 
 def test_compaction_in_the_earlier_window_leaves_the_session_with_the_later_one(tmp_path, two_windows, monkeypatch):
     earlier, later = two_windows
-    monkeypatch.setattr(cli, 'run_receiver', lambda options, join_default, redeliver: 0)
+    monkeypatch.setattr(cli, 'run_receiver', lambda options, start: 0)
     monkeypatch.setattr('sys.stdin', io.StringIO(json.dumps({'session_id': 'shared-session', 'hook_event_name': 'SessionStart', 'source': 'compact'})))
     cli.run_hook(window_options(tmp_path, earlier))
     assert (cli.receiver_wanted(window_options(tmp_path, earlier), earlier.pid),
@@ -731,8 +757,8 @@ def slot_attempt(tmp_path, monkeypatch, window, release):
             os.close(holders.pop())
     monkeypatch.setattr(exchange.time, 'monotonic', lambda: clock[0])
     monkeypatch.setattr(exchange.time, 'sleep', pause)
-    monkeypatch.setattr(cli, 'watch_cycles', lambda options, join_default, owner: watched.append(options.session_id) or 0)
-    cli.run_receiver(window_options(tmp_path, window))
+    monkeypatch.setattr(cli, 'watch_cycles', lambda options, start, owner: watched.append(options.session_id) or 0)
+    cli.run_receiver(window_options(tmp_path, window), cli.ContinuingStart())
     for holder in holders:
         os.close(holder)
     return watched, clock[0]
@@ -797,7 +823,7 @@ def close_window(process):
     process.wait()
 
 
-def terminate_watching(options, join_default, owner):
+def terminate_watching(options, start, owner):
     signal.raise_signal(signal.SIGTERM)
     pytest.fail('SIGTERM must end the receiver')
 
@@ -806,20 +832,20 @@ def test_receiver_ended_by_sigterm_announces_closed_while_it_holds_the_slot(tmp_
     close_window(two_windows[0])
     monkeypatch.setattr(cli, 'watch_cycles', terminate_watching)
     with pytest.raises(SystemExit) as ended:
-        cli.run_receiver(window_options(tmp_path, two_windows[1]))
+        cli.run_receiver(window_options(tmp_path, two_windows[1]), cli.ContinuingStart())
     assert (ended.value.code, announced) == (0, [('closed', True)])
 
 
 def test_receiver_whose_owner_is_gone_announces_closed_while_it_holds_the_slot(tmp_path, two_windows, announced):
     for window in two_windows:
         close_window(window)
-    assert (cli.run_receiver(window_options(tmp_path, two_windows[1])), announced) == (0, [('closed', True)])
+    assert (cli.run_receiver(window_options(tmp_path, two_windows[1]), cli.ContinuingStart()), announced) == (0, [('closed', True)])
 
 
 def test_closing_one_of_two_live_windows_announces_nothing(tmp_path, two_windows, announced, monkeypatch):
     monkeypatch.setattr(cli, 'watch_cycles', terminate_watching)
     with pytest.raises(SystemExit):
-        cli.run_receiver(window_options(tmp_path, two_windows[1]))
+        cli.run_receiver(window_options(tmp_path, two_windows[1]), cli.ContinuingStart())
     assert announced == []
 
 
@@ -832,9 +858,9 @@ def test_sigterm_while_waiting_for_the_slot_announces_nothing(tmp_path, two_wind
         close_window(two_windows[0])
         signal.raise_signal(signal.SIGTERM)
     monkeypatch.setattr(exchange.time, 'sleep', close_both)
-    monkeypatch.setattr(cli, 'watch_cycles', lambda options, join_default, owner: pytest.fail('never got the slot'))
+    monkeypatch.setattr(cli, 'watch_cycles', lambda options, start, owner: pytest.fail('never got the slot'))
     with pytest.raises(SystemExit):
-        cli.run_receiver(window_options(tmp_path, two_windows[1]))
+        cli.run_receiver(window_options(tmp_path, two_windows[1]), cli.ContinuingStart())
     os.close(holder)
     assert announced == []
 
@@ -869,7 +895,8 @@ def test_failed_closed_announcement_changes_neither_exit_nor_output(tmp_path, tw
     failure(monkeypatch)
     monkeypatch.setattr(cli, 'watch_cycles', terminate_watching)
     with pytest.raises(SystemExit) as ended:
-        cli.run_receiver(window_options(tmp_path, two_windows[1], '--key-file', str(tmp_path / 'missing.key')))
+        cli.run_receiver(window_options(tmp_path, two_windows[1], '--key-file', str(tmp_path / 'missing.key')),
+                         cli.ContinuingStart())
     assert (ended.value.code, tuple(capsys.readouterr())) == (0, ('', ''))
 
 
@@ -886,7 +913,7 @@ def test_closed_announcement_to_a_silent_service_ends_the_receiver_within_its_bo
         selected = window_options(tmp_path, two_windows[1], '--url', 'http://127.0.0.1:' + str(silent.getsockname()[1]))
         started = time.monotonic()
         with pytest.raises(SystemExit):
-            cli.run_receiver(selected)
+            cli.run_receiver(selected, cli.ContinuingStart())
         assert time.monotonic() - started < SILENT_SERVICE_LIMIT_SECONDS
 
 
@@ -895,11 +922,11 @@ def test_watch_receiver_whose_parent_died_announces_closed_though_another_proces
     parent = subprocess.Popen(['sleep', '600'])
     parents = iter([parent.pid])
     monkeypatch.setattr(cli.os, 'getppid', lambda: next(parents, os.getpid()))
-    monkeypatch.setattr(cli, 'watch_cycles', lambda options, join_default, owner: close_window(parent) or 0)
+    monkeypatch.setattr(cli, 'watch_cycles', lambda options, start, owner: close_window(parent) or 0)
     selected = cli.command_parser().parse_args(['--state-dir', str(tmp_path), '--session-id', 'shared-session',
                                                 '--client', 'codex', 'watch'])
     apply_config(selected, [])
-    assert (cli.run_receiver(selected), announced) == (0, [('closed', True)])
+    assert (cli.run_receiver(selected, cli.ContinuingStart()), announced) == (0, [('closed', True)])
 
 
 def presence_handler(received):
@@ -995,7 +1022,7 @@ def test_clear_unlists_the_earlier_session_and_its_receiver_never_lists_it_again
     use_transport(monkeypatch, httpx.MockTransport(cleared_meanwhile))
     earlier = window_options(tmp_path, window)
     earlier.session_id = 'session-before-clear'
-    status = cli.watch_cycles(earlier, False, window.pid)
+    status = cli.watch_cycles(earlier, cli.ContinuingStart(), window.pid)
     close_window(window)
     topic = exchange.read_state(exchange.owned_state(tmp_path, 'session-before-clear'))
     assert (status, presence, capsys.readouterr().err, topic['notified']) == (
@@ -1013,7 +1040,7 @@ def test_receiver_retries_after_service_failure_without_waking(tmp_path, monkeyp
     monkeypatch.setattr(cli, 'receiver_wanted', lambda options, owner: next(wanted))
     selected = hook_options(tmp_path)
     selected.session_id = 'native-a'
-    status = cli.watch_cycles(selected, False, cli.receiver_owner(selected))
+    status = cli.watch_cycles(selected, cli.ContinuingStart(), cli.receiver_owner(selected))
     diagnostic = json.loads((exchange.session_directory(tmp_path, 'native-a') / 'last-hook.json').read_text())
     assert status == 0 and diagnostic['state'] == 'error' and 'synthetic-secret-detail' not in capsys.readouterr().err
 
@@ -1034,7 +1061,7 @@ def test_receiver_started_by_hand_reports_once_per_outage_and_keeps_retries(tmp_
     monkeypatch.setattr(cli, 'receiver_wanted', lambda options, owner: bool(remaining))
     monkeypatch.setattr(cli, 'watch_once', watch)
     monkeypatch.setattr(cli.time, 'sleep', lambda delay: pauses.append((delay, cli.last_callback(selected)['state'])))
-    status = cli.watch_cycles(selected, False, cli.receiver_owner(selected))
+    status = cli.watch_cycles(selected, cli.ContinuingStart(), cli.receiver_owner(selected))
     assert (status, capsys.readouterr().err.splitlines(), pauses, cli.last_callback(selected)['state']) == (
         0, ['channel receiver failed: check key, state and service'] * outages, [(15, 'error')] * sum(failures), 'error')
 
@@ -1076,7 +1103,7 @@ def outage(tmp_path, monkeypatch):
         argv = ['--url', 'http://synthetic-service', '--state-dir', str(tmp_path), '--session-id', 'native-a', *arguments]
         selected = cli.command_parser().parse_args([*argv, command])
         apply_config(selected, argv)
-        return cli.watch_cycles(selected, False, cli.receiver_owner(selected)), cli.last_callback(selected)
+        return cli.watch_cycles(selected, cli.ContinuingStart(), cli.receiver_owner(selected)), cli.last_callback(selected)
     return run
 
 
@@ -1146,11 +1173,26 @@ def test_watch_cycles_retries_initial_join_until_it_succeeds_then_keeps_it_clear
     monkeypatch.setattr(cli, 'watch_once', watch)
     monkeypatch.setattr(cli, 'receiver_wanted', lambda options, owner: bool(watch_outcomes))
     monkeypatch.setattr(cli.time, 'sleep', lambda delay: None)
-    status = cli.watch_cycles(selected, True, cli.receiver_owner(selected))
+    status = cli.watch_cycles(selected, cli.JoiningStart(), cli.receiver_owner(selected))
     record = cli.last_callback(selected)
     errors = capsys.readouterr().err.splitlines()
     assert (status, len(join_calls), len(watch_calls), errors, record['state'], 'outage' in record) == (
         0, 2, 2, [cli.RECEIVER_FAILURE_NOTICE], 'waiting', False)
+
+
+def test_receiver_begins_its_start_once_with_the_slot_held_and_prepares_it_until_that_succeeds(tmp_path, monkeypatch):
+    directory = opened(tmp_path).parent
+    selected = cli.command_parser().parse_args(['--state-dir', str(tmp_path), '--session-id', 'native-a', 'watch'])
+    apply_config(selected, [])
+    steps, prepared, cycles = [], [NO_ANSWER, None], [([], True), ([], False)]
+    start = SimpleNamespace(begin=lambda options: steps.append(('begin', receiver_slot_is_free(directory))),
+                            prepare=lambda options: next_outcome(prepared, steps, 'prepare'))
+    monkeypatch.setattr(cli, 'active_cycle_key', lambda options: steps.append('continue'))
+    monkeypatch.setattr(cli, 'watch_once', lambda options, key: steps.append('cycle') or cycles.pop(0))
+    monkeypatch.setattr(cli.signal, 'signal', lambda *arguments: None)
+    monkeypatch.setattr(cli.time, 'sleep', lambda delay: None)
+    status = cli.run_receiver(selected, start)
+    assert (status, steps) == (0, [('begin', False), 'prepare', 'prepare', 'cycle', 'continue', 'cycle'])
 
 
 def test_watch_once_records_expired_when_no_topic_is_live(tmp_path):
@@ -1202,7 +1244,7 @@ def configured_receiver(tmp_path, monkeypatch, argv, change):
     monkeypatch.setattr(cli, 'watch_once', watch)
     cycles = iter([True, True, False])
     monkeypatch.setattr(cli, 'receiver_wanted', lambda options, owner: next(cycles))
-    cli.watch_cycles(selected, False, cli.receiver_owner(selected))
+    cli.watch_cycles(selected, cli.ContinuingStart(), cli.receiver_owner(selected))
     return addresses, cli.last_callback(selected)['state']
 
 
@@ -1450,13 +1492,13 @@ def test_agy_status_reports_owner_unknown_for_native_run_command_with_zero_paren
 
 def run_agy_watch_expecting_error(options):
     with pytest.raises(ValueError) as failure:
-        cli.run_receiver(options, join_default=True, redeliver=True)
+        cli.run_receiver(options, cli.RedeliveringStart(cli.JoiningStart()))
     return str(failure.value)
 
 
 def run_watch_expecting_error(options):
     with pytest.raises(ValueError) as failure:
-        cli.run_receiver(options)
+        cli.run_receiver(options, cli.ContinuingStart())
     return str(failure.value)
 
 
@@ -1495,7 +1537,7 @@ def test_agy_watch_same_process_reentry_exits_without_redelivering(tmp_path, mon
         record_delivery(path, '2-0', ['2-0'])
         exchange.mark_notified(path, '5-0')
         duplicate = agy_installed_options(tmp_path, monkeypatch, 'watch', '--redeliver')
-        status = cli.run_receiver(duplicate, join_default=True, redeliver=True)
+        status = cli.run_receiver(duplicate, cli.RedeliveringStart(cli.JoiningStart()))
         saved_topic = exchange.read_state(path)
     assert (status, saved_topic['notified'], saved_topic['pending']) == (0, '5-0', ['2-0'])
 
@@ -1558,7 +1600,7 @@ def test_agy_receiver_queues_outage_notice_and_recovers_with_owner_pid(tmp_path,
     selected = agy_installed_options(tmp_path, monkeypatch, 'watch')
     selected.url = 'http://synthetic-service'
     with cli.receiver_slot(selected, path.parent):
-        status = cli.watch_cycles(selected, False, 22222)
+        status = cli.watch_cycles(selected, cli.ContinuingStart(), 22222)
         record = cli.last_callback(selected)
     expected = ['/synthetic/agy', 'agentapi', 'send-message', 'native-a',
                 told('no answer from the channel service at http://synthetic-service')]
@@ -1668,7 +1710,7 @@ def test_non_agy_watch_renews_open_topic_even_when_slot_is_held(tmp_path):
     with exchange.receiver_slot(codex_path.parent):
         codex_watch = cli.command_parser().parse_args(['--state-dir', str(tmp_path), '--client', 'codex', '--session-id', 'codex-a', 'watch'])
         apply_config(codex_watch, [])
-        codex_status = cli.run_receiver(codex_watch)
+        codex_status = cli.run_receiver(codex_watch, cli.ContinuingStart())
     codex_deadline = exchange.read_state(codex_path)['deadline']
     assert (codex_status, codex_deadline > short_deadline + 3600) == (0, True)
 
@@ -1728,7 +1770,7 @@ def test_agy_owner_lock_preserves_non_empty_file_symlink_and_hardlink(tmp_path, 
     monkeypatch.setattr(cli.os, 'getppid', lambda: 22222)
     second = agy_installed_options(tmp_path, monkeypatch, 'watch', '--redeliver')
     with pytest.raises((OSError, ValueError)):
-        cli.run_receiver(second, join_default=True, redeliver=True)
+        cli.run_receiver(second, cli.RedeliveringStart(cli.JoiningStart()))
     primary_released = receiver_slot_is_free(path.parent)
     assert (status_during_legacy['reception'], primary_released, intact()) == ('owner_unknown', True, True)
 
@@ -1838,7 +1880,7 @@ def test_agy_second_cli_recovers_notified_and_pending_work_after_owner_exits(tmp
     monkeypatch.setattr(cli.os, 'getppid', lambda: 22222)
     observed = {}
 
-    def observe_watch(options, join_default, owner):
+    def observe_watch(options, start, owner):
         cli.record_hook(options, 'waiting')
         observed['topic'] = exchange.read_state(path)
         observed['status'] = cli.reception_status(agy_installed_options(tmp_path, monkeypatch))
@@ -1847,7 +1889,7 @@ def test_agy_second_cli_recovers_notified_and_pending_work_after_owner_exits(tmp
 
     monkeypatch.setattr(cli, 'watch_until_window_ends', observe_watch)
     recovered = agy_installed_options(tmp_path, monkeypatch, 'watch', '--redeliver')
-    exit_code = cli.run_receiver(recovered, join_default=True, redeliver=True)
+    exit_code = cli.run_receiver(recovered, cli.RedeliveringStart(cli.JoiningStart()))
     assert (exit_code, observed['topic']['notified'], observed['topic']['delivered'],
             observed['topic']['pending'], observed['status']['reception'], observed['callback']['owner_pid']) == (
         0, '0-0', '1-0', ['1-0'], 'waiting', 22222)
@@ -1936,7 +1978,7 @@ def test_receiver_retries_a_failed_notice_until_it_is_delivered(tmp_path, monkey
     monkeypatch.setattr(cli, 'receiver_wanted', lambda options, owner: next(wanted))
     selected = cli.command_parser().parse_args(['--client', 'codex', '--session-id', 'thread-under-test', '--state-dir', str(tmp_path), 'watch'])
     apply_config(selected, [])
-    status = cli.watch_cycles(selected, False, cli.receiver_owner(selected))
+    status = cli.watch_cycles(selected, cli.ContinuingStart(), cli.receiver_owner(selected))
     assert status == 0 and len(attempts) == 4 and exchange.read_state(exchange.owned_state(tmp_path, 'thread-under-test'))['notified'] == '1-0'
 
 
@@ -3072,7 +3114,7 @@ def test_agy_idle_exit_releases_receiver_and_owner_locks_inside_session_lock(tmp
         return result
 
     monkeypatch.setattr(cli, 'confirmed_live_or_idle', inspect_after_release)
-    status = cli.run_receiver(parsed)
+    status = cli.run_receiver(parsed, cli.ContinuingStart())
     running, owner, callback = observed['snapshot']
     assert (status, observed['slot_free'], observed['owner_held'], running, owner,
             callback.get('state')) == (0, True, False, False, None, 'absent')
@@ -3320,7 +3362,7 @@ def test_receiver_exit_paths_run_finish_removal_after_uninstall(tmp_path, monkey
     diagnostic = exchange.session_directory(watch_opts.state_dir, 'native-a') / 'last-hook.json'
     exchange.write_state(diagnostic, {'timestamp': 1.0, 'session_id': 'native-a', 'state': 'waiting'})
 
-    def end_after_uninstall(options, join_default, owner):
+    def end_after_uninstall(options, start, owner):
         (root / 'config.json').unlink()
         (root / 'install-manifest.json').unlink()
         (root / '.env/channel.key').unlink()
@@ -3332,11 +3374,11 @@ def test_receiver_exit_paths_run_finish_removal_after_uninstall(tmp_path, monkey
     monkeypatch.setattr(cli, 'watch_until_window_ends', end_after_uninstall)
     if outcome == 'sigterm':
         with pytest.raises(SystemExit) as exited:
-            cli.run_receiver(watch_opts)
+            cli.run_receiver(watch_opts, cli.ContinuingStart())
         assert (exited.value.code, root.exists()) == (0, False)
         return
     expected = cli.RECEIVER_WAKE_EXIT if outcome == 'wake' else 0
-    assert (cli.run_receiver(watch_opts), root.exists()) == (expected, False)
+    assert (cli.run_receiver(watch_opts, cli.ContinuingStart()), root.exists()) == (expected, False)
 
 
 def test_concurrent_ack_during_connect_save_error_is_never_clobbered(tmp_path, monkeypatch):
