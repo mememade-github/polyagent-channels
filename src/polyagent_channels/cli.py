@@ -547,20 +547,40 @@ def connection_key(options):
     return read_secret(options.key_file)
 
 
-def select_session(options, required=True):
-    if options.session_id is not None:
-        return exchange.validate_session_id(options.session_id)
-    values = [os.environ[name] for client, name in SESSION_VARIABLES.items()
-              if (options.client is None or options.client == client) and os.environ.get(name)]
-    if len(values) > 1 and not required:
-        return None
-    if len(values) > 1:
+def command_session(options):
+    if requires_session(options):
+        return select_session(options)
+    return optional_session(options)
+
+
+def requires_session(options):
+    return (options.command in ('connect', 'publish', 'open', 'close', 'wait', 'ack')
+            or (options.command == 'receive' and options.cursor is None))
+
+
+def select_session(options):
+    candidates = session_candidates(options)
+    if len(candidates) > 1:
         raise ValueError('session_ambiguous: select --client or --session-id')
-    if values:
-        return exchange.validate_session_id(values[0])
-    if required:
+    if not candidates:
         raise ValueError('session_missing: use --client with its native environment or --session-id')
-    return None
+    return exchange.validate_session_id(candidates[0])
+
+
+def optional_session(options):
+    """The session of a command that also works without one: None when there is none or no single one."""
+    candidates = session_candidates(options)
+    if len(candidates) != 1:
+        return None
+    return exchange.validate_session_id(candidates[0])
+
+
+def session_candidates(options):
+    """The explicit session ID alone, or the ID in each native variable of the selected client or of every client."""
+    if options.session_id is not None:
+        return [options.session_id]
+    return [os.environ[name] for client, name in SESSION_VARIABLES.items()
+            if (options.client is None or options.client == client) and os.environ.get(name)]
 
 
 def exchange_target(options):
@@ -2349,8 +2369,7 @@ def run(options):
     if options.command == 'watch':
         options.session_id = exchange.validate_session_id(options.session_id)
         return run_receiver(options, redeliver=options.redeliver)
-    options.session_id = select_session(options, required=options.command in ('connect', 'publish', 'open', 'close', 'wait', 'ack')
-                                        or (options.command == 'receive' and options.cursor is None))
+    options.session_id = command_session(options)
     key = connection_key(options) if options.command == 'connect' else read_secret(options.key_file)
     if options.command == 'connect':
         joined = connect_topics(options, key)

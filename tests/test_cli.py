@@ -66,7 +66,7 @@ def test_adapter_without_client_or_session_is_the_plain_cli(monkeypatch):
     monkeypatch.setenv('CODEX_THREAD_ID', 'codex-id')
     monkeypatch.setenv('CLAUDE_CODE_SESSION_ID', 'claude-id')
     selected = options('receive', '--cursor', '0-0')
-    selected.session_id = cli.select_session(selected, required=False)
+    selected.session_id = cli.optional_session(selected)
     assert cli.selected_adapter(selected) == 'cli'
 
 
@@ -86,6 +86,23 @@ def test_default_read_with_two_native_sessions_still_requires_a_choice(monkeypat
 def test_explicit_neutral_override(monkeypatch):
     monkeypatch.setenv('CODEX_THREAD_ID', 'native')
     assert cli.select_session(options('--session-id', 'neutral', 'status')) == 'neutral'
+
+
+@pytest.mark.parametrize('select', [cli.select_session, cli.optional_session])
+@pytest.mark.parametrize('native, explicit', [('not a session', []), ('native', ['--session-id', 'not a session'])],
+                         ids=['native', 'explicit'])
+def test_a_required_and_an_optional_session_id_are_both_validated(monkeypatch, select, native, explicit):
+    monkeypatch.setenv('CODEX_THREAD_ID', native)
+    with pytest.raises(ValueError, match='^session_invalid$'):
+        select(options(*explicit, 'status'))
+
+
+@pytest.mark.parametrize('command', [
+    ('connect',), ('publish', '--text', 'hi'), ('open', 'lab'), ('close', 'lab'), ('wait', '--cursor', '0-0', '--timeout', '0'),
+    ('ack', '--message-id', '1-0'), ('receive', '--timeout', '0')], ids=lambda command: command[0])
+def test_a_command_that_needs_a_session_fails_without_one(command):
+    with pytest.raises(ValueError, match='^session_missing'):
+        cli.run(options(*command))
 
 
 def test_required_session_is_actionable():
@@ -570,7 +587,7 @@ def test_outer_cli_boundary_redacts_exception_values(monkeypatch, capsys):
 def test_status_session_is_optional_even_when_native_environments_ambiguous(monkeypatch):
     monkeypatch.setenv('CODEX_THREAD_ID', 'codex-id')
     monkeypatch.setenv('CLAUDE_CODE_SESSION_ID', 'claude-id')
-    assert cli.select_session(options('status'), required=False) is None
+    assert cli.optional_session(options('status')) is None
 
 
 @pytest.fixture
