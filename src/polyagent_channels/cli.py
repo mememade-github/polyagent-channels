@@ -361,21 +361,13 @@ def pages_to_end(client, options, end):
         previous, query = query['cursor'], {**query, 'cursor': page['cursor'], 'timeout': 0}
 
 
-def shown_by_read(options, row, before, default_read):
-    """A default read skips this session's own rows and rows already delivered, except those still unconfirmed."""
-    if default_read and exchange.first_peer([row], options.session_id) is None:
-        return False
-    return (before is None or row['id'] in before['pending']
-            or exchange.cursor_order(row['id']) > exchange.cursor_order(before['delivered']))
-
-
-def collect_shown_rows(pages, options, before, default_read):
+def collect_shown_rows(pages, options, mode):
     """Take shown rows up to PAGE_SIZE and the page budget. A full page ends at its last row, so rows cut from it
     are read again; whether rows were left out for size is returned with them."""
     budget = page_budget(options)
     rows, cursor = [], options.cursor
     while len(rows) < PAGE_SIZE and rows_bytes(rows) < budget and (page := next(pages, None)) is not None:
-        rows += [row for row in page['messages'] if shown_by_read(options, row, before, default_read)]
+        rows += [row for row in page['messages'] if mode.shows(row, options.session_id)]
         cursor = page['cursor']
     counted = rows[:PAGE_SIZE]
     kept = rows_within(counted, budget)
@@ -403,7 +395,7 @@ def rows_within(rows, budget):
     return rows[:max(count, 1)]
 
 
-def read_shown_rows(options, key, before, default_read):
+def read_shown_rows(options, key, mode):
     """Read on past records this read does not show, and return at most PAGE_SIZE rows within the page budget.
 
     The service limit counts scanned records, so a full page can hold nothing to show while later records do.
@@ -413,7 +405,7 @@ def read_shown_rows(options, key, before, default_read):
     headers = {'Authorization': 'Bearer ' + key}
     with http_client(base_url=channel_address(options) + '/', timeout=70, headers=headers) as client:
         pages = itertools.islice(pages_to_end(client, options, end), MAX_SCANNED_PAGES)
-        rows, cursor, left_out = collect_shown_rows(pages, options, before, default_read)
+        rows, cursor, left_out = collect_shown_rows(pages, options, mode)
     return {'messages': rows, 'cursor': cursor, 'more': left_out or exchange.cursor_order(cursor) < exchange.cursor_order(end)}
 
 
@@ -2156,25 +2148,84 @@ def recipient_report(options, recipients):
     return {'recipients': [{field: peer.get(field) for field in RECIPIENT_FIELDS} for peer in recipients]}
 
 
-def report_page(options, key, default_read):
-    """A default read shows what is new or still unconfirmed; --cursor only reads history and changes nothing."""
-    path, before = None, None
-    if default_read:
-        path, before = tracked_topic_state(options)
-    timeout = options.timeout
-    deadline = time.monotonic() + timeout
-    page = read_shown_rows(options, key, before, default_read)
+def report_page(options, key, mode):
+    """MODE decides which rows are shown and what is recorded. It is chosen once: a read that waits on continues with a
+    cursor of its own, which says nothing about the mode."""
+    deadline = time.monotonic() + options.timeout
+    page = read_shown_rows(options, key, mode)
     while waiting := remaining_wait_options(options, page, deadline):
-        page = read_shown_rows(waiting, key, before, default_read)
-    marked, evicted, reception = page_metadata(options, key, page['messages'], before)
-    rows = mark_redelivered(marked, before)
-    result = build_page_result(page, rows, evicted, reception)
-    budget = page_budget(options)
+        page = read_shown_rows(waiting, key, mode)
+    rows, evicted, reception = page_metadata(options, key, page['messages'], mode)
+    result = build_page_result(page, mode.marked(rows), evicted, reception)
     # Saving marks work delivered, not done, and comes after the result exists, so a failure before printing loses nothing.
-    if before:
-        print(terminal_json(settle_page_delivery(path, result, budget)))
-        return
-    print(terminal_json(fitted_history_page(result, budget)))
+    print(terminal_json(mode.settled(result, page_budget(options))))
+
+
+def mode_without_cursor(options):
+    path, before = tracked_topic_state(options)
+    if before is None:
+        return UntrackedRead()
+    return TrackedTopicRead(path, before)
+
+
+class UnrecordedRead:
+    """A read that changes no saved topic, so it marks nothing as redelivered or evicted."""
+
+    async def evicted(self, client, shown):
+        return []
+
+    def marked(self, rows):
+        return rows
+
+    def settled(self, result, budget):
+        return fitted_history_page(result, budget)
+
+
+class HistoryRead(UnrecordedRead):
+    """A --cursor read shows every row, also this session's own."""
+
+    def shows(self, row, session_id):
+        return True
+
+
+class UntrackedRead(UnrecordedRead):
+    """A read without --cursor where this session has no saved topic, or across conversations, shows peer rows."""
+
+    def shows(self, row, session_id):
+        return is_peer_row(row, session_id)
+
+
+class TrackedTopicRead:
+    """A read without --cursor of a saved topic shows peer rows that are new or still unconfirmed and records their
+    delivery. PATH is the topic's file and BEFORE the state it held when this read started, both from one lookup. The
+    whole read follows BEFORE; only the delivery is merged into the state that PATH holds by then."""
+
+    def __init__(self, path, before):
+        self._path = path
+        self._before = before
+
+    def shows(self, row, session_id):
+        return is_peer_row(row, session_id) and is_new_or_unconfirmed(row, self._before)
+
+    async def evicted(self, client, shown):
+        """Pending work that retention removed before it was confirmed."""
+        return [message_id for message_id in self._before['pending'] if message_id not in shown
+                and await exchange.retained_message(client, self._before, message_id) is None]
+
+    def marked(self, rows):
+        return mark_redelivered(rows, self._before['pending'])
+
+    def settled(self, result, budget):
+        return settle_page_delivery(self._path, result, budget)
+
+
+def is_peer_row(row, session_id):
+    return exchange.first_peer([row], session_id) is not None
+
+
+def is_new_or_unconfirmed(row, state):
+    return (row['id'] in state['pending']
+            or exchange.cursor_order(row['id']) > exchange.cursor_order(state['delivered']))
 
 
 def tracked_topic_state(options):
@@ -2200,18 +2251,15 @@ def remaining_wait_options(options, page, deadline):
     return argparse.Namespace(**{**vars(options), 'cursor': page['cursor'], 'timeout': left})
 
 
-def page_metadata(options, key, rows, before):
+def page_metadata(options, key, rows, mode):
     marked, evicted = rows, []
     if options.session_id:
-        marked, evicted = asyncio.run(read_details(options, key, rows, before))
+        marked, evicted = asyncio.run(read_details(options, key, rows, mode))
     return marked, evicted, brief_reception(options)
 
 
-def mark_redelivered(rows, before):
-    if before:
-        pending = before['pending']
-        return [{**row, 'redelivered': row['id'] in pending} for row in rows]
-    return rows
+def mark_redelivered(rows, pending):
+    return [{**row, 'redelivered': row['id'] in pending} for row in rows]
 
 
 def build_page_result(page, rows, evicted, reception):
@@ -2270,17 +2318,15 @@ def printed_bytes(value):
     return len((terminal_json(value) + '\n').encode('utf-8'))
 
 
-async def read_details(options, key, rows, state):
-    """Mark who each row is for and notice pending work that retention removed before it was confirmed."""
+async def read_details(options, key, rows, mode):
+    """Mark who each row is for and notice the pending work that MODE finds evicted."""
     reader = session_reader(options)
     async with exchange_client(options, key) as client:
         marked = [addressed_row(row, await exchange.reply_target(
             client, {'channel': options.channel, 'conversation_id': row.get('conversation_id') or identity.DEFAULT_CONVERSATION}, row),
             reader) for row in rows]
         shown = {row['id'] for row in rows}
-        evicted = [message_id for message_id in (state['pending'] if state else []) if message_id not in shown
-                   and await exchange.retained_message(client, state, message_id) is None]
-        return marked, evicted
+        return marked, await mode.evicted(client, shown)
 
 
 def addressed_row(row, answered, reader):
@@ -2339,10 +2385,10 @@ def run_channel_command(options, key):
         if response.is_error:
             raise service_error(response)
         return report_publication(options, response.json(), recipients)
-    default_read = options.cursor is None
-    if default_read:
-        options.cursor = receive_cursor(options, key)
-    return report_page(options, key, default_read)
+    if options.cursor is not None:
+        return report_page(options, key, HistoryRead())
+    options.cursor = receive_cursor(options, key)
+    return report_page(options, key, mode_without_cursor(options))
 
 
 def watch_agy(options):

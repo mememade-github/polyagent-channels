@@ -33,7 +33,7 @@ from websockets.exceptions import InvalidStatus
 from websockets.http11 import Response
 
 from helpers import open_exchange, record_delivery, remember_topic
-from polyagent_channels import agy_config, claude_config, cli, exchange, membership, setup, stdio_tools
+from polyagent_channels import agy_config, claude_config, cli, exchange, identity, membership, setup, stdio_tools
 from polyagent_channels.client_config import apply_config
 from polyagent_channels.native_settings import wrapper_content
 
@@ -630,6 +630,8 @@ def connection_client(tmp_path, monkeypatch, capsys):
             messages.append(row)
             return httpx.Response(200, json=row)
         cursor = request.url.params['cursor']
+        if not identity.is_cursor_form(cursor):  # the service's own check, answered with its status
+            return httpx.Response(400, json={'error': 'Invalid cursor'})
         conversation = request.url.params.get('conversation_id')
         # Like the service, the limit counts scanned records and the conversation filter applies afterwards.
         limit = int(request.url.params.get('limit', 100))
@@ -1655,6 +1657,49 @@ def test_waiting_read_returns_a_shown_row_that_arrives_after_one_it_does_not_sho
     assert ([row['text'] for row in received['messages']], session.waited[0]) == (['question'], 6)
 
 
+def test_read_of_a_topic_joined_only_while_it_waits_shows_peer_rows_and_records_nothing(connection_client):
+    session = connection_client
+    def join_meanwhile():
+        session.invoke('connect')
+        return 1
+    session.on_wait.extend([join_meanwhile, arrival(session, 1, 'native-self', 'main', 'own task'),
+                            arrival(session, 1, 'current-peer', 'main', 'question')])
+    received = session.invoke('receive', '--timeout', '20')
+    saved = exchange.read_state(exchange.owned_state(session.directory, 'native-self'))
+    assert ([(row['text'], 'redelivered' in row) for row in received['messages']], 'unconfirmed' in received,
+            saved['pending'], saved['delivered']) == ([('question', False)], False, [], '1-0')
+
+
+def test_read_of_a_topic_closed_while_it_starts_shows_peer_rows_and_records_nothing(connection_client, monkeypatch):
+    session = connection_client
+    session.invoke('connect')
+    add_peer_rows(session, 'main', 'question', 1)
+    original = exchange.read_state
+    def read_then_close(path):
+        state = original(path)
+        path.unlink()
+        return state
+    def cursor_before_the_close(options, key):
+        monkeypatch.setattr(exchange, 'read_state', read_then_close)
+        return '1-0'
+    monkeypatch.setattr(cli, 'receive_cursor', cursor_before_the_close)
+    received = session.invoke('receive', '--timeout', '0')
+    assert ([row['text'] for row in received['messages']], 'unconfirmed' in received,
+            exchange.list_states(session.directory, 'native-self')) == (['question'], False, [])
+
+
+def test_a_read_across_conversations_without_a_cursor_skips_own_rows_and_records_nothing(connection_client):
+    session = connection_client
+    session.invoke('connect')
+    state_path = exchange.owned_state(session.directory, 'native-self')
+    saved_before = state_path.read_text()
+    session.on_wait.extend([arrival(session, 1, 'native-self', 'main', 'own task'),
+                            arrival(session, 1, 'current-peer', 'other', 'question')])
+    received = session.invoke('receive', '--all-conversations', '--timeout', '20')
+    assert ([(row['text'], 'redelivered' in row) for row in received['messages']], 'unconfirmed' in received,
+            state_path.read_text()) == ([('question', False)], False, saved_before)
+
+
 def test_receive_without_timeout_returns_at_once_past_own_rows(connection_client):
     session = connection_client
     session.invoke('connect')
@@ -1674,7 +1719,7 @@ def test_receive_reports_service_errors(monkeypatch, status, error):
     monkeypatch.setattr(cli.httpx, 'Client', lambda **settings: original_client(transport=httpx.MockTransport(respond), **settings))
     selected = options('--session-id', 'reader', 'receive', 'general', '--cursor', '0-0')
     with pytest.raises(ValueError, match=error):
-        cli.report_page(selected, 'synthetic-key', False)
+        cli.report_page(selected, 'synthetic-key', cli.HistoryRead())
 
 
 def test_failure_while_building_the_result_loses_nothing(connection_client, monkeypatch):
@@ -1762,6 +1807,29 @@ def test_cursor_read_omits_delivery_fields_and_keeps_saved_state(connection_clie
     assert (rows, omitted, saved_after) == ([('1-0', False), ('3-0', False)], set(), saved_before)
 
 
+def failure_of(command, *arguments):
+    """The ValueError that COMMAND ends with, or None when it does not fail."""
+    try:
+        command(*arguments)
+    except ValueError as error:
+        return error
+    return None
+
+
+def test_an_empty_cursor_is_sent_as_given_and_its_refusal_changes_no_saved_state(connection_client):
+    session = connection_client
+    session.invoke('connect')
+    add_peer_rows(session, 'main', 'question', 1)
+    session.invoke('receive', '--timeout', '0')
+    state_path = exchange.owned_state(session.directory, 'native-self')
+    saved_before = state_path.read_text()
+    add_peer_rows(session, 'main', 'later question', 1)
+    session.requests.clear()
+    failure = failure_of(session.invoke, 'receive', '--cursor', '', '--timeout', '0')
+    sent = [request.url.params['cursor'] for request in session.requests if request.url.path.endswith('/messages')]
+    assert (str(failure), sent, state_path.read_text()) == ('HTTP 400', [''], saved_before)
+
+
 def test_failure_printing_the_result_leaves_the_work_pending(connection_client, monkeypatch):
     session = connection_client
     session.invoke('connect')
@@ -1804,6 +1872,19 @@ def test_ack_during_another_read_is_not_undone_by_that_read(connection_client, m
     monkeypatch.setattr(cli, 'read_details', original)
     saved = exchange.read_state(exchange.owned_state(session.directory, 'native-self'))
     assert not saved['pending'] and saved['cursor'] == '2-0' and session.invoke('receive', '--timeout', '0')['messages'] == []
+
+
+def test_a_read_shows_work_confirmed_before_its_rows_were_chosen_and_leaves_it_confirmed(connection_client):
+    session = connection_client
+    session.invoke('connect')
+    session.messages.append({'id': '2-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'work'})
+    session.invoke('receive', '--timeout', '0')
+    target = {'channel': 'general', 'conversation_id': 'main'}
+    session.on_read.append(lambda: exchange.ack_exchange(session.directory, 'native-self', target, '2-0'))
+    received = session.invoke('receive', '--timeout', '0')
+    saved = exchange.read_state(exchange.owned_state(session.directory, 'native-self'))
+    assert ([(row['id'], row['redelivered']) for row in received['messages']], received['unconfirmed'], saved['pending'],
+            saved['cursor']) == ([('2-0', True)], [], [], '2-0')
 
 
 def test_answering_one_question_leaves_the_other_unanswered_one_pending(connection_client):
