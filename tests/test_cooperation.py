@@ -959,7 +959,7 @@ def test_failed_window_end_announcement_changes_neither_exit_nor_output(tmp_path
 
 def test_window_end_with_unreadable_state_changes_neither_exit_nor_output(tmp_path, two_windows, presence, monkeypatch, capsys):
     close_window(two_windows[0])
-    monkeypatch.setattr(cli, 'presence_payload', lambda *arguments: {}['synthetic unreadable record'])
+    monkeypatch.setattr(cli, 'live_topic_labels', lambda options: {}['synthetic unreadable record'])
     status = end_window(tmp_path, monkeypatch, two_windows[1])
     assert (status, tuple(capsys.readouterr()), presence) == (0, ('', ''), [])
 

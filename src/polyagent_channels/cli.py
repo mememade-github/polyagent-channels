@@ -625,11 +625,14 @@ def live_topic_labels(options):
 
 
 def presence_payload(options, state='connected', ttl_seconds=600, topics=None):
-    payload = unnamed_presence(options, state, ttl_seconds, topics)
+    return {**unnamed_presence(options, state, ttl_seconds, topics), **announced_name(options)}
+
+
+def announced_name(options):
     name = session_name(options)
-    if name is not None:
-        payload['name'] = name
-    return payload
+    if name is None:
+        return {}
+    return {'name': name}
 
 
 def unnamed_presence(options, state, ttl_seconds, topics=None):
@@ -640,11 +643,7 @@ def unnamed_presence(options, state, ttl_seconds, topics=None):
     return {'session_id': options.session_id, 'client': adapter, 'state': state, 'ttl_seconds': ttl_seconds, 'topics': topics}
 
 
-def announce_presence(options, key, state='connected', ttl_seconds=600, topics=None):
-    post_presence(options, key, presence_payload(options, state, ttl_seconds, topics), PRESENCE_TIMEOUT_SECONDS)
-
-
-def post_presence(options, key, payload, timeout):
+def announce_presence(options, key, payload, timeout=PRESENCE_TIMEOUT_SECONDS):
     with http_client(timeout=timeout) as client:
         response = client.post(options.url.rstrip('/') + '/sessions', headers={'Authorization': 'Bearer ' + key}, json=payload)
         response.raise_for_status()
@@ -1450,7 +1449,7 @@ def watch_once(options, key):
     if not live:
         return [], False
     key = cycle_key(options, key)
-    announce_presence(options, key, 'waiting', LIVE_LEASE_SECONDS)
+    announce_presence(options, key, presence_payload(options, 'waiting', LIVE_LEASE_SECONDS))
     record_hook(options, waiting_hook_state(options))
     return asyncio.run(poll_live_topics(options, key, live)), True
 
@@ -1668,7 +1667,7 @@ def follow_configured_url(options):
 def record_handoff(options, key):
     """Presence is advisory; a failed announcement must not prevent the notification exit."""
     with contextlib.suppress(httpx.HTTPError, ValueError, OSError):
-        announce_presence(options, cycle_key(options, key), 'active', ACTIVE_LEASE_SECONDS)
+        announce_presence(options, cycle_key(options, key), presence_payload(options, 'active', ACTIVE_LEASE_SECONDS))
     record_hook(options, 'notified')
 
 
@@ -1753,16 +1752,16 @@ def announce_closed(options):
     """Closing the announcement lets the session or removed installation's name leave peers. Presence is advisory:
     no key or an unreachable service must neither block removal nor change the exit status."""
     with contextlib.suppress(httpx.HTTPError, ValueError, OSError):
-        post_presence(options, read_secret(options.key_file), closed_presence(options), CLOSED_TIMEOUT_SECONDS)
+        announce_presence(options, read_secret(options.key_file), closed_presence(options), CLOSED_TIMEOUT_SECONDS)
 
 
 def closed_presence(options):
     """The service closes by session ID, so omit the name if the manifest cannot be read or validated."""
     from polyagent_channels.setup import ManifestInvalid
-    try:
-        return presence_payload(options, 'closed', CLOSED_LEASE_SECONDS)
-    except ManifestInvalid:
-        return unnamed_presence(options, 'closed', CLOSED_LEASE_SECONDS)
+    presence = unnamed_presence(options, 'closed', CLOSED_LEASE_SECONDS)
+    with contextlib.suppress(ManifestInvalid):
+        presence.update(announced_name(options))
+    return presence
 
 
 def open_exchange_command(options, target):
@@ -1853,7 +1852,7 @@ def close_exchange_command(options, key, target):
     listening = listening_beside(options, target)
     close_topic(options, target)
     topics = live_topic_labels(options)
-    announce_presence(options, key, *presence_after_close(topics, listening), topics=topics)
+    announce_presence(options, key, presence_payload(options, *presence_after_close(topics, listening), topics=topics))
     print(json.dumps({'type': 'closed', **target}))
     return 0
 
@@ -1875,7 +1874,7 @@ def presence_after_close(topics, listening):
 
 
 def presence_after_connect(topics, listening):
-    """A session that is not listening keeps announce_presence's defaults: connected for 600 seconds."""
+    """A session that is not listening keeps presence_payload's defaults: connected for 600 seconds."""
     if not topics:
         return ()
     return LISTENING_PRESENCE.get(listening, ())
@@ -2357,7 +2356,7 @@ def run(options):
         joined = connect_topics(options, key)
         reception, _, listening = reception_report(options)
         topics = live_topic_labels(options)
-        announce_presence(options, key, *presence_after_connect(topics, listening), topics=topics)
+        announce_presence(options, key, presence_payload(options, *presence_after_connect(topics, listening), topics=topics))
         connected = {'type': 'connected', 'session_id': options.session_id, **joined, **reception}
         print(json.dumps(connected))
         return

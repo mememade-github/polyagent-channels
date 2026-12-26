@@ -1021,7 +1021,7 @@ def test_announcements_use_the_installed_name(named_connection_client, state):
     session = named_connection_client
     selected = options('--config', str(session.root / 'config.json'), '--client', 'codex',
                        '--session-id', 'native-self', 'connect')
-    cli.announce_presence(selected, 'synthetic-connection-key', state, 600)
+    cli.announce_presence(selected, 'synthetic-connection-key', cli.presence_payload(selected, state, 600))
     assert session.presence[-1] == {'session_id': 'native-self', 'client': 'codex', 'state': state,
                                     'ttl_seconds': 600, 'name': '검사 agent', 'topics': []}
 
@@ -1162,6 +1162,19 @@ def test_removal_finishes_when_the_service_fails(named_connection_client, monkey
     selected, finished = receiver_during_removal(session, monkeypatch, LAST_REMOVAL)
     monkeypatch.setattr(cli.httpx, 'Client', lambda **settings: HTTP_CLIENT(transport=httpx.MockTransport(handler), **settings))
     assert (cli.run_receiver(selected), finished) == (0, [session.root])
+
+
+def test_only_the_announcement_at_an_end_has_the_short_timeout(named_connection_client, monkeypatch):
+    selected = options('--config', str(named_connection_client.root / 'config.json'), '--client', 'codex',
+                       '--session-id', 'native-self', 'connect')
+    allowed = []
+    def answer(request):
+        allowed.append(request.extensions['timeout']['read'])
+        return httpx.Response(200, json={})
+    monkeypatch.setattr(cli.httpx, 'Client', lambda **settings: HTTP_CLIENT(transport=httpx.MockTransport(answer), **settings))
+    cli.announce_presence(selected, 'synthetic-connection-key', cli.presence_payload(selected))
+    cli.announce_closed(selected)
+    assert allowed == [cli.PRESENCE_TIMEOUT_SECONDS, cli.CLOSED_TIMEOUT_SECONDS]
 
 
 @pytest.mark.parametrize('author, wakes', [('검사 agent', True), ('another member', False)])
@@ -2964,12 +2977,60 @@ def test_a_native_session_id_alone_finds_the_name_and_the_topics_of_its_installa
         ['검사 agent'], {str(session.root): {'codex': ['general/main', 'review/main']}})
 
 
+@pytest.mark.parametrize('state', ['connected', 'waiting', 'active', 'closed'])
 @UNUSABLE_RECORDS
-def test_an_announcement_of_an_open_session_fails_beside_a_manifest_that_cannot_be_used(joined_session, damage):
+def test_the_body_of_an_announcement_is_refused_beside_a_manifest_that_cannot_be_used(joined_session, damage, state):
     session = joined_session('claude')
+    selected = session.select('claude', 'status')
     with damage(session), pytest.raises(setup.ManifestInvalid, match='^session_manifest_invalid$'):
-        cli.announce_presence(session.select('claude', 'status'), 'synthetic-connection-key', 'waiting')
-    assert session.presence == []
+        cli.presence_payload(selected, state)
+
+
+def corrupt_manifest_after(session, monkeypatch, step):
+    """The manifest becomes unusable when the client's function named STEP returns, right before an announcement."""
+    function = getattr(cli, step)
+    def corrupt_when_done(*arguments):
+        result = function(*arguments)
+        (session.root / 'install-manifest.json').write_bytes(b'{')
+        return result
+    monkeypatch.setattr(cli, step, corrupt_when_done)
+
+
+@pytest.mark.parametrize('command, step', [(('connect', 'lab'), 'reception_report'), (('close', 'review'), 'close_topic')],
+                         ids=['connect', 'close'])
+def test_a_command_whose_manifest_breaks_before_its_announcement_fails_and_sends_none(joined_session, monkeypatch, command, step):
+    session = joined_session('claude')
+    corrupt_manifest_after(session, monkeypatch, step)
+    failure = failure_of(session.invoke, 'claude', *command)
+    assert (type(failure), session.presence) == (setup.ManifestInvalid, [])
+
+
+def test_a_close_of_the_last_topic_whose_manifest_breaks_before_its_announcement_sends_none(joined_session, monkeypatch):
+    session = joined_session('claude')
+    session.invoke('claude', 'ack', 'general', '--message-id', '2-0')
+    session.invoke('claude', 'close', 'general')
+    session.presence.clear()
+    corrupt_manifest_after(session, monkeypatch, 'close_topic')
+    failure = failure_of(session.invoke, 'claude', 'close', 'review')
+    assert (type(failure), session.presence) == (setup.ManifestInvalid, [])
+
+
+def test_a_waiting_cycle_whose_manifest_breaks_before_its_announcement_sends_none(joined_session, monkeypatch):
+    session = joined_session('claude')
+    corrupt_manifest_after(session, monkeypatch, 'cycle_key')
+    monkeypatch.setattr(cli, 'poll_live_topics', AsyncMock(return_value=[]))
+    failure = failure_of(cli.watch_once, session.select('claude', 'watch'), None)
+    assert (type(failure), session.presence) == (setup.ManifestInvalid, [])
+
+
+@UNUSABLE_RECORDS
+def test_a_handoff_beside_a_manifest_that_cannot_be_used_sends_nothing_and_is_recorded(joined_session, damage):
+    session = joined_session('claude')
+    session.record('waiting', NOW - 30)
+    selected = session.select('claude', 'watch')
+    with damage(session):
+        failure = failure_of(cli.record_handoff, selected, 'synthetic-connection-key')
+    assert (failure, session.presence, cli.last_callback(selected)['state']) == (None, [], 'notified')
 
 
 def end_window(session, monkeypatch):
@@ -2988,6 +3049,35 @@ def test_a_window_that_ends_beside_a_manifest_that_cannot_be_used_is_announced_c
     assert (status, [{**row, 'topics': sorted(row['topics'])} for row in session.presence]) == (
         0, [{'session_id': 'native-self', 'client': 'claude', 'state': 'closed', 'ttl_seconds': cli.CLOSED_LEASE_SECONDS,
              'topics': ['general/main', 'review/main']}])
+
+
+@UNUSABLE_RECORDS
+def test_a_window_that_ends_beside_a_manifest_that_cannot_be_used_reads_its_topics_once(joined_session, monkeypatch, damage):
+    session = joined_session('claude')
+    read = Mock(wraps=exchange.read_states)
+    monkeypatch.setattr(exchange, 'read_states', read)
+    with damage(session):
+        end_window(session, monkeypatch)
+    assert (read.call_count, [row['state'] for row in session.presence]) == (1, ['closed'])
+
+
+def test_a_window_that_ends_beside_a_usable_manifest_is_announced_closed_with_its_name(joined_session, monkeypatch):
+    session = joined_session('claude')
+    root = session.root
+    named = {**setup.binding_record(root, root, 'claude'), 'created': [], 'name': '검사 agent'}
+    setup.record_ownership(root, setup.manifest_data(root), named)
+    end_window(session, monkeypatch)
+    assert [(row['state'], row.get('name')) for row in session.presence] == [('closed', '검사 agent')]
+
+
+@pytest.mark.parametrize('failure', [OSError, ValueError])
+def test_a_window_whose_name_lookup_fails_for_another_reason_than_its_manifest_announces_nothing(joined_session, monkeypatch,
+                                                                                                failure):
+    session = joined_session('claude')
+    lookup = Mock(side_effect=failure)
+    monkeypatch.setattr(cli, 'session_name', lookup)
+    status = end_window(session, monkeypatch)
+    assert (status, lookup.call_count, session.presence) == (0, 1, [])
 
 
 def test_a_window_that_ends_beside_a_corrupt_manifest_and_another_live_window_announces_nothing(
