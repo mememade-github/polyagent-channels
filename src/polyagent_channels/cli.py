@@ -312,6 +312,22 @@ def http_client(**settings):
     return httpx.Client(verify=tls_context(), **settings)
 
 
+def receive_hooks(options, check):
+    """Each request starts a new wait or lookup. A request already in flight keeps its own result."""
+    if options.command != 'receive':
+        return {}
+    return {'request': [functools.partial(check, options)]}
+
+
+def check_receive_request(options, _request):
+    session_binding(options)
+
+
+async def check_receive_lookup(options, request):
+    """HTTPX awaits its request hooks on an asynchronous client."""
+    check_receive_request(options, request)
+
+
 def post_message(options, channel_url, headers):
     """Return the announced sessions the recipient names, and the service's answer to the publish."""
     with http_client(timeout=70) as client:
@@ -403,7 +419,8 @@ def read_shown_rows(options, key, mode):
     true when the returned cursor is short of that end or rows were left out for size."""
     end = service_cursor(options, key)
     headers = {'Authorization': 'Bearer ' + key}
-    with http_client(base_url=channel_address(options) + '/', timeout=70, headers=headers) as client:
+    hooks = receive_hooks(options, check_receive_request)
+    with http_client(base_url=channel_address(options) + '/', timeout=70, headers=headers, event_hooks=hooks) as client:
         pages = itertools.islice(pages_to_end(client, options, end), MAX_SCANNED_PAGES)
         rows, cursor, left_out = collect_shown_rows(pages, options, mode)
     return {'messages': rows, 'cursor': cursor, 'more': left_out or exchange.cursor_order(cursor) < exchange.cursor_order(end)}
@@ -594,8 +611,9 @@ def exchange_target(options):
 
 
 def exchange_client(options, key):
+    hooks = receive_hooks(options, check_receive_lookup)
     return httpx.AsyncClient(base_url=options.url.rstrip('/') + '/', timeout=70,
-                             verify=tls_context(), headers={'Authorization': 'Bearer ' + key})
+                             verify=tls_context(), headers={'Authorization': 'Bearer ' + key}, event_hooks=hooks)
 
 
 def selected_adapter(options):
@@ -670,7 +688,8 @@ def announce_presence(options, key, payload, timeout=PRESENCE_TIMEOUT_SECONDS):
 
 
 def service_cursor(options, key):
-    with http_client(timeout=10) as client:
+    hooks = receive_hooks(options, check_receive_request)
+    with http_client(timeout=10, event_hooks=hooks) as client:
         response = client.get(options.url.rstrip('/') + '/channels/' + options.channel + '/cursor',
                               headers={'Authorization': 'Bearer ' + key})
         response.raise_for_status()
@@ -835,23 +854,31 @@ def installation_root(options):
 
 
 def binding_diagnostics(options):
-    from polyagent_channels.native_settings import canonical_path
-    from polyagent_channels.setup import (ManifestInvalid, containing_project, installed_manifest, native_resume_command,
-                                          recorded_binding_status, unusable_manifest_status)
+    """Commands that can report a damaged installation still need its repair instructions."""
+    from polyagent_channels.setup import ManifestInvalid
+    try:
+        return checked_binding_diagnostics(options)
+    except ManifestInvalid:
+        return invalid_manifest_diagnostics(options)
+
+
+def invalid_manifest_diagnostics(options):
+    """Without the owning project, installing here could create a second binding below it."""
+    from polyagent_channels.setup import unusable_manifest_status
+    adapter = selected_adapter(options)
+    root, project, resume = binding_context(options, adapter)
+    return {'reception': 'hook_invalid', 'next_action': invalid_manifest_action(options, root),
+            'hook_binding': unusable_manifest_status(root, project, adapter),
+            'install_command': None, 'uninstall_command': None, 'resume_command': resume}
+
+
+def checked_binding_diagnostics(options):
+    from polyagent_channels.setup import containing_project, installed_manifest, recorded_binding_status
     adapter = selected_adapter(options)
     if adapter == 'cli':
         return {}
-    root = canonical_path(installation_root(options))
-    project = canonical_path(options.project)
-    resume = native_resume_command(adapter, Path.cwd(), options.session_id)
-    try:
-        manifest = installed_manifest(root)
-    except ManifestInvalid:
-        # The project that owns this location is unknown; a command for the location itself could install a second
-        # time below it.
-        return {'reception': 'hook_invalid', 'next_action': invalid_manifest_action(options, root),
-                'hook_binding': unusable_manifest_status(root, project, adapter),
-                'install_command': None, 'uninstall_command': None, 'resume_command': resume}
+    root, project, resume = binding_context(options, adapter)
+    manifest = installed_manifest(root)
     # A session in a subdirectory uses the installed ancestor's binding; never suggest a second install below it.
     owner = containing_project(manifest, project, adapter) or project
     binding = recorded_binding_status(root, manifest, owner, adapter)
@@ -859,6 +886,15 @@ def binding_diagnostics(options):
     if binding['status'] == 'installed':
         return result
     return {'reception': binding['status'], 'next_action': missing_binding_action(options, result, binding), **result}
+
+
+def binding_context(options, adapter):
+    from polyagent_channels.native_settings import canonical_path
+    from polyagent_channels.setup import native_resume_command
+    root = canonical_path(installation_root(options))
+    project = canonical_path(options.project)
+    directory = Path.cwd()
+    return root, project, native_resume_command(adapter, directory, options.session_id)
 
 
 def installer_commands(options, root, binding):
@@ -930,12 +966,16 @@ def reception_status(options):
 
 
 def reception_report(options):
+    return reception_with_binding(options, binding_diagnostics(options))
+
+
+def reception_with_binding(options, diagnostics):
     """Return (report, last callback, listening), all from one judgment. listening is the receiver state that connect
     and close announce, or None when a diagnostic decides the report or the recorded state no longer stands."""
     result = {'reception_open': False, 'callback_observation': 'hook_unobserved', 'reception': 'not_open',
               'next_action': 'No topic is listening in this session. To listen here, run connect for the topic; '
                              'a saved position is kept.',
-              **binding_diagnostics(options)}
+              **diagnostics}
     binding = result.get('hook_binding')
     if binding and binding['status'] != 'installed':
         return result, session_last_callback(options), None
@@ -2181,8 +2221,7 @@ def archive_version(loader):
     return loader.get_data(VERSION_MEMBER).decode('utf-8')
 
 
-def brief_reception(options):
-    status = reception_status(options)
+def brief_reception(status):
     return {field: status[field] for field in ('reception', 'reception_open', 'next_action')}
 
 
@@ -2193,7 +2232,8 @@ def report_publication(options, row, recipients):
         exchange.remember_position(options.state_dir, options.session_id, target, row['id'])
     exchange.confirm_answered(options.state_dir, options.session_id, target, options.reply_to)
     summary = {field: row.get(field) for field in ('id', 'session_id', 'channel', 'conversation_id', 'reply_to')}
-    print(terminal_json({**summary, **recipient_report(options, recipients), **brief_reception(options)}))
+    reception = brief_reception(reception_status(options))
+    print(terminal_json({**summary, **recipient_report(options, recipients), **reception}))
 
 
 def recipient_report(options, recipients):
@@ -2310,7 +2350,9 @@ def page_metadata(options, key, rows, mode):
     marked, evicted = rows, []
     if options.session_id:
         marked, evicted = asyncio.run(read_details(options, key, rows, mode))
-    return marked, evicted, brief_reception(options)
+    # The installation can change while waiting, even for an empty page or a read without a session.
+    status, _, _ = reception_with_binding(options, checked_binding_diagnostics(options))
+    return marked, evicted, brief_reception(status)
 
 
 def mark_redelivered(rows, pending):

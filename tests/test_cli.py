@@ -15,6 +15,7 @@ import time
 import unicodedata
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 import subprocess
 import sys
 from pathlib import Path
@@ -24,6 +25,8 @@ from unittest.mock import AsyncMock, Mock
 import certifi
 import httpx
 import pytest
+from httpx import AsyncClient, MockTransport
+from pytest import mark, raises
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -34,6 +37,7 @@ from websockets.http11 import Response
 
 from helpers import open_exchange, record_delivery, remember_topic
 from polyagent_channels import agy_config, claude_config, cli, exchange, identity, membership, setup, stdio_tools
+from polyagent_channels.cli import KNOWN_CLIENTS
 from polyagent_channels.client_config import apply_config
 from polyagent_channels.native_settings import wrapper_content
 
@@ -3130,6 +3134,130 @@ def test_publish_and_receive_fail_beside_a_manifest_that_cannot_be_used(joined_s
         failure = run_failing(session, monkeypatch, capsys, 'claude', *arguments)
         after = root_marks(session)
     assert (failure, after, session.messages) == ((1, MANIFEST_INVALID), before, sent)
+
+
+@mark.parametrize('arguments', [
+    ('receive', '--cursor', '0-0'),
+    ('--session-id', 'native-self', 'receive', '--all-conversations'),
+    ('--session-id', 'native-self', 'receive', 'review')])
+def test_receive_refuses_a_damaged_installation_before_any_request(joined_session, monkeypatch, capsys, arguments):
+    session = joined_session('claude')
+    with corrupt_manifest(session):
+        before = root_marks(session)
+        failure = run_failing_process(session, monkeypatch, capsys, '--client', 'claude', *arguments)
+        after = root_marks(session)
+    assert (failure, session.requests, after) == ((1, MANIFEST_INVALID), [], before)
+
+
+@mark.parametrize('arguments', [
+    ('receive', '--cursor', '0-0'),
+    ('receive', '--cursor', '1-0', '--all-conversations'),
+    ('--session-id', 'native-self', 'receive', '--all-conversations'),
+    ('--session-id', 'native-self', 'receive', 'review')])
+def test_receive_refuses_a_manifest_damaged_during_the_read(joined_session, capsys, arguments):
+    session = joined_session('claude')
+    before = local_state(session)
+    selected = options('--config', session.config, '--client', 'claude', *arguments, '--timeout', '0')
+    on_read = session.on_read
+    on_read.append(lambda: damaged_manifest(session))
+    with raises(setup.ManifestInvalid, match='^session_manifest_invalid$'):
+        cli.run(selected)
+    output = capsys.readouterr()
+    assert (output.out, local_state(session)) == ('', before)
+
+
+def cursor_answer(cursor):
+    return httpx.Response(200, json={'cursor': cursor})
+
+
+def page_answer(cursor, *rows):
+    return httpx.Response(200, json={'cursor': cursor, 'messages': rows})
+
+
+def reply_row(identifier, target):
+    return {'id': identifier, 'session_id': 'peer', 'conversation_id': 'main', 'text': 'reply', 'reply_to': target}
+
+
+def interrupted_answers(session, sent, remaining):
+    """Damage the installation while the last permitted request is in flight."""
+    yield from sent[:-1]
+    damaged_manifest(session)
+    yield sent[-1]
+    yield from remaining
+
+
+@mark.parametrize('interruption', [
+    ((), [cursor_answer('0-0')], [httpx.Response(503)]),
+    ((), [cursor_answer('0-0'), page_answer('1-0')], [httpx.Response(503)]),
+    ((), [cursor_answer('0-0'), page_answer('1-0')],
+     [cursor_answer('2-0'), page_answer('2-0', {'id': '2-0', 'text': 'later'})]),
+    ((), [cursor_answer('2-0'), page_answer('1-0')], [httpx.Response(503)]),
+    (('--session-id', 'native-self'), [cursor_answer('2-0'), page_answer('2-0', reply_row('2-0', '1-0'))],
+     [httpx.Response(503)]),
+    (('--session-id', 'native-self'),
+     [cursor_answer('4-0'), page_answer('4-0', reply_row('3-0', '1-0'), reply_row('4-0', '2-0')), page_answer('1-0')],
+     [httpx.Response(503)])],
+    ids=['cursor', 'wait-error', 'wait-row', 'scan', 'first-lookup', 'next-lookup'])
+def test_receive_refuses_every_further_request_after_damage(joined_session, monkeypatch, capsys, interruption):
+    flags, sent, remaining = interruption
+    session = joined_session('claude')
+    server = Mock(side_effect=interrupted_answers(session, sent, remaining))
+    transport = MockTransport(server)
+    monkeypatch.setattr(httpx, 'Client', partial(HTTP_CLIENT, transport=transport))
+    monkeypatch.setattr(httpx, 'AsyncClient', partial(AsyncClient, transport=transport))
+    command = ['channels', '--config', session.config, '--client', 'claude', *flags]
+    monkeypatch.setattr('sys.argv', [*command, 'receive', '--cursor', '0-0', '--timeout', '30'])
+    before = local_state(session)
+    with raises(SystemExit) as stopped:
+        cli.main()
+    exited = stopped.value
+    output = capsys.readouterr()
+    observed = exited.code, output, local_state(session)
+    assert (observed, server.call_count) == ((1, ('', MANIFEST_INVALID), before), len(sent))
+
+
+@mark.parametrize('client', KNOWN_CLIENTS)
+def test_history_without_a_session_keeps_rows_unmarked_after_repair(joined_session, capsys, client):
+    session = joined_session('claude')
+    register_project(session, 'agy')
+    arguments = ('--config', session.config, '--client', client, 'receive', '--cursor', '0-0', '--timeout', '0')
+    cli.run(options(*arguments))
+    original = capsys.readouterr()
+    with corrupt_manifest(session), raises(setup.ManifestInvalid):
+        cli.run(options(*arguments))
+    cli.run(options(*arguments))
+    restored = capsys.readouterr()
+    text, _ = restored
+    page = json.loads(text)
+    assert (restored, page['messages'], 'unconfirmed' in page) == (original, session.messages, False)
+
+
+@mark.parametrize('client', KNOWN_CLIENTS)
+def test_history_without_a_session_or_manifest_needs_no_installation(client_session, capsys, client):
+    session = client_session
+    root = session.root
+    manifest = root / setup.MANIFEST_FILE
+    manifest.unlink()
+    selected = options('--config', session.config, '--client', client, 'receive', '--cursor', '0-0', '--timeout', '0')
+    cli.run(selected)
+    text, _ = capsys.readouterr()
+    page = json.loads(text)
+    assert (page['messages'], page['reception'], 'unconfirmed' in page) == (session.messages, 'hook_missing', False)
+
+
+def test_history_without_a_selected_client_skips_the_manifest(client_session, monkeypatch, capsys):
+    session = client_session
+    monkeypatch.setenv('CLAUDE_CODE_SESSION_ID', 'claude-id')
+    monkeypatch.setenv('CODEX_THREAD_ID', 'codex-id')
+    read = Mock(wraps=setup.installed_manifest)
+    monkeypatch.setattr(setup, 'installed_manifest', read)
+    selected = options('--config', session.config, 'receive', '--cursor', '0-0', '--timeout', '0')
+    with corrupt_manifest(session):
+        cli.run(selected)
+    text, _ = capsys.readouterr()
+    page = json.loads(text)
+    observed = read.call_count, page['messages'], page['reception']
+    assert observed == (0, session.messages, 'not_open')
 
 
 @MANIFEST_DAMAGES
