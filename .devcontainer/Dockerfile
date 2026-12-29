@@ -51,7 +51,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     shfmt \
     && apt-get clean && rm -rf /var/lib/apt/lists/* \
     # Node.js LTS — Codex CLI infrastructure
-    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && (nodesource_script=$(mktemp) || exit $?; \
+        trap 'rm -f "$nodesource_script"' 0; \
+        trap 'exit 1' HUP INT TERM; \
+        curl -fsSL https://deb.nodesource.com/setup_22.x -o "$nodesource_script" || exit $?; \
+        bash "$nodesource_script" || exit $?) \
     && apt-get install -y --no-install-recommends nodejs \
     && npm install -g @devcontainers/cli \
     && apt-get clean && rm -rf /var/lib/apt/lists/* \
@@ -90,9 +94,14 @@ ENV HOME=/home/${USERNAME} \
 # OOM guard: run the installer from a temp directory (OOM issue when run from Docker root /)
 # =============================================================================
 RUN mkdir /tmp/claude-install && cd /tmp/claude-install \
-    && curl -fsSL https://claude.ai/install.sh | bash \
-    && rm -rf /tmp/claude-install \
+    && claude_script=/tmp/claude-install/install.sh \
+    && trap 'rm -rf -- /tmp/claude-install' 0 \
+    && trap 'exit 1' HUP INT TERM \
+    && curl -fsSL https://claude.ai/install.sh -o "$claude_script" \
+    && bash "$claude_script" \
     && cd ~ \
+    && rm -rf -- /tmp/claude-install \
+    && trap - 0 \
     && claude --version
 
 # =============================================================================
@@ -141,18 +150,29 @@ RUN agy_script=$(mktemp) || exit $?; \
 # project-specific version is needed. Unset = system Node.js (LTS) only.
 # =============================================================================
 RUN if [ -n "${PROJECT_NODE_VERSION}" ]; then \
-        mkdir -p ${NVM_DIR} \
-        && curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash \
-        && . ${NVM_DIR}/nvm.sh \
-        && nvm install ${PROJECT_NODE_VERSION} \
-        && nvm alias project-node ${PROJECT_NODE_VERSION} \
-        && nvm alias default ${PROJECT_NODE_VERSION}; \
+        mkdir -p "${NVM_DIR}" \
+        && (nvm_script=$(mktemp) || exit $?; \
+            trap 'rm -f "$nvm_script"' 0; \
+            trap 'exit 1' HUP INT TERM; \
+            curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh -o "$nvm_script" || exit $?; \
+            bash "$nvm_script" || exit $?) \
+        && . "${NVM_DIR}/nvm.sh" \
+        && nvm install "${PROJECT_NODE_VERSION}" \
+        && nvm alias project-node "${PROJECT_NODE_VERSION}" \
+        && nvm alias default "${PROJECT_NODE_VERSION}"; \
     fi
 
 # =============================================================================
 # Layer 5: uv — Python package manager (pinned for reproducibility)
 # =============================================================================
-RUN curl -LsSf https://astral.sh/uv/0.6.0/install.sh | sh
+RUN uv_script=$(mktemp) || exit $?; \
+    trap 'rm -f "$uv_script"' 0; \
+    trap 'exit 1' HUP INT TERM; \
+    curl -LsSf https://astral.sh/uv/0.6.0/install.sh -o "$uv_script" || exit $?; \
+    sh "$uv_script" || exit $?; \
+    rm -f "$uv_script" || exit $?; \
+    trap - 0; \
+    uv --version
 
 # =============================================================================
 # Layer 6: user configuration (shell, editor, git)

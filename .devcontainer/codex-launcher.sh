@@ -18,10 +18,38 @@ codex_real_version() {
     "$CODEX_REAL_BIN" --version 2>/dev/null | awk '{print $2}' || true
 }
 
+CODEX_CREDENTIAL_RE='ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{16,}|oauth2:[^@[:space:]]+@|x-access-token:[^@[:space:]]+@|[A-Za-z][A-Za-z0-9+.-]*://[^/@:[:space:]]+:[^/@[:space:]]+@|([Bb][Ee][Aa][Rr][Ee][Rr]|[Bb][Aa][Ss][Ii][Cc])[[:space:]]+[^[:space:]]+|_auth(Token)?=[^[:space:]]+'
+
+codex_mask_diagnostic() {
+    local first masked
+    if ! first=$(printf '%s\n' "$1" | LC_ALL=C tr '\000-\011\013-\037\177' ' ' 2>/dev/null | LC_ALL=C sed -n '/[^[:space:]]/{s/^[[:space:]]*//; s/[[:space:]]*$//; p; q;}' 2>/dev/null); then
+        printf '%s\n' "diagnostic masked/unavailable"
+        return 0
+    fi
+    [ -n "$first" ] || { printf '%s\n' "diagnostic masked/unavailable"; return 0; }
+    if masked=$(printf '%s\n' "$first" | LC_ALL=C sed -E "s#$CODEX_CREDENTIAL_RE#<credential>#g" 2>/dev/null) && [ -n "$masked" ]; then
+        printf '%s\n' "$masked"
+    else
+        printf '%s\n' "diagnostic masked/unavailable"
+    fi
+}
+
 codex_latest_version() {
     command -v npm >/dev/null 2>&1 || return 0
-    # A failed lookup yields nothing, even if npm printed a version first.
-    out=$(npm view @openai/codex version 2>/dev/null) || return 0
+    local out
+    # Capture stdout and stderr separately without mktemp; a failed lookup
+    # yields nothing on stdout even if npm printed a version first.
+    out=$(
+        exec 3>&1
+        rc=0
+        err=$(npm view @openai/codex version 2>&1 1>&3) || rc=$?
+        exec 3>&-
+        if [ "$rc" -ne 0 ]; then
+            masked_err=$(codex_mask_diagnostic "$err")
+            echo "codex launcher: npm view failed (exit $rc): $masked_err" >&2
+            exit "$rc"
+        fi
+    ) || return 0
     printf '%s\n' "$out"
 }
 
@@ -40,35 +68,42 @@ codex_healthy() {
 # preserved package -- a failed reinstall must never leave the prefix with no
 # codex at all (npm view can succeed and npm install still fail).
 codex_clean_install() {
-    had_pkg=0
-    rm -rf "$CODEX_NPM_PREFIX"/lib/node_modules/@openai/.codex-* 2>/dev/null || true
+    local had_pkg=0 leftover
+    for leftover in "$CODEX_NPM_PREFIX"/lib/node_modules/@openai/.codex-*; do
+        path_present "$leftover" || continue
+        rm -rf -- "$leftover" || echo "codex launcher: WARN: could not remove leftover staging entry $leftover" >&2
+    done
     # mv would nest the package inside a backup directory that is still there.
-    rm -rf "$bak" || true
+    rm -rf -- "$bak" || true
     if path_present "$bak"; then
         echo "codex launcher: could not clear stale backup $bak; aborting reinstall" >&2
         return 1
     fi
     if path_present "$pkg"; then
         had_pkg=1
-        if ! mv "$pkg" "$bak"; then
+        if ! mv -- "$pkg" "$bak"; then
             echo "codex launcher: could not back up existing install; aborting reinstall" >&2
             return 1
         fi
     fi
     if npm install -g --prefix "$CODEX_NPM_PREFIX" @openai/codex@latest && codex_healthy; then
-        rm -rf "$bak" 2>/dev/null || true
+        if path_present "$bak"; then
+            rm -rf -- "$bak" || echo "codex launcher: WARN: reinstall succeeded but could not remove backup $bak" >&2
+        fi
         return 0
     fi
     if path_present "$bak"; then
         echo "codex launcher: reinstall failed; keeping previous install" >&2
-        if ! ( rm -rf "$pkg" && mkdir -p "$(dirname "$pkg")" && mv "$bak" "$pkg" ); then
+        if ! ( rm -rf -- "$pkg" && mkdir -p -- "$(dirname -- "$pkg")" && mv -- "$bak" "$pkg" ); then
             echo "codex launcher: failed to restore previous install from $bak" >&2
         fi
     elif [ "$had_pkg" -eq 1 ]; then
         echo "codex launcher: reinstall failed; backup $bak missing, leaving $pkg untouched" >&2
     else
         echo "codex launcher: reinstall failed; no previous install to keep" >&2
-        rm -rf "$pkg" 2>/dev/null || true
+        if path_present "$pkg"; then
+            rm -rf -- "$pkg" || echo "codex launcher: WARN: could not clean partial install $pkg" >&2
+        fi
     fi
     return 1
 }
@@ -81,11 +116,13 @@ codex_clean_install() {
 #   3  latest version not checked (npm missing, or registry unreachable while
 #      the real binary is executable); the current install is left as it is.
 #      Registry unreachable with no executable binary: a reinstall is tried.
-#   4  reinstall failed, or was aborted before npm ran because the stale backup
-#      could not be cleared or the package could not be moved to it; an
-#      installed codex (normally the previous one) still runs
-#   5  reinstall failed or was aborted as in 4; no working codex is installed
-# Any other non-zero status is an unexpected failure.
+#   4  reinstall failed, was aborted before npm ran (stale backup could not
+#      be cleared or package could not be moved to it), or backup recovery
+#      failed; an installed codex (normally the previous one) still runs
+#   5  reinstall failed, was aborted, or backup recovery failed as in 4; no
+#      working codex is installed
+# Any other non-zero status is an unexpected failure (for example, flock or
+# lock-file I/O failure).
 codex_update_if_needed() {
     [ "${SKIP_CODEX_UPDATE:-}" = "1" ] && return 0
     command -v npm >/dev/null 2>&1 || return 3
@@ -118,17 +155,26 @@ codex_update_if_needed() {
 codex_recover_backup() {
     path_present "$bak" || return 0
     if ! codex_healthy; then
-        rm -rf "$pkg" && mkdir -p "$(dirname "$pkg")" && mv "$bak" "$pkg"
+        if ! ( rm -rf -- "$pkg" && mkdir -p -- "$(dirname -- "$pkg")" && mv -- "$bak" "$pkg" ); then
+            echo "codex launcher: failed to restore interrupted backup from $bak" >&2
+            codex_healthy && return 4
+            return 5
+        fi
     else
-        rm -rf "$bak"
+        if ! rm -rf -- "$bak"; then
+            echo "codex launcher: could not clear stale backup $bak" >&2
+            codex_healthy && return 4
+            return 5
+        fi
     fi
 }
 
 codex_update_locked() {
     if command -v flock >/dev/null 2>&1; then
-        ( flock 9 || exit 1; codex_recover_backup && codex_update_if_needed ) 9>"$CODEX_LOCK"
+        ( flock 9 || exit 1; codex_recover_backup || exit $?; codex_update_if_needed ) 9>"$CODEX_LOCK"
     else
-        codex_recover_backup && codex_update_if_needed
+        codex_recover_backup || return $?
+        codex_update_if_needed
     fi
 }
 

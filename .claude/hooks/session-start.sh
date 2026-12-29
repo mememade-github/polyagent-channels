@@ -13,8 +13,33 @@ CONTEXT=""
 # 1. Git status summary
 if command -v git &>/dev/null && [ -e "$ACTUAL_ROOT/.git" ]; then
   BRANCH=$(git -C "$ACTUAL_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null) || BRANCH="unknown"
-  DIRTY=$(git -C "$ACTUAL_ROOT" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
-  CONTEXT="${CONTEXT}Git branch: ${BRANCH} (${DIRTY} uncommitted changes)${NL}"
+  STATUS_RAW=$(
+    exec 3>&1
+    STATUS_ERR=$(git -C "$ACTUAL_ROOT" status --porcelain 2>&1 1>&3)
+    STATUS_RC=$?
+    FIRST_ERR="${STATUS_ERR%%$'\n'*}"
+    FIRST_ERR=$(printf '%s' "$FIRST_ERR" | LC_ALL=C tr '[:cntrl:]' ' ' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    printf '\n%d:%s' "$STATUS_RC" "$FIRST_ERR" >&3
+  )
+  STATUS_META="${STATUS_RAW##*$'\n'}"
+  STATUS_OUT="${STATUS_RAW%"$STATUS_META"}"
+  STATUS_OUT="${STATUS_OUT%$'\n'}"
+  STATUS_RC="${STATUS_META%%:*}"
+  FIRST_ERR="${STATUS_META#*:}"
+  if [ "$STATUS_RC" -eq 0 ]; then
+    if [ -z "$STATUS_OUT" ]; then
+      DIRTY_LABEL="0 uncommitted changes"
+    else
+      STATUS_OUT="${STATUS_OUT%$'\n'}"
+      DIRTY=$(printf '%s\n' "$STATUS_OUT" | wc -l | tr -d ' ')
+      DIRTY_LABEL="${DIRTY} uncommitted changes"
+    fi
+  elif [ -n "$FIRST_ERR" ]; then
+    DIRTY_LABEL="git status failed: ${FIRST_ERR}"
+  else
+    DIRTY_LABEL="git status failed (exit ${STATUS_RC})"
+  fi
+  CONTEXT="${CONTEXT}Git branch: ${BRANCH} (${DIRTY_LABEL})${NL}"
 fi
 
 # 2. Active WIP tasks — resume only when the current request permits

@@ -21,7 +21,9 @@
 #   .claude/skills/       → .agents/skills/       (directory copy)
 #   .claude/agents/<X>.md → .agents/skills/<X>/SKILL.md  (file → skill directory)
 #
-# Excluded: .claude/hooks/ (Codex uses .codex/hooks/), .claude/settings.json.
+# Excluded: .claude/hooks/ (Codex sources .claude/hooks/pre-push-gate-core.sh
+# from .codex/hooks/pre-push-gate.sh; Antigravity runs .claude/hooks/ through
+# .agents/hooks/claude-hooks-adapter.sh), .claude/settings.json.
 # Symlinks are rejected in the generated trees, in their .claude/ sources, and
 # as .agents itself. Comparison covers the content and file modes of the
 # generated trees. A failed find, diff, or stat stops the script before it

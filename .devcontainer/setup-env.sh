@@ -121,23 +121,41 @@ WS="/workspaces"
 if ! workspace_marker_ok "$WS"; then
     echo "      ERROR: /workspaces has no project marker; set HOST_WORKSPACE_PATH for docker compose entrypoints"
 fi
+warn_on_failure() {
+    local label=$1
+    shift
+    local err first
+    if ! err=$("$@" 2>&1 >/dev/null); then
+        first="${err%%$'\n'*}"
+        echo "      WARN: $label${first:+: $first}" >&2
+    fi
+}
+
 # Compatibility measure for mounts whose files appear owned by a user other
 # than the container user (e.g. root:root on 9p/drvfs), where Git refuses the
 # repository for dubious ownership. Limit: '*' turns Git's ownership check off
 # for every directory this user opens, on any filesystem, not only those mounts.
-git config --global safe.directory '*' 2>/dev/null || true
+warn_on_failure "could not set git safe.directory '*'" git config --global safe.directory '*'
 
 # Include linked worktrees and nested application repos; skip dependency trees.
-while IFS= read -r -d '' gitdir; do
-    repo=$(dirname "$gitdir")
-    git -C "$repo" config core.filemode false || { echo "ERROR: cannot configure $repo" >&2; exit 1; }
-done < <(find "$WS" \( -name node_modules -o -name .venv \) -prune -o -name .git -prune -print0)
+exec 3< <(find "$WS" \( -name node_modules -o -name .venv \) -prune -o -name .git -prune -print0)
+find_pid=$!
+while IFS= read -r -d '' gitdir <&3; do
+    repo=$(dirname -- "$gitdir")
+    git -C "$repo" config core.filemode false 3<&- || { echo "ERROR: cannot configure $repo" >&2; exit 1; }
+done
+exec 3<&-
+find_rc=0
+wait "$find_pid" || find_rc=$?
+if [ "$find_rc" -ne 0 ]; then
+    echo "      WARN: workspace repository scan exited $find_rc; some repositories under $WS may not have core.filemode=false" >&2
+fi
 
 
 # Command history
 if [ -d /commandhistory ]; then
     export HISTFILE=/commandhistory/.bash_history
-    touch "$HISTFILE" 2>/dev/null || true
+    warn_on_failure "could not touch $HISTFILE" touch "$HISTFILE"
 fi
 echo "      Done"
 
@@ -147,12 +165,30 @@ echo "      Done"
 step "SSH setup..."
 SSH_DIR="${HOME}/.ssh"
 if [ -d "$SSH_DIR" ]; then
-    chmod 700 "$SSH_DIR" 2>/dev/null || true
-    find "$SSH_DIR" -type f -name "*.pub" -exec chmod 644 {} \; 2>/dev/null || true
-    find "$SSH_DIR" -type f -name "known_hosts*" -exec chmod 644 {} \; 2>/dev/null || true
-    find "$SSH_DIR" -type f ! -name "*.pub" ! -name "known_hosts*" ! -name "config" -exec chmod 600 {} \; 2>/dev/null || true
-    [ -f "$SSH_DIR/config" ] && chmod 644 "$SSH_DIR/config" 2>/dev/null || true
-    if find "$SSH_DIR" -type f -print -quit | grep -q .; then
+    warn_on_failure "could not chmod 700 $SSH_DIR" chmod 700 "$SSH_DIR"
+    warn_on_failure "could not chmod 644 public keys in $SSH_DIR" find "$SSH_DIR" -type f -name "*.pub" -exec chmod 644 {} +
+    warn_on_failure "could not chmod 644 known_hosts in $SSH_DIR" find "$SSH_DIR" -type f -name "known_hosts*" -exec chmod 644 {} +
+    warn_on_failure "could not chmod 600 private files in $SSH_DIR" find "$SSH_DIR" -type f ! -name "*.pub" ! -name "known_hosts*" ! -name "config" -exec chmod 600 {} +
+    if [ -f "$SSH_DIR/config" ]; then
+        warn_on_failure "could not chmod 644 $SSH_DIR/config" chmod 644 "$SSH_DIR/config"
+    fi
+    ssh_scan_rc=0
+    # Capture scan stderr separately from stdout so an unreadable $SSH_DIR
+    # is never misreported as an empty directory.
+    ssh_first_file=$(
+        exec 3>&1
+        ssh_inner_rc=0
+        ssh_inner_err=$(find "$SSH_DIR" -type f -printf '1\n' -quit 2>&1 1>&3) || ssh_inner_rc=$?
+        exec 3>&-
+        if [ "$ssh_inner_rc" -ne 0 ]; then
+            ssh_first_err="${ssh_inner_err%%$'\n'*}"
+            echo "      WARN: could not scan $SSH_DIR (exit $ssh_inner_rc)${ssh_first_err:+: $ssh_first_err}" >&2
+            exit "$ssh_inner_rc"
+        fi
+    ) || ssh_scan_rc=$?
+    if [ "$ssh_scan_rc" -ne 0 ]; then
+        :
+    elif [ -n "$ssh_first_file" ]; then
         echo "      SSH files found"
     else
         echo "      No SSH files (optional)"
@@ -246,16 +282,18 @@ else
             echo "      WARN: could not check the latest Codex version (npm missing or registry unreachable); continuing with ${AFTER:-unknown}"
             ;;
         4)
-            echo "      WARN: Codex reinstall failed or was aborted; continuing with installed ${AFTER:-unknown} (normally the previous version)"
+            echo "      WARN: Codex update or backup recovery failed; continuing with installed ${AFTER:-unknown} (normally the previous version)"
             ;;
         5)
-            echo "      WARN: Codex reinstall failed; no working codex is installed"
+            echo "      WARN: Codex update or backup recovery failed; no working codex is installed"
             ;;
         *)
             echo "      WARN: Codex update failed (status $CODEX_UPDATE_STATUS); continuing with ${AFTER:-unknown}"
             ;;
     esac
-    if [ "$CODEX_UPDATE_STATUS" != 0 ] && [ "$CODEX_UPDATE_STATUS" != 3 ]; then
+    if [ "$CODEX_UPDATE_STATUS" = 0 ] || [ "$CODEX_UPDATE_STATUS" = 3 ]; then
+        LC_ALL=C grep -a '^codex launcher: ' "$CODEX_UPDATE_LOG" | LC_ALL=C sed 's/^/      /' || true
+    else
         tail -20 "$CODEX_UPDATE_LOG" | sed 's/^/      npm: /'
     fi
     rm -f "$CODEX_UPDATE_LOG"

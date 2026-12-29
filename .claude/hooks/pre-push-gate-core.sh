@@ -164,7 +164,10 @@ visible_config() (
   cd / || exit
   for step in "${STEPS[@]}"; do
     step=${step//$DIRECTORY_MARK/"$PWD"}
-    cd -- "$step" >/dev/null 2>&1 || { printf 'cannot enter %q' "$step"; exit 1; }
+    cd -- "$step" >/dev/null 2>&1 || {
+      printf 'cannot enter %q\n' "$step" | mask_credentials "cannot enter (path masked/unavailable)"
+      exit 1
+    }
   done
   INVOCATION=("${INVOCATION[@]//$DIRECTORY_MARK/"$PWD"}")
   # A failing git can already have printed config, so the cause is the last line.
@@ -181,7 +184,8 @@ visible_config() (
     } 3>&1
     status=$?
     message=$(printf '%s\n' "${message%%$'\n'*}" | mask_credentials "diagnostic masked/unavailable")
-    printf '\n%s' "$(failure_cause "git exited $status; $message ($(describe_invocation))")"
+    invocation=$(printf '%s\n' "$(describe_invocation)" | mask_credentials "invocation masked/unavailable")
+    printf '\n%s' "$(failure_cause "git exited $status; $message ($invocation)")"
     exit 1
   ) || { printf '%s' "${config##*$'\n'}"; exit 1; }
   printf '%s\n' "$config"

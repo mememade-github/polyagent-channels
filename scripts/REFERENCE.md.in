@@ -1089,7 +1089,7 @@ docker compose --env-file .devcontainer/.env -f "<old-compose-file>" up -d --no-
 
 ## DevContainer lifecycle
 
-See the [upstream lifecycle reference](https://github.com/mememade-github/polyagent-devcontainer/blob/71e50c29cced723fb6d1c910092aeedf1d30376c/REFERENCE.md#devcontainer-lifecycle) for the base.
+See the [upstream lifecycle reference](https://github.com/mememade-github/polyagent-devcontainer/blob/d60fbd65609f46122f7fc7074d063d34cdf8d029/REFERENCE.md#devcontainer-lifecycle) for the base.
 The imported base files cite REFERENCE sections that this file does not
 have: Hooks, Codex sandbox bypass, Runtime layout and Tool versioning policy.
 They are sections of that upstream reference.
