@@ -81,7 +81,6 @@ The following exceptions retain existing Python/library idioms at the named boun
 | [C009](#c009) | `cli.TrackedTopicRead` stores the saved topic file path (`_path`) and the initial state (`_before`) captured together by one lookup at the start of a read. Filtering, eviction checks and redelivery marking use `_before` throughout the read, while settlement locks `_path` and merges against the latest state there; a concurrent `ack` can change the pending set and a concurrent `close` can remove the file before settlement, so separating or re-looking up these two values would change the read's contract. | Keep only these two fields from the same initial topic lookup together in `cli.TrackedTopicRead`. Do not add other state or re-lookup behavior, and do not extend this exception to other read modes or classes. |
 | [S010](#s010) | `cli.DirectConnect` subclasses websockets' `connect` only to override `process_redirect`, the hook through which the library decides whether to follow a redirect. | Keep it stateless and limited to refusing redirects, so the shared key never reaches another address. |
 | [Dependency injection](#dependency-injection), [logical dependency](#logical-dependency) | `persistence.configure_storage()` sets the module's Redis client and storage limits with `global`, once, from `server.create_app()`. FastMCP's `mcp.tool()` registers module functions and `StreamableHTTPSessionManager.run()` runs once per process, so the service is a single module-level application and passing a storage object would not make it reusable. | `create_app()` is the only caller and this is the package's only `global`. A second `create_app()` in one process is unsupported. Tests replace `persistence.redis` directly. |
-| [One assertion](#one-assert) | A test may compare the outcomes of one behavior as one tuple, `assert (a, b) == (x, y)`; pytest's assertion rewriting reports which element differs. `tests/test_identity_conversations.py::test_shared_auth_never_looks_up_redis_identity` also checks the response and that Redis identity lookup was never awaited in the same request. | A tuple holds only the outcomes of one behavior, including the setup checks it depends on; independently triggered behaviors get their own tests. Do not chain conditions with `and` in one assert, and do not split a scenario solely to satisfy an assertion count. |
 
 ## Supplied code guide
 
@@ -188,8 +187,7 @@ The following exceptions retain existing Python/library idioms at the named boun
 
 #### Tests
 
-- <a id="one-assert"></a>One assertion per test, interpreted under [No proof by form](#core-principles) and the [project guidance on grouping observations](#specific-guide-conflicts).
-- For readable, fast, independent and repeatable tests, see [behavioral rule 5](../../../AGENTS.md#5-lean-falsification-and-mandatory-double-check).
+- Follow [behavioral rule 5](../../../AGENTS.md#5-lean-falsification-and-mandatory-double-check) when writing or reviewing tests.
 
 #### Code smells
 
