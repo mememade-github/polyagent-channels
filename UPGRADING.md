@@ -4,6 +4,18 @@ The procedure, backup and rollback are in
 [REFERENCE.md § Upgrade and rollback](REFERENCE.md#upgrade-and-rollback). This
 file lists only what a release needs beyond that procedure.
 
+## 0.4.15
+
+### Upgrading from 0.4.14 or earlier — container rebuild required
+
+Rebuild once on 0.4.15 using the [upgrade procedure](REFERENCE.md#upgrade-and-rollback).
+The image now runs downloaded installers from temporary files and reports
+more detail when the Codex launcher or startup script encounters a problem.
+From 0.4.13 or earlier, the same rebuild also supplies `shfmt` for the pre-push
+gate. You can skip 0.4.14.
+
+Restart the agent sessions and run the [rebuild check](#rebuild-check).
+
 ## 0.4.14
 
 ### Upgrading from 0.4.13 or earlier — container rebuild required
@@ -14,13 +26,16 @@ script. Recreate the service container from it with the
 [upgrade procedure](REFERENCE.md#upgrade-and-rollback), then start the agent
 sessions again in the new container.
 
-To confirm, run `bash .devcontainer/verify-template.sh` there from the root of
+### Rebuild check
+
+Run `bash .devcontainer/verify-template.sh` in the new container from the root of
 the Git checkout. Expect status 0. If the check exits 2 naming `shfmt` as
 missing, or if session-start context reports `shfmt` or `agy` not found in
 container, check the session's `PATH` and confirm that the service container was
 recreated from the rebuilt image.
 
-Until the rebuild, session-start context reports `shfmt not found in container`.
+If `shfmt` is missing from the container's `PATH`, session-start context
+reports `shfmt not found in container`.
 The gate still blocks a command whose text matches a credential pattern, but
 reports one that contains `git` and `push` as not checked and does not read the
 stored Git configuration, so a credential stored there does not block a push.
