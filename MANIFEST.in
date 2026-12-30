@@ -5,7 +5,7 @@ recursive-include tests *.py
 recursive-include src/polyagent_channels *.lua
 
 include AGENTS.md PROJECT.md REFERENCE.md UPGRADING.md DEVCONTAINER-BASE.md
-include map/AGENTS.md map/CONTEXT.md
+include map/AGENTS.md map/CONTEXT.md map/CODE-GUIDE.md
 include .claude/rules/project/polyagent-channels.md
 include .devcontainer/Dockerfile.channels
 exclude .devcontainer/verify-template.sh

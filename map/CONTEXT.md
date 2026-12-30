@@ -58,6 +58,7 @@ outside the checkout too. Never put a running project's installed entries in a r
   Check the installed archive from the served download after rebuilding.
 - **Impact.** Follow [document generation](../scripts/render_docs.py) for changes
   to help, defaults or policy and check [derived documents](../tests/test_documents.py).
+  Keep the [code guide](CODE-GUIDE.md) in the [source distribution](../MANIFEST.in).
   A change to the project rule flows through [mirror sync](../scripts/sync-agents-mirror.sh).
 - **Boundary.** The [upstream pin](../DEVCONTAINER-BASE.md#shared-paths)
   has a separate update path. A release of client code alone leaves the

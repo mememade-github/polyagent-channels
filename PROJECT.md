@@ -46,7 +46,7 @@ See [Configuration](REFERENCE.md#configuration-devcontainerenv), [Shared key](RE
 - **Forward proxy reached over TLS**: with a proxy address that starts with `https://`, the proxy's own certificate is not checked by the rule in [Network exposure](REFERENCE.md#network-exposure), which then covers only the service's certificate inside the tunnel. Run with public certificates on both: HTTP requests passed and created a temporary authority file under `/tmp` while they ran; `listen` passed only where the system's authorities, `SSL_CERT_FILE` or `SSL_CERT_DIR` vouched for the proxy; `listen` reports a proxy certificate it refuses as `cause=certificate_not_trusted` with the service's address.
 - **Large modules** include [setup.py](src/polyagent_channels/setup.py) and [cli.py](src/polyagent_channels/cli.py). When changing the installer or receiver, follow the ownership and packaging paths in the [change guide](#change-guide).
 - **Redis advisory**: Redis 7.4.11 falls under CVE-2025-46686, which the supplier disputes: an authenticated client can make Redis allocate memory with a multi-bulk command of many arguments, and the record lists versions through 8.0.3. See [Network exposure](REFERENCE.md#network-exposure) for Redis access; the service itself sends fixed commands. The risk is accepted.
-- **Remaining guide exceptions**: listed with their limits in [Specific guide conflicts](.claude/rules/project/polyagent-channels.md#specific-guide-conflicts).
+- **Remaining guide exceptions**: listed with their limits in [Specific guide conflicts](map/CODE-GUIDE.md#specific-guide-conflicts).
 
 ## Distribution
 
