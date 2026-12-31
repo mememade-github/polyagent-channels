@@ -1891,6 +1891,35 @@ def test_pending_message_removed_by_retention_is_reported_and_never_confirmed(co
             and cleared['pending'] == [] and cleared['cursor'] == '2-0')
 
 
+def test_receive_reports_the_topic_closed_during_its_read(connection_client):
+    session = connection_client
+    session.invoke('connect')
+    target = {'channel': 'general', 'conversation_id': 'main'}
+    path = exchange.owned_state(session.directory, 'native-self', target)
+    session.on_read.append(lambda: exchange.close_state(path, target))
+
+    with pytest.raises(ValueError, match='^session_topic_replaced$'):
+        session.invoke('receive', '--timeout', '0')
+
+
+def test_eviction_uses_the_starting_position_but_settlement_keeps_a_concurrent_ack(connection_client):
+    session = connection_client
+    session.invoke('connect')
+    add_peer_rows(session, 'main', 'work', 1)
+    session.invoke('receive', '--timeout', '0')
+    lost = session.messages.pop()['id']
+    target = {'channel': 'general', 'conversation_id': 'main'}
+    session.on_read.append(lambda: exchange.ack_exchange(session.directory, 'native-self', target, lost))
+
+    page = session.invoke('receive', '--timeout', '0')
+
+    assert page['evicted_pending'] == [lost]
+    assert page['unconfirmed'] == []
+    saved = exchange.read_state(exchange.owned_state(session.directory, 'native-self', target))
+    assert saved['pending'] == []
+    assert saved['cursor'] == lost
+
+
 def test_ack_during_another_read_is_not_undone_by_that_read(connection_client, monkeypatch):
     session = connection_client
     session.invoke('connect')
