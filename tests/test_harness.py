@@ -1731,6 +1731,19 @@ def test_install_leaves_no_lock_file_anywhere(artifact, tmp_path):
     assert not [path for path in tmp_path.rglob('*.lock')] and not list(project.glob('.channels*'))
 
 
+def test_failing_command_shares_the_root_then_releases_its_lock(tmp_path):
+    shared_probe = fcntl.LOCK_SH | fcntl.LOCK_NB
+    with (pytest.raises(RuntimeError, match='command failed'),
+          lifecycle_lock(tmp_path),
+          setup.directory_lock(tmp_path, shared_probe)):
+        raise RuntimeError('command failed')
+
+    with (lifecycle_lock(tmp_path, exclusive=True),
+          pytest.raises(BlockingIOError),
+          setup.directory_lock(tmp_path, shared_probe)):
+        pytest.fail('a command entered during an installation change')
+
+
 def test_second_exclusive_lock_is_refused_while_the_first_is_held(tmp_path):
     root = tmp_path / 'root'
     root.mkdir()
