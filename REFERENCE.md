@@ -322,7 +322,7 @@ If any session or topic is unaccounted for, defer the last removal.
 In each session set SESSION to its ID and CHANNEL and CONVERSATION to each
 saved topic's channel and conversation_id. Read a page:
 
-    "$CHANNELS" --session-id "$SESSION" receive "$CHANNEL" --conversation-id "$CONVERSATION" --timeout 0
+    "$CHANNELS" --session-id="$SESSION" receive --conversation-id="$CONVERSATION" --timeout 0 -- "$CHANNEL"
 
 Handle that page before repeating. Reply or ack only completed work. If more
 is true, read again. Stop if the page stalls on unresolved work. Keep its IDs
@@ -338,7 +338,7 @@ before catch-up. Leave intentionally unjoined topics unjoined.
 For each recorded session and topic set ID to the recorded status cursor,
 or use 0-0 for all retained history if the position is missing:
 
-    "$CHANNELS" --session-id "$SESSION" receive "$CHANNEL" --conversation-id "$CONVERSATION" --cursor "$ID" --timeout 0
+    "$CHANNELS" --session-id="$SESSION" receive --conversation-id="$CONVERSATION" --cursor="$ID" --timeout 0 -- "$CHANNEL"
 
 Review each page and check for duplicates before acting. Set ID to the
 returned cursor and repeat while more is true. For unjoined topics keep
