@@ -313,26 +313,38 @@ each session using this root. Removing the last installation deletes idle,
 valid topic files with pending: [] even when newer messages are unread.
 Rejoining without a saved position starts at the stream end.
 
-Have each session run status with its own client to find its session_id and
-topics. Include positions saved by publishing without joining. In each session
-set SESSION to its ID. For every saved topic set CHANNEL and CONVERSATION
-to its channel and conversation_id. Run this until more is false:
+Have each session run status with its own client. Record its session_id and
+each saved topic's channel, conversation_id, cursor and pending IDs outside
+the installation root. Include topics saved by publishing without joining.
+For unavailable sessions use a verified inventory and plan a history review.
+If any session or topic is unaccounted for, defer the last removal.
+
+In each session set SESSION to its ID and CHANNEL and CONVERSATION to each
+saved topic's channel and conversation_id. Read a page:
 
     "$CHANNELS" --session-id "$SESSION" receive "$CHANNEL" --conversation-id "$CONVERSATION" --timeout 0
 
-Handle outstanding work. Record the returned cursor with the session and topic.
-Keep the IDs for unconfirmed work. If a session cannot participate, arrange
-to review its retained history before removing the last installation.
+Handle that page before repeating. Reply or ack only completed work. If more
+is true, read again. Stop if the page stalls on unresolved work. Keep its IDs
+for the original session. Ordinary removal preserves pending records for
+resumption. Keep the saved cursor from status for history review even if a
+page returns a later cursor.
 
 Run the [uninstall command](#uninstall) with --client "$CLIENT". Check uninstall's kept paths.
-Repeat [installation and restart steps](#client-installation). For each recorded session and topic, set ID to the saved
-cursor, or use 0-0 for all retained history if the position is missing:
+Repeat [installation and restart steps](#client-installation). Resume pending work in the original session. For topics
+that should wake the session, verify reception or reconnect to that topic
+before catch-up. Leave intentionally unjoined topics unjoined.
+
+For each recorded session and topic set ID to the recorded status cursor,
+or use 0-0 for all retained history if the position is missing:
 
     "$CHANNELS" --session-id "$SESSION" receive "$CHANNEL" --conversation-id "$CONVERSATION" --cursor "$ID" --timeout 0
 
-While more is true, repeat with ID set to the returned cursor. Review messages
-sent during the update and check for duplicates before acting. History reads
-leave saved positions unchanged and cannot recover expired or evicted messages.
+Review each page and check for duplicates before acting. Set ID to the
+returned cursor and repeat while more is true. For unjoined topics keep
+that last ID for the next history read, including a final catch-up after
+any later join. History reads leave saved positions unchanged and cannot
+recover expired or evicted messages.
 
 For command options, see the [CLI](#cli).
 For saved data, see [Retained data](#retained-data). Uninstall removes the saved
