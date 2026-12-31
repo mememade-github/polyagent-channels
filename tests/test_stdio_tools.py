@@ -504,6 +504,23 @@ def test_codex_connect_restarts_when_receiver_slot_is_already_free(tmp_path, mon
     assert (result['isError'], len(started), started[0][-1]) == (False, 1, 'watch')
 
 
+def test_free_slot_allows_restart_only_after_the_new_watch_reports(tmp_path):
+    options = adapter_options(tmp_path, 'codex')
+    session = 'thread-starting'
+    directory = exchange.session_directory(options.state_dir, session)
+    directory.mkdir(parents=True)
+    with exchange.receiver_slot(directory) as held:
+        assert held
+    report = directory / 'last-hook.json'
+    exchange.write_state(report, {'session_id': session, 'state': 'absent'})
+    entry = (SimpleNamespace(poll=lambda: None), stdio_tools.report_stamp(report))
+    receivers = stdio_tools.Receivers()
+
+    assert receivers.needs_restart(options, session, entry) is False
+    exchange.write_state(report, {'session_id': session, 'state': 'waiting'})
+    assert receivers.needs_restart(options, session, entry) is True
+
+
 def test_wait_for_first_report_waits_past_stale_report_until_refreshed(tmp_path, monkeypatch):
     import threading
     import time
