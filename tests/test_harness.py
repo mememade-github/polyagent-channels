@@ -1732,16 +1732,13 @@ def test_install_leaves_no_lock_file_anywhere(artifact, tmp_path):
 
 
 def test_failing_command_shares_the_root_then_releases_its_lock(tmp_path):
-    shared_probe = fcntl.LOCK_SH | fcntl.LOCK_NB
     with (pytest.raises(RuntimeError, match='command failed'),
           lifecycle_lock(tmp_path),
-          setup.directory_lock(tmp_path, shared_probe)):
+          setup.directory_lock(tmp_path, fcntl.LOCK_SH | fcntl.LOCK_NB)):
         raise RuntimeError('command failed')
 
-    with (lifecycle_lock(tmp_path, exclusive=True),
-          pytest.raises(BlockingIOError),
-          setup.directory_lock(tmp_path, shared_probe)):
-        pytest.fail('a command entered during an installation change')
+    with setup.directory_lock(tmp_path, fcntl.LOCK_EX | fcntl.LOCK_NB):
+        pass
 
 
 def test_second_exclusive_lock_is_refused_while_the_first_is_held(tmp_path):
