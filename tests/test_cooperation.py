@@ -189,6 +189,16 @@ def test_unknown_reply_target_still_wakes(tmp_path):
     assert notice(path, [{'id': '5-0', 'session_id': 'native-b', 'reply_to': '3-0', 'text': 'evicted target'}]) is not None
 
 
+def test_explicit_recipient_still_limits_a_reply_after_target_eviction(tmp_path):
+    path = opened(tmp_path)
+    reply = {'id': '5-0', 'session_id': 'native-b', 'reply_to': '3-0', 'to': 'native-c', 'text': 'forwarded'}
+    reader = {'session_id': 'native-a', 'name': None}
+
+    assert notice(path, [reply]) is None
+    assert exchange.read_state(path)['notified'] == reply['id']
+    assert cli.addressed_row(reply, None, reader)['for_you'] is False
+
+
 @pytest.mark.parametrize('recipient, wakes', [('native-a', True), ('member-a', True), ('member-b', False)])
 def test_recipient_selects_the_receiver(tmp_path, recipient, wakes):
     path = opened(tmp_path)
