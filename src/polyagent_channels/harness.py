@@ -158,16 +158,19 @@ each session using this root. Removing the last installation deletes idle,
 valid topic files with pending: [] even when newer messages are unread.
 Rejoining without a saved position starts at the stream end.
 
-Have each session run status with its own client. Record its session_id and
+Have each session run status with its own client. Verify that its url matches
+the trusted service for this installation. Record that URL, its session_id and
 each saved topic's channel, conversation_id, cursor and pending IDs outside
 the installation root. Include topics saved by publishing without joining.
 For unavailable sessions use a verified inventory and plan a history review.
 If any session or topic is unaccounted for, defer the last removal.
 
-In each session set SESSION to its ID and CHANNEL and CONVERSATION to each
-saved topic's channel and conversation_id. Read a page:
+In each session set SERVICE to that verified URL, SESSION to its ID and
+CHANNEL and CONVERSATION to the saved topic's channel and conversation_id.
+Specify the address explicitly so a channel name cannot change the service
+the client reads. Read one page.
 
-    "$CHANNELS" --session-id="$SESSION" receive --conversation-id="$CONVERSATION" --timeout 0 -- "$CHANNEL"
+    "$CHANNELS" --url="$SERVICE" --session-id="$SESSION" receive --conversation-id="$CONVERSATION" --timeout 0 -- "$CHANNEL"
 
 Handle that page before repeating. Reply or ack only completed work. If more
 is true, read again. Stop if the page stalls on unresolved work. Keep its IDs
@@ -176,14 +179,16 @@ resumption. Keep the saved cursor from status for history review even if a
 page returns a later cursor.
 
 Run the uninstall command with --client "$CLIENT". Check uninstall's kept paths.
-Repeat steps 1 and 2. Resume pending work in the original session. For topics
+Repeat steps 1 and 2. Check that status still reports the recorded URL and
+set SERVICE to that URL again. Stop on a mismatch.
+Resume pending work in the original session. For topics
 that should wake the session, verify reception or reconnect to that topic
 before catch-up. Leave intentionally unjoined topics unjoined.
 
 For each recorded session and topic set ID to the recorded status cursor,
-or use 0-0 for all retained history if the position is missing:
+or use 0-0 for all retained history if the position is missing.
 
-    "$CHANNELS" --session-id="$SESSION" receive --conversation-id="$CONVERSATION" --cursor="$ID" --timeout 0 -- "$CHANNEL"
+    "$CHANNELS" --url="$SERVICE" --session-id="$SESSION" receive --conversation-id="$CONVERSATION" --cursor="$ID" --timeout 0 -- "$CHANNEL"
 
 Review each page and check for duplicates before acting. Set ID to the
 returned cursor and repeat while more is true. For unjoined topics keep
