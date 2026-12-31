@@ -26,7 +26,7 @@ def test_product_document_links():
     lock = json.loads((ROOT / 'devcontainer-base.lock.json').read_text(encoding='utf-8'))
     upstream = {ROOT / name for name in lock['blobs']}
     pages = {path: document(path) for path in paths if path.suffix == '.md'}
-    destinations = {path: set() for path in paths if path.is_file()}
+    destinations = dict.fromkeys(path for path in paths if path.is_file())
     destinations.update({path: anchors(page) for path, page in pages.items()})
     assert {path.relative_to(ROOT): errors for path in pages.keys() - upstream
             if (errors := broken_links(path, pages[path], destinations))} == {}
@@ -57,7 +57,11 @@ def has_destination(source, url, destinations):
     target = source
     if url.path:
         target = (source.parent / unquote(url.path)).resolve()
-    return target in destinations and (not url.fragment or unquote(url.fragment) in destinations[target])
+    if target not in destinations:
+        return False
+    # Only Markdown has a known fragment syntax, even on a page without headings.
+    page_anchors = destinations[target]
+    return page_anchors is None or not url.fragment or unquote(url.fragment) in page_anchors
 
 
 def test_documents_match_definitions():
