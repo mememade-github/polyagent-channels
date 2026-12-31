@@ -954,6 +954,9 @@ it, with no gap notice. For empty and filtered pages and subscription cursors, u
 4096 connections. A listening session holds one connection for each topic it joined
 while waiting; each WebSocket subscription holds one. 256 sessions listening on
 all 16 joined topics fill the pool. Exhaustion uses the [protocol's Redis failure response](#http-websocket-and-mcp) and also refuses publishes until a read ends.
+While the pool is full, `/health` can return HTTP 503 even when Redis is running.
+Repeated failures can make the [Compose health check](.devcontainer/docker-compose.yml)
+mark the service unhealthy.
 
 **Remembered sessions.** Each announcement also refreshes a record of its
 session that expires 7 days after the session's last announcement,
