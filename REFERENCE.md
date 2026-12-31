@@ -308,8 +308,33 @@ at the same root restores Claude and Codex bindings. For Antigravity, see [Lost 
 
 ### Updating a client
 
-To update this client after the service is upgraded, remove it with the [removal command](#uninstall) plus --client "$CLIENT", then repeat [installation and restart steps](#client-installation). Check uninstall's kept paths.
+To update this client after the service is upgraded, first coordinate with
+each session using this root. Removing the last installation deletes idle,
+valid topic files with pending: [] even when newer messages are unread.
+Rejoining without a saved position starts at the stream end.
 
+Have each session run status with its own client to find its session_id and
+topics. Include positions saved by publishing without joining. In each session
+set SESSION to its ID. For every saved topic set CHANNEL and CONVERSATION
+to its channel and conversation_id. Run this until more is false:
+
+    "$CHANNELS" --session-id "$SESSION" receive "$CHANNEL" --conversation-id "$CONVERSATION" --timeout 0
+
+Handle outstanding work. Record the returned cursor with the session and topic.
+Keep the IDs for unconfirmed work. If a session cannot participate, arrange
+to review its retained history before removing the last installation.
+
+Run the [uninstall command](#uninstall) with --client "$CLIENT". Check uninstall's kept paths.
+Repeat [installation and restart steps](#client-installation). For each recorded session and topic, set ID to the saved
+cursor, or use 0-0 for all retained history if the position is missing:
+
+    "$CHANNELS" --session-id "$SESSION" receive "$CHANNEL" --conversation-id "$CONVERSATION" --cursor "$ID" --timeout 0
+
+While more is true, repeat with ID set to the returned cursor. Review messages
+sent during the update and check for duplicates before acting. History reads
+leave saved positions unchanged and cannot recover expired or evicted messages.
+
+For command options, see the [CLI](#cli).
 For saved data, see [Retained data](#retained-data). Uninstall removes the saved
 [display name](#display-name), so supply it again.
 
@@ -561,6 +586,8 @@ program files, unknown files and native folder trust stay.
 - **Unconfirmed work.** It does not block removal and is never confirmed by it.
   See the [removal notice](#uninstall) for resumption.
   The output's `discard_unconfirmed_command` deletes that record in `state`.
+- **Read positions.** Before removing the last installation, follow the
+  [update precautions](#updating-a-client) for topics with no unconfirmed work.
 
 ## Agent tools
 

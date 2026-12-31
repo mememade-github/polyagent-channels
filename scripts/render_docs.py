@@ -141,7 +141,7 @@ def connection_sections(content):
 
 def update_procedure(content):
     update = 'To update ' + content.split('\nTo update', 1)[1].strip()
-    update = update.replace('line\nabove', '[removal command](#uninstall)')
+    update = update.replace('uninstall command', '[uninstall command](#uninstall)')
     return update.replace('steps 1 and 2', '[installation and restart steps](#client-installation)')
 
 

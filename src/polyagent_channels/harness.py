@@ -153,6 +153,29 @@ receiver's first notice before it answers and does not exit while the receiver l
 
 To remove, use:
 python3 "$ROOT/harness.pyz" uninstall --target "$ROOT" --project "$PROJECT"
-To update this client after the service is upgraded, remove it with the line
-above plus --client "$CLIENT", then repeat steps 1 and 2. Check uninstall's kept paths.
+To update this client after the service is upgraded, first coordinate with
+each session using this root. Removing the last installation deletes idle,
+valid topic files with pending: [] even when newer messages are unread.
+Rejoining without a saved position starts at the stream end.
+
+Have each session run status with its own client to find its session_id and
+topics. Include positions saved by publishing without joining. In each session
+set SESSION to its ID. For every saved topic set CHANNEL and CONVERSATION
+to its channel and conversation_id. Run this until more is false:
+
+    "$CHANNELS" --session-id "$SESSION" receive "$CHANNEL" --conversation-id "$CONVERSATION" --timeout 0
+
+Handle outstanding work. Record the returned cursor with the session and topic.
+Keep the IDs for unconfirmed work. If a session cannot participate, arrange
+to review its retained history before removing the last installation.
+
+Run the uninstall command with --client "$CLIENT". Check uninstall's kept paths.
+Repeat steps 1 and 2. For each recorded session and topic, set ID to the saved
+cursor, or use 0-0 for all retained history if the position is missing:
+
+    "$CHANNELS" --session-id "$SESSION" receive "$CHANNEL" --conversation-id "$CONVERSATION" --cursor "$ID" --timeout 0
+
+While more is true, repeat with ID set to the returned cursor. Review messages
+sent during the update and check for duplicates before acting. History reads
+leave saved positions unchanged and cannot recover expired or evicted messages.
 """

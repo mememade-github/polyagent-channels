@@ -272,6 +272,7 @@ at the same root restores Claude and Codex bindings. For Antigravity, see [Lost 
 
 {{help.update}}
 
+For command options, see the [CLI](#cli).
 For saved data, see [Retained data](#retained-data). Uninstall removes the saved
 [display name](#display-name), so supply it again.
 
@@ -505,6 +506,8 @@ program files, unknown files and native folder trust stay.
 - **Unconfirmed work.** It does not block removal and is never confirmed by it.
   See the [removal notice](#uninstall) for resumption.
   The output's `discard_unconfirmed_command` deletes that record in `state`.
+- **Read positions.** Before removing the last installation, follow the
+  [update precautions](#updating-a-client) for topics with no unconfirmed work.
 
 ## Agent tools
 
