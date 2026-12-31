@@ -170,6 +170,17 @@ def test_config_url_only_and_conventional_paths(tmp_path):
         'https://service.example', str(tmp_path / '.env/channel.key'), str(tmp_path / 'state'))
 
 
+def test_explicit_service_and_a_channel_named_like_its_option_are_independent(tmp_path):
+    config = tmp_path / 'config.json'
+    config.write_text('{"url":"https://installed.example"}')
+    service = 'https://selected.example'
+    selected = options('--config', str(config), '--url=' + service, 'receive', '--', '--url')
+
+    assert selected.channel == '--url'
+    assert selected.url == service
+    assert selected.address_file is None
+
+
 def test_key_command_getpass_exclusive_and_replace(tmp_path, monkeypatch, capsys):
     destination = tmp_path / '.env/channel.key'
     selected = options('--key-file', str(destination), 'key')
