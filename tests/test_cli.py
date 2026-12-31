@@ -3929,6 +3929,22 @@ def test_failed_connect_on_cursor_error_leaves_joined_topics_and_state_unchanged
     assert (joined_snapshot(session.root), after_states) == (before_joined, before_states)
 
 
+def test_publication_at_capacity_returns_a_recovery_cursor_without_displacing_work(connection_client):
+    session = connection_client
+    fill_topics(session, count=identity.MAX_SESSION_TOPICS)
+    paths = exchange.list_states(session.directory, 'native-self')
+    before = {path: path.read_bytes() for path in paths}
+
+    sent = session.invoke('publish', 'overflow', '--text', 'question')
+    assert sent['id'] == session.messages[-1]['id']
+    add_peer_rows(session, 'main', 'answer', 1)
+    history = session.invoke('receive', 'overflow', '--cursor', sent['id'], '--timeout', '0')
+
+    assert [row['text'] for row in history['messages']] == ['answer']
+    after = exchange.list_states(session.directory, 'native-self')
+    assert {path: path.read_bytes() for path in after} == before
+
+
 def test_failed_connect_at_topic_limit_leaves_joined_topics_and_state_unchanged(connection_client):
     session = connection_client
     fill_topics(session)
