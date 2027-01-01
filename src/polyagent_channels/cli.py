@@ -2274,11 +2274,13 @@ def publication_position(options, target, message_id):
     try:
         exchange.remember_position(options.state_dir, options.session_id, target, message_id)
     except exchange.SessionTopicLimit as error:
-        reason = str(error)
+        return history_recovery(target, message_id, str(error))
     except (OSError, ValueError) as error:
-        reason = type(error).__name__
-    else:
-        return {}
+        return history_recovery(target, message_id, type(error).__name__)
+    return {}
+
+
+def history_recovery(target, message_id, reason):
     return {'position_error': reason, 'history': {**target, 'cursor': message_id},
             'position_warning': 'Message sent. Do not resend. No position saved. '
                                 'Use receive with the history fields to check for retained replies.'}
