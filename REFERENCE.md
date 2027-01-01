@@ -728,17 +728,15 @@ When a receiver exits after handing off a notice, it announces `active` for up
 to 600 seconds and records `notified` locally. After handing off a notice, the Claude Code receiver restarts when the turn ends.
 
 **Codex startup.** If the first automatic `connect` cannot start, times out
-or exits unsuccessfully, the tool server reports the error class or exit
-code on stderr and still tries to start the receiver. A receiver launch
-failure also goes to stderr. The requested tool keeps its own result.
-Check `status` and retry `connect` to join missing topics. If reception
-cannot be refreshed after a successful `connect`, stderr reports the
-failed refresh. Check `status` for current reception.
-If stderr is unavailable, the tool result carries undelivered notices in
+or exits unsuccessfully, the adapter still tries to start the receiver.
+The tool result records the error class or exit code in
 [`_meta`](https://modelcontextprotocol.io/specification/2025-11-25/basic#_meta)
-under `polyagent-channels/diagnostics` for that call only. The tool text
-and error flag still describe the requested command. A client can hide
-metadata, so use `status` to verify reception.
+under `polyagent-channels/diagnostics` for that call only. Receiver launch
+failures and failed local reception refreshes after a successful `connect`
+appear there too. The tool text and error flag describe the requested
+command. These notices use no stderr writes, so an unread diagnostic pipe
+cannot hold up the reply. A client can hide metadata. Check `status` for
+current reception and retry `connect` to join missing topics.
 
 **Codex during a turn.** Before queueing a message notice, the receiver asks
 the local Codex app server for the target thread's status without its turns.

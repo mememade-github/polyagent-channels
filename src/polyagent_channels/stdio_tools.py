@@ -274,28 +274,11 @@ def call(options, params, receivers):
         result = tool_result(run_tool(options, params, receivers, diagnostics))
     except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as error:
         result = tool_error(type(error).__name__)
-    return report_diagnostics(result, diagnostics)
-
-
-def report_diagnostics(result, diagnostics):
-    """A failed stderr write cannot change the command outcome. Keep undelivered notices on this call only."""
-    undelivered = [notice for notice in diagnostics if notice and not write_diagnostic(notice)]
-    if undelivered:
-        result['_meta'] = {'polyagent-channels/diagnostics': undelivered}
+    # An unread stderr pipe can block indefinitely or silently discard a whole notice.
+    notices = [notice for notice in diagnostics if notice]
+    if notices:
+        result['_meta'] = {'polyagent-channels/diagnostics': notices}
     return result
-
-
-def write_diagnostic(notice):
-    stream = sys.stderr
-    if stream is None:
-        return False
-    line = notice + '\n'
-    try:
-        written = stream.write(line)
-        stream.flush()
-    except Exception:  # A host can replace stderr with its own stream implementation.
-        return False
-    return written == len(line)
 
 
 def run_tool(options, params, receivers, diagnostics):

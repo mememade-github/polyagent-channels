@@ -435,10 +435,11 @@ def test_failed_initial_join_does_not_replace_requested_output(tmp_path, monkeyp
     assert result['content'][0]['text'] == '{}'
     assert [call.args[0][-1] for call in commands.call_args_list] == ['connect', 'status']
     assert watch.call_args.args[0][-2:] == ['watch', '--redeliver']
-    diagnostics = capsys.readouterr().err
-    assert 'initial connect failed' in diagnostics
-    assert reason in diagnostics
-    assert 'private failure detail' not in diagnostics
+    assert capsys.readouterr().err == ''
+    notice, = result['_meta']['polyagent-channels/diagnostics']
+    assert 'initial connect failed' in notice
+    assert reason in notice
+    assert 'private failure detail' not in json.dumps(result)
 
 
 @pytest.fixture
@@ -493,9 +494,10 @@ def test_watch_launch_failure_keeps_the_requested_command_error(tmp_path, monkey
     result = stdio_tools.call(adapter_options(tmp_path, 'codex'), request, supervision.Receivers())
     assert result['isError']
     assert result['content'][0]['text'] == refused.stderr
-    diagnostics = capsys.readouterr().err
-    assert 'watch failed' in diagnostics
-    assert 'private path' not in diagnostics
+    assert capsys.readouterr().err == ''
+    notice, = result['_meta']['polyagent-channels/diagnostics']
+    assert 'watch failed' in notice
+    assert 'private path' not in json.dumps(result)
 
 
 def test_codex_first_call_joins_once_and_keeps_one_receiver_per_thread(tmp_path, monkeypatch, executed):
@@ -701,7 +703,9 @@ def test_codex_connect_stays_succeeded_when_local_reception_status_raises(tmp_pa
                                         '_meta': {'threadId': 'thread-err'}}, supervision.Receivers())
     assert not result['isError']
     assert result['content'][0]['text'] == stdout
-    assert 'reception refresh failed' in capsys.readouterr().err
+    assert capsys.readouterr().err == ''
+    notice, = result['_meta']['polyagent-channels/diagnostics']
+    assert 'reception refresh failed' in notice
 
 
 def test_codex_connect_stays_succeeded_with_non_dict_topic_file(tmp_path, monkeypatch):
