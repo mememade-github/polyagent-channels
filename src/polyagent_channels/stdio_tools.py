@@ -295,8 +295,9 @@ def run_tool(options, params, receivers, diagnostics):
 
 
 def refreshed_connect_output(options, session, completed, diagnostics):
-    payload = connected_payload(completed.stdout)
+    payload = supervision.connected_payload(completed.stdout)
     if payload is None:
+        diagnostics.append('channels connect returned an invalid response. Check status before retrying.')
         return completed
     status = local_reception_status(options, session)
     if status is None:
@@ -304,16 +305,6 @@ def refreshed_connect_output(options, session, completed, diagnostics):
         return completed
     return subprocess.CompletedProcess(completed.args, completed.returncode,
                                        stdout=json.dumps({**payload, **status}) + '\n', stderr=completed.stderr)
-
-
-def connected_payload(stdout):
-    try:
-        payload = json.loads(stdout)
-    except (ValueError, TypeError):
-        return None
-    if not isinstance(payload, dict) or payload.get('type') != 'connected':
-        return None
-    return payload
 
 
 def local_reception_status(options, session):

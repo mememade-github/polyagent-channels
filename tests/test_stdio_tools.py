@@ -32,7 +32,10 @@ def executed(monkeypatch):
     calls = []
     def run(command, **settings):
         calls.append((command, settings))
-        return subprocess.CompletedProcess(command, 0, stdout='{"ok": true}', stderr='')
+        output = '{"ok": true}'
+        if command[-1] == 'connect':
+            output = '{"type":"connected","topics":[]}'
+        return subprocess.CompletedProcess(command, 0, stdout=output, stderr='')
     monkeypatch.setattr(stdio_tools.subprocess, 'run', run)
     return calls
 
@@ -418,6 +421,9 @@ def test_adapter_and_receiver_follow_only_the_selected_address(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize('failure, reason', [
+    (subprocess.CompletedProcess(['connect'], 0, stdout=b''), 'invalid response'),
+    (subprocess.CompletedProcess(['connect'], 0, stdout=b'private failure detail'), 'invalid response'),
+    (subprocess.CompletedProcess(['connect'], 0, stdout=b'{}'), 'invalid response'),
     (subprocess.CompletedProcess(['connect'], 1, stderr=b'private failure detail'), 'exit 1'),
     (subprocess.TimeoutExpired(['connect'], supervision.CLI_TIMEOUT_SECONDS, stderr=b'private failure detail'),
      'TimeoutExpired'),
@@ -472,7 +478,7 @@ def test_broken_stderr_preserves_status_after_failed_join(tmp_path, monkeypatch,
 
 def test_broken_stderr_preserves_connect_and_both_diagnostics(tmp_path, monkeypatch, broken_stderr):
     monkeypatch.setattr(sys, 'stderr', broken_stderr)
-    payload = '{"type":"connected"}'
+    payload = '{"type":"connected","topics":[]}'
     monkeypatch.setattr(subprocess, 'run', Mock(return_value=subprocess.CompletedProcess(['connect'], 0, stdout=payload)))
     monkeypatch.setattr(subprocess, 'Popen', Mock(side_effect=OSError('private path')))
     request = {'name': 'connect', '_meta': {'threadId': 'thread-a'}}
@@ -486,7 +492,7 @@ def test_broken_stderr_preserves_connect_and_both_diagnostics(tmp_path, monkeypa
 
 
 def test_watch_launch_failure_keeps_the_requested_command_error(tmp_path, monkeypatch, capsys):
-    joined = subprocess.CompletedProcess(['connect'], 0, stdout=b'{}')
+    joined = subprocess.CompletedProcess(['connect'], 0, stdout=b'{"type":"connected","topics":[]}')
     refused = subprocess.CompletedProcess(['status'], 1, stderr='requested status failed')
     monkeypatch.setattr(subprocess, 'run', Mock(side_effect=[joined, refused]))
     monkeypatch.setattr(subprocess, 'Popen', Mock(side_effect=OSError('private path')))

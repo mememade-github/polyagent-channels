@@ -727,9 +727,10 @@ For startup constraints see [Known limits](PROJECT.md#known-limits).
 When a receiver exits after handing off a notice, it announces `active` for up
 to 600 seconds and records `notified` locally. After handing off a notice, the Claude Code receiver restarts when the turn ends.
 
-**Codex startup.** If the first automatic `connect` cannot start, times out
-or exits unsuccessfully, the adapter still tries to start the receiver.
-The tool result records the error class or exit code in
+**Codex startup.** If the first automatic `connect` cannot start, times out,
+exits unsuccessfully or omits the required connected result, the adapter
+still tries to start the receiver. An empty topics list is valid.
+The tool result records the failure in
 [`_meta`](https://modelcontextprotocol.io/specification/2025-11-25/basic#_meta)
 under `polyagent-channels/diagnostics` for that call only. This includes
 receiver launch failures, the first observation of a failed receiver exit

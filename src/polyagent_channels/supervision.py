@@ -1,5 +1,6 @@
 """Start and supervise the Codex receiver for each client thread."""
 from contextlib import ExitStack
+import json
 import subprocess
 import time
 
@@ -136,8 +137,23 @@ def join_topics(prefix):
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return startup_failure('initial connect', type(error).__name__)
     if joined.returncode:
-        return startup_failure('initial connect', f'exit {joined.returncode}')
+        return startup_failure('initial connect', exit_reason(joined.returncode))
+    if connected_payload(joined.stdout) is None:
+        return startup_failure('initial connect', 'invalid response')
     return None
+
+
+def connected_payload(stdout):
+    """A successful connect returns a connected object even when its topics list is empty."""
+    try:
+        payload = json.loads(stdout)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(payload, dict) or payload.get('type') != 'connected':
+        return None
+    if not isinstance(payload.get('topics'), list):
+        return None
+    return payload
 
 
 def startup_failure(operation, reason):
