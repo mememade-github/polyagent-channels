@@ -733,8 +733,8 @@ still tries to start the receiver. An empty topics list is valid.
 The tool result records the failure in
 [`_meta`](https://modelcontextprotocol.io/specification/2025-11-25/basic#_meta)
 under `polyagent-channels/diagnostics` for that call only. This includes
-receiver launch failures, the first observation of a failed receiver exit
-(exit code or signal), and failed local reception refreshes after a
+receiver launch and inspection failures, the first observation of a failed
+receiver exit (exit code or signal), and failed local reception refreshes after a
 successful `connect`. The adapter attempts the automatic join once per
 thread. If launching its first receiver fails, the next call retries that
 launch with pending work eligible for replay. A receiver can exit normally

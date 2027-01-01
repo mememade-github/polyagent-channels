@@ -551,6 +551,40 @@ def test_watch_exit_before_first_report_preserves_each_requested_result(tmp_path
     assert [call.args[0][-1] for call in started.call_args_list] == ['--redeliver', 'watch', 'watch']
 
 
+def test_exited_watch_takes_precedence_over_report_inspection(tmp_path, monkeypatch, executed):
+    stamps = Mock(side_effect=[None, PermissionError('private')])
+    monkeypatch.setattr(supervision, 'report_stamp', stamps)
+    monkeypatch.setattr(subprocess, 'Popen', Mock(return_value=SimpleNamespace(poll=lambda: 7)))
+    request = {'name': 'status', '_meta': {'threadId': 'thread-a'}}
+    result = stdio_tools.call(adapter_options(tmp_path, 'codex'), request, supervision.Receivers())
+    assert not result['isError']
+    notice, = result['_meta']['polyagent-channels/diagnostics']
+    assert 'watch failed (exit 7)' in notice
+    stamps.assert_called_once()
+
+
+def test_failed_report_inspection_preserves_exit_on_the_same_call(tmp_path, monkeypatch, executed):
+    stamps = Mock(side_effect=[None, PermissionError('private'), None, PermissionError('private'), None])
+    monkeypatch.setattr(supervision, 'report_stamp', stamps)
+    original = Mock()
+    original.poll.side_effect = [None, 7]
+    replacement = Mock()
+    replacement.poll.side_effect = [None, 8]
+    launches = Mock(side_effect=[original, replacement, SimpleNamespace(poll=lambda: 0)])
+    monkeypatch.setattr(subprocess, 'Popen', launches)
+    options = adapter_options(tmp_path, 'codex')
+    request = {'name': 'status', '_meta': {'threadId': 'thread-a'}}
+    receivers = supervision.Receivers()
+    for code in (7, 8):
+        result = stdio_tools.call(options, request, receivers)
+        assert not result['isError']
+        failed, inspection = result['_meta']['polyagent-channels/diagnostics']
+        assert f'watch failed (exit {code})' in failed
+        assert 'watch inspection failed (PermissionError)' in inspection
+        assert 'private' not in json.dumps(result)
+    assert '_meta' not in stdio_tools.call(options, request, receivers)
+
+
 def test_late_exit_is_reported_once_even_if_replacement_fails(tmp_path, monkeypatch, executed):
     original = Mock()
     original.poll.return_value = None

@@ -1,6 +1,7 @@
 """Start and supervise the Codex receiver for each client thread."""
 from contextlib import ExitStack
 import json
+import stat
 import subprocess
 import time
 
@@ -28,13 +29,14 @@ class Receivers:
 
     def ensure_after_connect(self, options, session, prefix):
         entries = self.threads.setdefault(session, [])
-        notices = []
         try:
-            collect_exits(entries, notices)
-            self.ensure_watch(options, session, prefix, entries)
-            collect_exits(entries, notices)
+            notice = self.ensure_watch(options, session, prefix, entries)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
-            notices.append(startup_failure('watch', type(error).__name__))
+            notice = startup_failure('watch inspection', type(error).__name__)
+        notices = []
+        collect_exits(entries, notices)
+        if notice:
+            notices.append(notice)
         return notices
 
     def ensure_watch(self, options, session, prefix, entries):
@@ -43,7 +45,7 @@ class Receivers:
         watch = [*prefix, 'watch']
         if not entries:
             watch.append('--redeliver')
-        self.start_watch(options, session, watch)
+        return self.start_watch(options, session, watch)
 
     def needs_restart(self, options, session, entry):
         process, before_start = entry
@@ -75,11 +77,14 @@ class Receivers:
         report = report_path(options, session)
         previous = report_stamp(report)
         discard = subprocess.DEVNULL
-        process = subprocess.Popen(watch, stdin=discard, stdout=discard, stderr=discard)
+        try:
+            process = subprocess.Popen(watch, stdin=discard, stdout=discard, stderr=discard)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            return startup_failure('watch', type(error).__name__)
         self.track(session, process, previous)
-        wait_for_first_report(options, session, previous, process)
-        if report is None or report_changed(report, previous):
+        if wait_for_first_report(options, session, previous, process):
             self.note_report(session, process)
+        return None
 
     def children(self):
         return (process for entries in self.threads.values() for process, _ in entries)
@@ -115,7 +120,11 @@ def finished(entry, notices):
     process, state = entry
     if state is EXIT_REPORTED:
         return True
-    code = process.poll()
+    try:
+        code = process.poll()
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        notices.append(startup_failure('watch inspection', type(error).__name__))
+        return False
     if code is None:
         return False
     if code:
@@ -183,12 +192,14 @@ def lock_path(options, session):
 
 
 def report_stamp(report):
-    if report is None or report.is_symlink() or not report.is_file():
+    if report is None:
         return None
     try:
-        details = report.stat()
-    except OSError:
+        details = report.lstat()
+    except FileNotFoundError:
         return None
+    if not stat.S_ISREG(details.st_mode):
+        raise ValueError('Invalid receiver report file')
     return details.st_ino, details.st_mtime_ns
 
 
@@ -205,7 +216,16 @@ def wait_for_first_report(options, session, previous, process):
     """Let this tool call's result say that the session is listening instead of racing the receiver's start."""
     report = report_path(options, session)
     if report is None:
-        return
+        return True
     deadline = time.monotonic() + RECEIVER_START_SECONDS
-    while process.poll() is None and not report_changed(report, previous) and time.monotonic() < deadline:
-        time.sleep(REPORT_POLL_SECONDS)
+    changed = False
+    while not changed and process.poll() is None and time.monotonic() < deadline:
+        changed = check_or_pause(report, previous)
+    return changed
+
+
+def check_or_pause(report, previous):
+    if report_changed(report, previous):
+        return True
+    time.sleep(REPORT_POLL_SECONDS)
+    return False
