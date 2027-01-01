@@ -281,16 +281,28 @@ def read_states(directory, session_id):
     folder = session_directory(directory, session_id)
     if Path(directory).is_symlink() or folder.is_symlink():
         raise ExchangeMismatch()
-    owners = {}
+    owners = _TopicOwners()
     for path in stored_topic_paths(folder):
+        owners.register(path, session_id)
+    return list(owners)
+
+
+class _TopicOwners:
+    def __init__(self):
+        self._by_topic = {}
+
+    def register(self, path, session_id):
         state = saved_state(path)
         if state is None:
-            continue
+            return
         key = topic_key(state)
-        if state['session_id'] != session_id or key in owners:
+        if state['session_id'] != session_id or key in self._by_topic:
             raise ExchangeMismatch()
-        owners[key] = path, state
-    return list(owners.values())
+        self._by_topic[key] = path, state
+
+    def __iter__(self):
+        for key in self._by_topic:
+            yield self._by_topic[key]
 
 
 def stored_topic_paths(folder):
@@ -307,12 +319,12 @@ def stored_topic_paths(folder):
 
 def owned_state(directory, session_id, target=None):
     states = read_states(directory, session_id)
-    if target is None:
-        if len(states) > 1:
-            raise ValueError('session_topic_required')
-        return next((path for path, state in states), None)
-    key = topic_key(target)
-    return next((path for path, state in states if topic_key(state) == key), None)
+    if target is not None:
+        key = topic_key(target)
+        return next((path for path, state in states if topic_key(state) == key), None)
+    if len(states) > 1:
+        raise ValueError('session_topic_required')
+    return next((path for path, state in states), None)
 
 
 def upgrade_state(state):
