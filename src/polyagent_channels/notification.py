@@ -5,13 +5,13 @@ import time
 
 from polyagent_channels import exchange
 from polyagent_channels.exchange import cursor_order
+from polyagent_channels.identity import CURSOR_PART_MAX
 
 WATCH_POLL = 30
 NOTICE_WINDOW_SECONDS = 30
 # The service starts its wait when each read arrives. Allow late arrivals at startup,
 # keeping the whole cycle below both the live lease and the HTTP request timeout.
 ANSWER_GRACE_SECONDS = 30
-LARGEST_SEQUENCE = 2**64 - 1
 
 
 def preceding_cursor(message_id):
@@ -19,7 +19,7 @@ def preceding_cursor(message_id):
     if sequence:
         return f'{milliseconds}-{sequence - 1}'
     if milliseconds:
-        return f'{milliseconds - 1}-{LARGEST_SEQUENCE}'
+        return f'{milliseconds - 1}-{CURSOR_PART_MAX}'
     return '0-0'
 
 
