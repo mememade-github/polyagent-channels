@@ -3938,8 +3938,12 @@ def test_publication_at_capacity_returns_a_recovery_cursor_without_displacing_wo
     sent = session.invoke('publish', 'overflow', '--text', 'question')
     assert sent['id'] == session.messages[-1]['id']
     add_peer_rows(session, 'main', 'answer', 1)
+    session.requests.clear()
     history = session.invoke('receive', 'overflow', '--cursor', sent['id'], '--timeout', '0')
 
+    read, = [request for request in session.requests if request.url.path.endswith('/messages')]
+    assert read.url.path == '/channels/overflow/messages'
+    assert read.url.params['cursor'] == sent['id']
     assert [row['text'] for row in history['messages']] == ['answer']
     after = exchange.list_states(session.directory, 'native-self')
     assert {path: path.read_bytes() for path in after} == before
