@@ -308,8 +308,9 @@ its `reply_to` and confirm completion. For a downgrade follow
 
 #### Legacy client replacement
 
-For releases before 0.4.9, including 0.1.5 through 0.4.8, follow the
-[release notes](UPGRADING.md) and use removal followed by installation.
+Releases before 0.4.9, including 0.4.8, fall outside the verified range for
+in-place updates. Follow the [release notes](UPGRADING.md) and use removal
+followed by installation.
 Before stopping the old clients for the snapshot, account for every session
 and topic. The [last removal](#retained-data) can delete read positions.
 Defer it if the inventory is incomplete.
