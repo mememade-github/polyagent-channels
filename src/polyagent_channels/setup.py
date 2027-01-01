@@ -480,6 +480,8 @@ def reusable_binding(options, root, project):
     """Reuse an unchanged installation without interrupting shared CLI users."""
     try:
         return matching_binding(options, root, project)
+    except claude_config.RegistryError:
+        raise
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return None
 

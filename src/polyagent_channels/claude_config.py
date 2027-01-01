@@ -17,10 +17,15 @@ HOOK_COMMANDS = ('hook', SESSION_CONTEXT_COMMAND)
 # Claude Code ends a SessionEnd hook about 1.5 s after it starts, whatever this allows.
 PLAIN_CALLBACK_SECONDS = 5
 MCP_NAME = 'channels'
+MISSING_SERVER = f'No MCP server named "{MCP_NAME}". Run `claude mcp add` to add one.\n'.encode()
 CLAUDE_TOOL_RULE = 'mcp__channels'
 LEGACY_CALLBACK_KIND = '--profile'
 # install --replace may replace callbacks of these kinds; without it they conflict.
 REPLACEABLE_WITH_FLAG = (LEGACY_CALLBACK_KIND,)
+
+
+class RegistryError(SetupError):
+    """An inconclusive registry lookup cannot be retried as a new installation."""
 
 
 def managed_binding(command):
@@ -228,17 +233,39 @@ def claude_command(project, *arguments):
     """Let the client change its own registry; this product never edits ~/.claude.json."""
     executable = shutil.which('claude')
     if executable is None:
-        raise SetupError('claude command not found; run this from the Claude Code environment')
+        raise RegistryError('claude command not found; run this from the Claude Code environment')
     return subprocess.run([executable, *arguments], cwd=project, stdin=subprocess.DEVNULL,
-                          capture_output=True, text=True, timeout=REGISTRY_COMMAND_SECONDS)
+                          capture_output=True, timeout=REGISTRY_COMMAND_SECONDS)
+
+
+def lookup_failure(reason, stderr):
+    # Native diagnostics can contain private project settings.
+    detail = 'unavailable' if stderr is None else f'{len(stderr)} bytes'
+    return RegistryError(f'Claude registry lookup failed ({reason}, stderr {detail}). '
+                         f'Check the project with claude mcp get {MCP_NAME} before retrying.')
 
 
 def claude_tool_registration(project, wrapper):
     """Return 'absent', 'owned' or 'foreign' for the channels server visible in this project."""
-    done = claude_command(project, 'mcp', 'get', MCP_NAME)
-    if done.returncode:
+    try:
+        done = claude_command(project, 'mcp', 'get', MCP_NAME)
+    except subprocess.TimeoutExpired as error:
+        raise lookup_failure(f'timeout after {error.timeout}s', error.stderr) from None
+    except OSError as error:
+        raise lookup_failure(f'{type(error).__name__} (errno {error.errno})', None) from None
+    if done.returncode == 1 and done.stdout == b'' and done.stderr == MISSING_SERVER:
         return 'absent'
-    parts = (line.partition(':') for line in done.stdout.splitlines())
+    if done.returncode < 0:
+        raise lookup_failure(f'signal {-done.returncode}', done.stderr)
+    if done.returncode:
+        raise lookup_failure(f'exit {done.returncode}', done.stderr)
+    if not done.stdout.strip():
+        raise lookup_failure('exit 0 with empty output', done.stderr)
+    try:
+        lines = done.stdout.decode().splitlines()
+    except UnicodeDecodeError:
+        raise lookup_failure('exit 0 with invalid UTF-8', done.stderr) from None
+    parts = (line.partition(':') for line in lines)
     fields = {name.strip(): value.strip() for name, ignored, value in parts}
     owned = (fields.get('Scope', '').startswith('Local') and fields.get('Command') == str(wrapper)
              and fields.get('Args') == '--client claude mcp')

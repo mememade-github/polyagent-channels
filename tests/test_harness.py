@@ -35,13 +35,14 @@ from polyagent_channels.setup import (CLAUDE_TOOL_RULE, CODEX_SETTING, NEXT_STEP
                                       finish_removal_waiting, hook_binding_status, installed_project, command_lock, installation_lock)
 
 ROOT = Path(__file__).resolve().parents[1]
+CLAUDE_ABSENT = b'No MCP server named "channels". Run `claude mcp add` to add one.\n'
 FAKE_CLAUDE = """#!/usr/bin/env python3
 import json, os, pathlib, sys
 store = pathlib.Path(os.environ['FAKE_CLAUDE_STORE']) / (str(pathlib.Path.cwd()).replace('/', '_') + '.json')
 arguments = sys.argv[1:]
 if arguments[:2] == ['mcp', 'get']:
     if not store.exists():
-        sys.exit(1)
+        sys.exit('No MCP server named "channels". Run `claude mcp add` to add one.')
     entry = json.loads(store.read_text())
     print('channels:\\n  Scope: ' + entry['scope'] + '\\n  Command: ' + entry['command'] + '\\n  Args: ' + ' '.join(entry['args']))
 elif arguments[:2] == ['mcp', 'add']:
@@ -72,6 +73,59 @@ def synthetic_claude(tmp_path_factory, monkeypatch):
     monkeypatch.setenv('PATH', str(directory) + os.pathsep + os.environ['PATH'])
     monkeypatch.setenv('FAKE_CLAUDE_STORE', str(directory / 'store'))
     return directory / 'store'
+
+
+@pytest.mark.parametrize('action', ['plan', 'install', 'uninstall'])
+def test_failed_claude_lookup_stops_before_retry_or_change(artifact, tmp_path, synthetic_claude, monkeypatch, capsys, action):
+    arguments = list(map(str, args(tmp_path)))
+    invoke(artifact, 'install', *arguments, cwd=tmp_path).check_returncode()
+    before = tree_snapshot(tmp_path, synthetic_claude)
+    monkeypatch.setattr(sys, 'argv', [str(artifact)])
+    calls = []
+
+    def interrupted(project, *command):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, -15, b'', b'')
+
+    monkeypatch.setattr(setup.claude_config, 'claude_command', interrupted)
+    assert setup_main([action, *arguments]) == 1
+    assert calls == [('mcp', 'get', 'channels')]
+    diagnostic = capsys.readouterr().err
+    assert 'signal 15' in diagnostic
+    assert 'claude mcp get channels' in diagnostic
+    assert tree_snapshot(tmp_path, synthetic_claude) == before
+
+
+@pytest.mark.parametrize(('code', 'output', 'error'), [
+    (1, b'', b''),
+    (1, b'', b'private diagnostic'),
+    (1, b'', CLAUDE_ABSENT.replace(b'\n', b'\r\n')),
+    (1, b'unexpected', CLAUDE_ABSENT),
+    (2, b'', CLAUDE_ABSENT),
+    (0, b'', b''),
+    (0, b'\xff', b''),
+])
+def test_unrecognized_registry_result_cannot_authorize_changes(tmp_path, monkeypatch, code, output, error):
+    def lookup(*command, **kwargs):
+        return subprocess.CompletedProcess(command, code, output, error)
+
+    monkeypatch.setattr(subprocess, 'run', lookup)
+    with pytest.raises(SetupError, match='claude mcp get channels') as failure:
+        setup.claude_tool_registration(tmp_path, tmp_path / 'bin/channels')
+    assert f'exit {code}' in str(failure.value)
+    assert f'stderr {len(error)} bytes' in str(failure.value)
+    assert 'private diagnostic' not in str(failure.value)
+
+
+@pytest.mark.parametrize('error', [OSError('private path'), subprocess.TimeoutExpired('claude', 60, stderr=b'private')])
+def test_registry_unavailable_explains_how_to_retry(tmp_path, monkeypatch, error):
+    def unavailable(*command, **kwargs):
+        raise error
+
+    monkeypatch.setattr(subprocess, 'run', unavailable)
+    with pytest.raises(SetupError, match='claude mcp get channels') as failure:
+        setup.claude_tool_registration(tmp_path, tmp_path / 'bin/channels')
+    assert 'private' not in str(failure.value)
 
 
 def test_bundled_delivery_imports_without_checkout_or_site_packages(artifact):
