@@ -1,5 +1,6 @@
 """Start and supervise the Codex receiver for each client thread."""
 import subprocess
+import sys
 import time
 
 from polyagent_channels import exchange
@@ -19,8 +20,7 @@ class Receivers:
     def ensure(self, options, session, prefix):
         if session not in self.processes:
             # Only the first sight of a thread joins its topics and replays unconfirmed work.
-            subprocess.run([*prefix, 'connect'], stdin=subprocess.DEVNULL, capture_output=True,
-                           timeout=CLI_TIMEOUT_SECONDS)
+            join_topics(prefix)
         self.ensure_after_connect(options, session, prefix)
 
     def ensure_after_connect(self, options, session, prefix):
@@ -62,6 +62,15 @@ class Receivers:
     def stop(self):
         for process, _ in self.processes.values():
             process.terminate()
+
+
+def join_topics(prefix):
+    """Keep startup diagnostics off the stdio protocol and out of the requested tool result."""
+    joined = subprocess.run([*prefix, 'connect'], stdin=subprocess.DEVNULL, capture_output=True,
+                            timeout=CLI_TIMEOUT_SECONDS)
+    if joined.returncode:
+        print(f'channels initial connect failed (exit {joined.returncode}). '
+              'Check status and run connect to retry joining topics.', file=sys.stderr)
 
 
 def session_directory(options, session):

@@ -415,6 +415,24 @@ def test_adapter_and_receiver_follow_only_the_selected_address(tmp_path, monkeyp
     assert stdio_tools.local_reception_status(adapter, 'thread-a') == expected
 
 
+def test_failed_initial_join_reports_exit_without_replacing_tool_output(tmp_path, monkeypatch, capsys):
+    def run(command, **settings):
+        if command[-1] == 'connect':
+            return subprocess.CompletedProcess(command, 1, stdout=b'', stderr=b'private failure detail')
+        return subprocess.CompletedProcess(command, 0, stdout='{}', stderr='')
+
+    monkeypatch.setattr(subprocess, 'run', run)
+    monkeypatch.setattr(subprocess, 'Popen', lambda *args, **kwargs: SimpleNamespace(poll=lambda: 0))
+    request = {'name': 'status', '_meta': {'threadId': 'thread-a'}}
+    result = stdio_tools.call(adapter_options(tmp_path, 'codex'), request, supervision.Receivers())
+    assert not result['isError']
+    assert result['content'][0]['text'] == '{}'
+    diagnostics = capsys.readouterr().err
+    assert 'initial connect failed' in diagnostics
+    assert 'exit 1' in diagnostics
+    assert 'private failure detail' not in diagnostics
+
+
 def test_codex_first_call_joins_once_and_keeps_one_receiver_per_thread(tmp_path, monkeypatch, executed):
     started = []
     class Receiver:
