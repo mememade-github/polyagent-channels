@@ -753,8 +753,9 @@ in the same call's metadata. Duplicate keys and non-finite numbers invalidate
 a refresh. A successful refresh replaces the whole reception snapshot,
 including any previous callback age, and keeps the session and joined topics.
 These notices use no stderr writes, so an unread diagnostic pipe cannot
-hold up the reply. A client can hide metadata.
-Check `status` for current reception and retry `connect` to join missing topics.
+hold up the reply. Codex 0.179.0 includes `_meta` in app-server events
+and omits it from model input. If the service was down on the first call,
+check `status` after recovery and run `connect` to rejoin missing topics.
 
 **Codex during a turn.** Before queueing a message notice, the receiver asks
 the local Codex app server for the target thread's status without its turns.
