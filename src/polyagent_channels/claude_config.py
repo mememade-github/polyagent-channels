@@ -10,6 +10,7 @@ from polyagent_channels.exchange import RECEPTION_TIMEOUT
 from polyagent_channels.identity import is_identifier
 from polyagent_channels.native_settings import canonical_path, settings_document, wrapper_content
 
+REGISTRY_COMMAND_SECONDS = 60
 CLAUDE_EVENTS = ('SessionStart', 'Stop', 'SessionEnd')
 SESSION_CONTEXT_COMMAND = 'session-context'
 HOOK_COMMANDS = ('hook', SESSION_CONTEXT_COMMAND)
@@ -229,7 +230,7 @@ def claude_command(project, *arguments):
     if executable is None:
         raise SetupError('claude command not found; run this from the Claude Code environment')
     return subprocess.run([executable, *arguments], cwd=project, stdin=subprocess.DEVNULL,
-                          capture_output=True, text=True, timeout=60)
+                          capture_output=True, text=True, timeout=REGISTRY_COMMAND_SECONDS)
 
 
 def claude_tool_registration(project, wrapper):

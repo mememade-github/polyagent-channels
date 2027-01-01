@@ -5,6 +5,7 @@ import time
 from polyagent_channels import exchange
 
 RECEIVER_START_SECONDS = 3
+REPORT_POLL_SECONDS = 0.1
 CLI_TIMEOUT_SECONDS = 70
 REPORT_OBSERVED = object()
 
@@ -112,4 +113,4 @@ def wait_for_first_report(options, session, previous=None, process=None):
         return
     deadline = time.monotonic() + RECEIVER_START_SECONDS
     while not report_ready(report, previous, process) and time.monotonic() < deadline:
-        time.sleep(.1)
+        time.sleep(REPORT_POLL_SECONDS)

@@ -107,7 +107,14 @@ CLIENT_STANDING_SECONDS = {'claude': {'notified': math.inf}}
 NEVER_STANDS = -1
 # What connect and close announce for a session whose receiver listens, so a lapsed lease lists it as away.
 LISTENING_PRESENCE = {'waiting': ('waiting', LIVE_LEASE_SECONDS), 'notified': ('active', ACTIVE_LEASE_SECONDS)}
+CONNECTED_LEASE_SECONDS = 600
 PRESENCE_TIMEOUT_SECONDS = 10
+RECEIVE_WAIT_SECONDS = 30
+MESSAGE_REQUEST_SECONDS = 70
+SERVICE_PROBE_SECONDS = 10
+NOTICE_COMMAND_SECONDS = 60
+HOOK_READ_BYTES = 64 * 1024
+WEBSOCKET_MESSAGE_BYTES = 16 * 1024 * 1024
 # A window's end leaves its receiver about a second before SIGKILL, and the slot stays held while it announces.
 CLOSED_TIMEOUT_SECONDS = 1
 PAGE_SIZE = 100
@@ -166,7 +173,7 @@ def read_hook_input():
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not select.select([descriptor], [], [], remaining)[0]:
             raise HookInputRequired(failure)
-        chunk = os.read(descriptor, 65536)
+        chunk = os.read(descriptor, HOOK_READ_BYTES)
         if not chunk:
             raise HookInputRequired(failure)
         content.extend(chunk)
@@ -238,7 +245,7 @@ def add_read_commands(commands):
         reader.add_argument('--cursor', default=None if name == 'receive' else '0-0',
                             help=CURSOR_SELECTION + ' ' + HISTORY_DESCRIPTION if name == 'receive'
                             else HISTORY_DESCRIPTION + ' Default %(default)s.')
-        reader.add_argument('--timeout', type=int, default=30 if name == 'receive' else 0,
+        reader.add_argument('--timeout', type=int, default=RECEIVE_WAIT_SECONDS if name == 'receive' else 0,
                             help='seconds to wait when nothing is new; default %(default)s' if name == 'receive'
                             else 'seconds to follow; default %(default)s follows until stopped')
 
@@ -327,7 +334,7 @@ async def check_receive_lookup(options, request):
 
 def post_message(options, channel_url, headers):
     """Return the announced sessions the recipient names, and the service's answer to the publish."""
-    with http_client(timeout=70) as client:
+    with http_client(timeout=MESSAGE_REQUEST_SECONDS) as client:
         recipients = require_recipient(options, client, headers)
         return recipients, client.post(channel_url + '/messages', headers=headers, json=publish_payload(options))
 
@@ -417,7 +424,7 @@ def read_shown_rows(options, key, mode):
     end = service_cursor(options, key)
     headers = {'Authorization': 'Bearer ' + key}
     hooks = receive_hooks(options, check_receive_request)
-    with http_client(base_url=channel_address(options) + '/', timeout=70, headers=headers, event_hooks=hooks) as client:
+    with http_client(base_url=channel_address(options) + '/', timeout=MESSAGE_REQUEST_SECONDS, headers=headers, event_hooks=hooks) as client:
         pages = itertools.islice(pages_to_end(client, options, end), MAX_SCANNED_PAGES)
         rows, cursor, left_out = collect_shown_rows(pages, options, mode)
     return {'messages': rows, 'cursor': cursor, 'more': left_out or exchange.cursor_order(cursor) < exchange.cursor_order(end)}
@@ -456,7 +463,7 @@ async def listen(channel_url, headers, cursor, conversation_id=None, seconds=Non
     tls = {'ssl': tls_context()} if websocket_url.startswith('wss:') else {}
     async with contextlib.AsyncExitStack() as stack:
         websocket = await opened(stack, DirectConnect(websocket_url, additional_headers=headers,
-                                                      max_size=16 * 1024 * 1024, **tls))
+                                                      max_size=WEBSOCKET_MESSAGE_BYTES, **tls))
         await follow(websocket, seconds)
 
 
@@ -617,7 +624,7 @@ def exchange_target(options):
 
 def exchange_client(options, key):
     hooks = receive_hooks(options, check_receive_lookup)
-    return httpx.AsyncClient(base_url=options.url.rstrip('/') + '/', timeout=70,
+    return httpx.AsyncClient(base_url=options.url.rstrip('/') + '/', timeout=MESSAGE_REQUEST_SECONDS,
                              verify=tls_context(), headers={'Authorization': 'Bearer ' + key}, event_hooks=hooks)
 
 
@@ -667,7 +674,7 @@ def live_topic_labels(options):
             if state['deadline'] > now]
 
 
-def presence_payload(options, state='connected', ttl_seconds=600, topics=None):
+def presence_payload(options, state='connected', ttl_seconds=CONNECTED_LEASE_SECONDS, topics=None):
     return {**unnamed_presence(options, state, ttl_seconds, topics), **announced_name(options)}
 
 
@@ -694,7 +701,7 @@ def announce_presence(options, key, payload, timeout=PRESENCE_TIMEOUT_SECONDS):
 
 def service_cursor(options, key):
     hooks = receive_hooks(options, check_receive_request)
-    with http_client(timeout=10, event_hooks=hooks) as client:
+    with http_client(timeout=SERVICE_PROBE_SECONDS, event_hooks=hooks) as client:
         response = client.get(options.url.rstrip('/') + '/channels/' + options.channel + '/cursor',
                               headers={'Authorization': 'Bearer ' + key})
         response.raise_for_status()
@@ -1462,7 +1469,7 @@ def notify_session(options, text):
     command = NOTICE_COMMANDS[options.client](options, text)
     try:
         done = subprocess.run(command,
-                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=NOTICE_COMMAND_SECONDS)
     except (OSError, subprocess.SubprocessError):
         return False
     return done.returncode == 0
@@ -1969,7 +1976,7 @@ def presence_after_close(topics, listening):
 
 
 def presence_after_connect(topics, listening):
-    """A session that is not listening keeps presence_payload's defaults: connected for 600 seconds."""
+    """A session that is not listening keeps the connected lease from presence_payload."""
     if not topics:
         return ()
     return LISTENING_PRESENCE.get(listening, ())
@@ -2115,7 +2122,7 @@ def run_hook_config_error(options, code):
 
 
 def client_status(options, key):
-    with http_client(timeout=10) as client:
+    with http_client(timeout=SERVICE_PROBE_SECONDS) as client:
         response = client.get(options.url.rstrip('/') + '/status', headers={'Authorization': 'Bearer ' + key})
         response.raise_for_status()
         if response.json() != {'status': 'ready'}:
@@ -2477,7 +2484,7 @@ def run(options):
         print(json.dumps(connected))
         return
     if options.command == 'peers':
-        with http_client(timeout=10) as client:
+        with http_client(timeout=SERVICE_PROBE_SECONDS) as client:
             response = client.get(options.url.rstrip('/') + '/sessions', headers={'Authorization': 'Bearer ' + key})
             response.raise_for_status()
         print(terminal_json(response.json()))
