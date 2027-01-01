@@ -294,6 +294,7 @@ def refreshed_connect_output(options, session, completed):
         return completed
     status = local_reception_status(options, session)
     if status is None:
+        print('channels reception refresh failed. Showing the original connect result. Check status.', file=sys.stderr)
         return completed
     return subprocess.CompletedProcess(completed.args, completed.returncode,
                                        stdout=json.dumps({**payload, **status}) + '\n', stderr=completed.stderr)

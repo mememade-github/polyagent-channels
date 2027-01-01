@@ -644,7 +644,7 @@ def test_local_reception_status_falls_back_on_unusable_config(tmp_path, kind):
 
 
 @pytest.mark.parametrize('error', [OSError('io'), ValueError('bad'), TypeError('type'), KeyError('k'), AttributeError('a')])
-def test_codex_connect_stays_succeeded_when_local_reception_status_raises(tmp_path, monkeypatch, error):
+def test_codex_connect_stays_succeeded_when_local_reception_status_raises(tmp_path, monkeypatch, error, capsys):
     from polyagent_channels import cli
     options = adapter_options(tmp_path, 'codex')
     (tmp_path / 'config.json').write_text('{"url": "http://127.0.0.1:8788"}\n', encoding='utf-8')
@@ -655,7 +655,9 @@ def test_codex_connect_stays_succeeded_when_local_reception_status_raises(tmp_pa
     monkeypatch.setattr(cli, 'reception_status', lambda _parsed: (_ for _ in ()).throw(error))
     result = stdio_tools.call(options, {'name': 'connect', 'arguments': {'channel': 'work'},
                                         '_meta': {'threadId': 'thread-err'}}, supervision.Receivers())
-    assert (result['isError'], result['content'][0]['text']) == (False, stdout)
+    assert not result['isError']
+    assert result['content'][0]['text'] == stdout
+    assert 'reception refresh failed' in capsys.readouterr().err
 
 
 def test_codex_connect_stays_succeeded_with_non_dict_topic_file(tmp_path, monkeypatch):
