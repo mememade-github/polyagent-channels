@@ -271,11 +271,10 @@ esac
 CHANNELS=$ROOT/bin/channels
 (
   set -eu
-  if [ -n "$NAME" ]; then
-    set -- --name="$NAME"
-  else
-    set -- --keep-name
-  fi
+  case "$NAME" in
+    '') set -- --keep-name ;;
+    *) set -- --name="$NAME" ;;
+  esac
   SETUP_DIR=$(mktemp -d) || exit 1
   trap 'rm -f "$SETUP_DIR/harness.pyz" "$SETUP_DIR/harness.sha256"; rmdir "$SETUP_DIR"' EXIT
   cd "$SETUP_DIR" || exit 1
