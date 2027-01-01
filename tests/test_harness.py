@@ -197,6 +197,7 @@ def test_reinstall_without_name_preserves_the_name_and_writes_nothing(artifact, 
     before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in paths}
     repeated = invoke(artifact, 'install', *args(tmp_path, client), cwd=tmp_path)
     after = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in paths}
+    assert json.loads(repeated.stdout)['name'] == 'saved name'
     assert (installed.returncode, repeated.returncode, json.loads(repeated.stdout)['status'], after) == (
         0, 0, 'already_installed', before)
 
@@ -748,13 +749,16 @@ def test_updating_a_shared_archive_keeps_the_manifest_in_install_order(artifact,
     assert manifest.read_bytes() == fresh
 
 
-def test_supplied_name_updates_the_record_without_changing_the_binding(artifact, tmp_path):
-    invoke(artifact, 'install', *args(tmp_path, 'codex'), '--name', 'first name', cwd=tmp_path)
-    binding = tmp_path / '.codex/config.toml'
+@pytest.mark.parametrize('client', ['claude', 'codex', 'agy'])
+def test_supplied_name_updates_the_record_without_changing_the_binding(artifact, tmp_path, client):
+    invoke(artifact, 'install', *args(tmp_path, client), '--name', 'first name', cwd=tmp_path).check_returncode()
+    binding = setup.native_binding(tmp_path, client)
     before = binding.read_bytes()
-    updated = invoke(artifact, 'install', *args(tmp_path, 'codex'), '--name', 'second name', cwd=tmp_path)
-    record = json.loads((tmp_path / 'root/install-manifest.json').read_text())['hooks'][0]
-    assert (updated.returncode, record['name'], binding.read_bytes()) == (0, 'second name', before)
+    updated = invoke(artifact, 'install', *args(tmp_path, client), '--name', 'second name', cwd=tmp_path)
+    updated.check_returncode()
+    assert json.loads(updated.stdout)['name'] == 'second name'
+    assert setup.installed_binding(tmp_path / 'root', tmp_path, client)['name'] == 'second name'
+    assert binding.read_bytes() == before
 
 
 def test_url_change_explains_how_to_replace_a_shared_address(artifact, tmp_path):

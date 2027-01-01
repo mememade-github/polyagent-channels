@@ -403,13 +403,15 @@ def install_locked(options, root, project, stack, git_binding, filter_notice, co
     program = filter_program(source) if git_binding and source.suffix == '.pyz' and archive_owned(source) else None
     root.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock_setup_directories(stack, root, project, common)
-    already_installed = installation_matches(options, root, project) and filter_matches(git_binding, root, project, program)
+    existing = reusable_binding(options, root, project)
+    already_installed = existing is not None and filter_matches(git_binding, root, project, program)
     if already_installed and git_binding:
         git_binding.cleanup_binding_temps()
         git_binding.refresh()
         git_binding.check_driver_config()
     if already_installed:
         print(json.dumps({'action': 'install', 'status': 'already_installed', 'root': str(root),
+                          'name': existing.get('name'),
                           'binding': str(native_binding(project, options.client)),
                           'resume_command': native_resume_command(options.client, project),
                           'next_step': next_step(options.client, filter_notice)}))
@@ -468,29 +470,31 @@ def protected_key(path):
     return content
 
 
-def installation_matches(options, root, project):
+def reusable_binding(options, root, project):
     """Reuse an unchanged installation without interrupting shared CLI users."""
     try:
-        return installation_state_matches(options, root, project)
+        return matching_binding(options, root, project)
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        return False
+        return None
 
 
-def installation_state_matches(options, root, project):
+def matching_binding(options, root, project):
     manifest = manifest_data(root)
     if not root_installation_matches(root, options.url, manifest):
-        return False
+        return None
     client = options.client
     record = binding_record(root, project, client)
     bindings = recorded_bindings(manifest, project, client)
     inspection = inspect_binding(root, record, bindings)
     if inspection['status'] != 'installed':
-        return False
+        return None
     binding = bindings[0]
     if planned_name(options.name, binding, root) != binding.get('name'):
-        return False
+        return None
     matches = CLIENT_INSTALLATION_MATCHERS[client]
-    return matches(binding, root / 'bin/channels') and key_matches(root, options.key_file)
+    if matches(binding, root / 'bin/channels') and key_matches(root, options.key_file):
+        return binding
+    return None
 
 
 def claude_installation_matches(binding, wrapper):
@@ -571,7 +575,8 @@ def install(options, root, project, git_binding=None, program=None, filter_notic
     resume = native_resume_command(options.client, project)
     guidance = next_step(options.client, filter_notice)
     result = {'action': options.action, 'root': str(root), 'binding': str(binding), 'command': record['command'],
-              'previous_bindings': previous, 'key': str(key), 'resume_command': resume, 'next_step': guidance}
+              'name': record.get('name'), 'previous_bindings': previous, 'key': str(key),
+              'resume_command': resume, 'next_step': guidance}
     if options.action == 'plan':
         print(json.dumps(result))
         return

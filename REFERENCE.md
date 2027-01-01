@@ -298,7 +298,7 @@ Set NAME first: what peers call this project and client,
 e.g. myrepo-claude; ask the operator when unsure.
 It must be nonblank and at most 256 UTF-8 bytes.
 
-The name is used in session announcements and as the default message sender; see [Privilege boundary](#privilege-boundary) for its trust boundary. Reinstalling without `--name` keeps the saved name while the installation record remains, and is refused when that name breaks the rule above. Supply `--name` again to change it. `connect --name` follows the same rule and changes nothing when it refuses a name. Installations without a name keep the session ID as sender.
+The name is used in session announcements and as the default message sender; see [Privilege boundary](#privilege-boundary) for its trust boundary. Reinstalling without `--name` keeps the saved name while the installation record remains, and is refused when that name breaks the rule above. Supply `--name` again to change it. Check `name` in the JSON from `plan` or `install` for the resulting label (`null` for no label). `connect --name` follows the same rule and changes nothing when it refuses a name. Installations without a name keep the session ID as sender.
 
 Before recreating a client container, [preserve the client root](#upgrade-and-rollback).
 If the client home is lost, the saved display
