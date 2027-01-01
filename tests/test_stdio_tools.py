@@ -418,7 +418,7 @@ def test_adapter_and_receiver_follow_only_the_selected_address(tmp_path, monkeyp
         assert child.url == expected
         assert child.address_file == address_file
 
-    monkeypatch.setattr(cli, 'reception_status', lambda parsed: parsed.url)
+    monkeypatch.setattr(cli, 'refreshed_reception_status', lambda parsed: parsed.url)
     assert stdio_tools.local_reception_status(adapter, 'thread-a') == expected
 
 
@@ -872,7 +872,7 @@ def test_codex_connect_stays_succeeded_when_local_reception_status_raises(tmp_pa
     monkeypatch.setattr(stdio_tools.subprocess, 'run',
                         lambda command, **settings: subprocess.CompletedProcess(command, 0, stdout=stdout, stderr=''))
     monkeypatch.setattr(supervision.Receivers, 'ensure_after_connect', lambda *args: ())
-    monkeypatch.setattr(cli, 'reception_status', lambda _parsed: (_ for _ in ()).throw(error))
+    monkeypatch.setattr(cli, 'refreshed_reception_status', lambda _parsed: (_ for _ in ()).throw(error))
     result = stdio_tools.call(options, {'name': 'connect', 'arguments': {'channel': 'work'},
                                         '_meta': {'threadId': 'thread-err'}}, supervision.Receivers())
     assert not result['isError']
@@ -880,6 +880,50 @@ def test_codex_connect_stays_succeeded_when_local_reception_status_raises(tmp_pa
     assert capsys.readouterr().err == ''
     notice, = result['_meta']['polyagent-channels/diagnostics']
     assert 'reception refresh failed' in notice
+
+
+@pytest.mark.parametrize('invalid', [b'{private', b'[]', b'{"session_id":"other"}', b'\xff'])
+def test_failed_receiver_read_preserves_connect_and_exit_until_report_recovers(tmp_path, monkeypatch, invalid):
+    import time
+    from polyagent_channels import cli
+
+    options = adapter_options(tmp_path, 'codex')
+    (tmp_path / 'config.json').write_text('{"url":"http://127.0.0.1:8788"}')
+    monkeypatch.setenv('CHANNEL_STATE_DIR', options.state_dir)
+    monkeypatch.setattr(cli, 'binding_diagnostics', lambda parsed: {})
+    target = {'channel': 'work', 'conversation_id': 'main', 'cursor': '1-0'}
+    folder = exchange.session_directory(options.state_dir, 'one')
+    folder.mkdir(parents=True)
+    topic = exchange.new_state('one', target, exchange.RECEPTION_TIMEOUT)
+    exchange.write_state(folder / exchange.topic_name(target), topic)
+    report = folder / 'last-hook.json'
+    original = '{"type":"connected","topics":[],"reception":"waiting"}\n'
+    command = subprocess.CompletedProcess(['connect'], 0, stdout=original, stderr='')
+    monkeypatch.setattr(subprocess, 'run', Mock(return_value=command))
+    monkeypatch.setattr(supervision, 'slot_is_free', lambda path: False)
+    receivers = supervision.Receivers()
+    receivers.track('one', SimpleNamespace(poll=lambda: 7), supervision.REPORT_OBSERVED)
+    receivers.track('one', SimpleNamespace(poll=lambda: None), supervision.REPORT_OBSERVED)
+    request = {'name': 'connect', '_meta': {'threadId': 'one'}}
+
+    report.write_bytes(invalid)
+    failed = stdio_tools.call(options, request, receivers)
+    assert not failed['isError']
+    assert failed['content'][0]['text'] == original
+    exit_notice, refresh = failed['_meta']['polyagent-channels/diagnostics']
+    assert 'watch failed (exit 7)' in exit_notice
+    assert 'reception refresh failed' in refresh
+    assert 'private' not in json.dumps(failed)
+
+    report.unlink()
+    absent = stdio_tools.call(options, request, receivers)
+    assert json.loads(absent['content'][0]['text'])['reception'] == 'hook_unobserved'
+    assert '_meta' not in absent
+
+    exchange.write_state(report, {'session_id': 'one', 'state': 'notified', 'timestamp': time.time()})
+    restored = stdio_tools.call(options, request, receivers)
+    assert json.loads(restored['content'][0]['text'])['reception'] == 'notified'
+    assert '_meta' not in restored
 
 
 def test_codex_connect_stays_succeeded_with_non_dict_topic_file(tmp_path, monkeypatch):

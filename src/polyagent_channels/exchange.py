@@ -192,17 +192,46 @@ def read_client_pointer(pointer):
 
 
 def read_session_callback(directory, session_id):
-    """Return this session's last receiver observation, or None when none was recorded."""
-    diagnostic = session_directory(directory, session_id) / 'last-hook.json'
-    if diagnostic.is_symlink() or not diagnostic.is_file():
-        return None
+    """Standalone commands tolerate missing or malformed observations. Resource limits still abort the command."""
+    folder = session_directory(directory, session_id)
     try:
-        callback = json.loads(diagnostic.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
+        return _session_report(folder, session_id)
+    except (OSError, UnicodeError, json.JSONDecodeError, ExchangeMismatch):
         return None
+
+
+def checked_session_callback(directory, session_id):
+    """Only absence is a successful empty observation when refreshing an existing result."""
+    return _session_report(session_directory(directory, session_id), session_id)
+
+
+def _session_report(folder, session_id):
+    root = folder.parent
+    if root.is_symlink() or folder.is_symlink():
+        raise ExchangeMismatch()
+    try:
+        report = open(folder / 'last-hook.json', encoding='utf-8', opener=open_report)
+    except FileNotFoundError:
+        return None
+    with report:
+        callback = read_report(report)
     if not isinstance(callback, dict) or callback.get('session_id') != session_id:
-        return None
+        raise ExchangeMismatch()
     return callback
+
+
+def open_report(path, flags):
+    # A replacement between lookup and open must neither follow a link nor wait on a FIFO.
+    return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+
+def read_report(report):
+    details = os.fstat(report.fileno())
+    if not stat.S_ISREG(details.st_mode):
+        raise ExchangeMismatch()
+    if details.st_size > STATE_MAX_BYTES:
+        raise ValueError('Receiver report exceeds the local state limit')
+    return json.load(report)
 
 
 def topic_name(target):

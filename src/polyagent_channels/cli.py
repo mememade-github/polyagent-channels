@@ -1002,7 +1002,16 @@ def reception_report(options):
     return reception_with_binding(options, binding_diagnostics(options))
 
 
-def reception_with_binding(options, diagnostics):
+CALLBACK_UNREAD = object()
+
+
+def refreshed_reception_status(options):
+    callback = exchange.checked_session_callback(options.state_dir, options.session_id)
+    status, _, _ = reception_with_binding(options, binding_diagnostics(options), callback)
+    return status
+
+
+def reception_with_binding(options, diagnostics, callback=CALLBACK_UNREAD):
     """Return (report, last callback, listening), all from one judgment. listening is the receiver state that connect
     and close announce, or None when a diagnostic decides the report or the recorded state no longer stands."""
     result = {'reception_open': False, 'callback_observation': 'hook_unobserved', 'reception': 'not_open',
@@ -1011,14 +1020,14 @@ def reception_with_binding(options, diagnostics):
               **diagnostics}
     binding = result.get('hook_binding')
     if binding and binding['status'] != 'installed':
-        return result, session_last_callback(options), None
+        return result, session_last_callback(options, callback), None
     if not options.session_id:
         result['next_action'] = 'Select --client in its native session, or provide --session-id.'
         return result, None, None
     result['reception_open'] = topic_reception_open(options)
     if binding and binding['client'] == 'agy':
         return agy_reception_report(options, result)
-    return callback_reception_report(options, result, last_callback(options))
+    return callback_reception_report(options, result, session_last_callback(options, callback))
 
 
 def topic_reception_open(options):
@@ -1029,7 +1038,9 @@ def topic_reception_open(options):
     return any(topic['deadline'] > time.time() for topic in topics)
 
 
-def session_last_callback(options):
+def session_last_callback(options, callback):
+    if callback is not CALLBACK_UNREAD:
+        return callback
     if not options.session_id:
         return None
     return last_callback(options)

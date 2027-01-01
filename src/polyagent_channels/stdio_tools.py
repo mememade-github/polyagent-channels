@@ -326,7 +326,7 @@ def local_reception_status(options, session):
             url_override=getattr(options, 'url_override', None), key_file=os.getenv('CHANNEL_KEY_FILE'),
             state_dir=os.getenv('CHANNEL_STATE_DIR'), command='status')
         apply_config(parsed)
-        return cli.reception_status(parsed)
+        return cli.refreshed_reception_status(parsed)
     except Exception:  # noqa: BLE001 - best-effort local refresh must not fail a succeeded connect
         return None
 

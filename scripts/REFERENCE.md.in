@@ -665,9 +665,12 @@ when another process owns its slot. A free slot allows a replacement while
 the previous child finishes. A later call on that thread reports a newly
 observed failure of either child. A failed explicit `connect` still reports
 these exits without starting another receiver. The tool text and error
-flag describe the requested command. These notices use no stderr writes, so an unread diagnostic pipe
-cannot hold up the reply. A client can hide metadata. Check `status` for
-current reception and retry `connect` to join missing topics.
+flag describe the requested command. A missing first report is normal. If
+the adapter cannot read or parse the report for this session at refresh,
+it keeps the original successful `connect` response and reports the failure
+in the same call's metadata. These notices use no stderr writes, so an
+unread diagnostic pipe cannot hold up the reply. A client can hide metadata.
+Check `status` for current reception and retry `connect` to join missing topics.
 
 **Codex during a turn.** Before queueing a message notice, the receiver asks
 the local Codex app server for the target thread's status without its turns.
