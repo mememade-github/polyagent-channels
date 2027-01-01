@@ -850,6 +850,9 @@ JSON, so the address is visible even when the service is down. A trailing
 `cause=certificate_not_trusted` means the client does not trust the service's
 certificate; [Network exposure](#network-exposure) says what it covers and the remedy.
 
+For `invalid_input_or_state`, the client could not validate its input or
+saved state, so check the arguments and the session directory at `state_path`.
+
 Follow the returned `next_action`:
 
 {{cli.diagnostics}}
