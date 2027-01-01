@@ -17,6 +17,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 import zipimport
@@ -1543,7 +1544,7 @@ def watch_once(options, key):
     key = cycle_key(options, key)
     announce_presence(options, key, presence_payload(options, 'waiting', LIVE_LEASE_SECONDS))
     record_hook(options, waiting_hook_state(options))
-    return asyncio.run(poll_live_topics(options, key, live)), True
+    return poll_for_notices(options, key, live), True
 
 
 def confirmed_live_or_idle(options):
@@ -1603,6 +1604,62 @@ def watch_reader(options):
     if options.client in NOTICE_COMMANDS:
         reader['awaiting_read'] = outstanding_reads(options)
     return reader
+
+
+def poll_for_notices(options, key, live):
+    if threading.current_thread() is threading.main_thread() and signal.getsignal(signal.SIGTERM) is terminate_receiver:
+        return ReceiverPoll().run(options, key, live)
+    return asyncio.run(poll_live_topics(options, key, live))
+
+
+class ReceiverPoll:
+    """Defer SIGTERM across loop startup, polling and teardown. Only the main poll task owns cancellation."""
+
+    def __init__(self):
+        self._pending = contextlib.ExitStack()
+
+    def on_signal(self, *_):
+        pending = self._pending
+        self._pending = None
+        if pending is not None:
+            pending.close()
+
+    def run(self, options, key, live):
+        try:
+            notices = self._run_loop(options, key, live)
+        except (asyncio.CancelledError, *RECEIVER_CYCLE_ERRORS):
+            # A concurrent read failure must not send a terminating receiver into outage backoff.
+            self._stop_if_requested()
+            raise
+        self._stop_if_requested()
+        return notices
+
+    def _stop_if_requested(self):
+        # A stop before handoff leaves outstanding notices eligible for the next receiver.
+        if self._pending is None:
+            terminate_receiver()
+
+    def _run_loop(self, options, key, live):
+        with receiver_signal(self.on_signal):
+            return asyncio.run(self._poll(options, key, live))
+
+    async def _poll(self, options, key, live):
+        pending = self._pending
+        if pending is None:
+            return []
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task()
+        pending.callback(loop.call_soon_threadsafe, task.cancel)
+        try:
+            return await self._read(options, key, live)
+        finally:
+            pending.pop_all()
+
+    async def _read(self, options, key, live):
+        # Registration can itself be interrupted. Never overwrite a stop with a fresh task.
+        if self._pending is None:
+            return []
+        return await poll_live_topics(options, key, live)
 
 
 async def poll_live_topics(options, key, live):
@@ -1808,13 +1865,32 @@ def prepare_receiver_directory(options):
     return directory
 
 
+@contextlib.contextmanager
+def receiver_signal(handler):
+    previous = signal.signal(signal.SIGTERM, handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def terminate_receiver(*_):
+    # Repeated requests must not interrupt the single close announcement.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise SystemExit(0)
+
+
 def run_receiver(options, start):
+    with receiver_signal(terminate_receiver):
+        return run_in_slot(options, start)
+
+
+def run_in_slot(options, start):
     # For watch the owner is the parent at start; after the parent dies os.getppid() names another live process.
     owner = receiver_owner(options)
     if options.client == 'agy':
         require_agy_owner(owner)
     directory = prepare_receiver_directory(options)
-    signal.signal(signal.SIGTERM, lambda *ignored: sys.exit(0))
     # Non-agy starts renew open topics before slot checks; agy defers renewal until it owns the slot.
     renew_before_slot(options)
     try:

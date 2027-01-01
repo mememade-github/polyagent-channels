@@ -17,6 +17,7 @@ from threading import Barrier, Event, Thread
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import anyio
 import httpx
 import pytest
 
@@ -844,6 +845,106 @@ def test_receiver_ended_by_sigterm_announces_closed_while_it_holds_the_slot(tmp_
     with pytest.raises(SystemExit) as ended:
         cli.run_receiver(window_options(tmp_path, two_windows[1]), cli.ContinuingStart())
     assert (ended.value.code, announced) == (0, [('closed', True)])
+
+
+def stop_in_task_group(monkeypatch):
+    async def reading(*args):
+        async with anyio.create_task_group():
+            signal.raise_signal(signal.SIGTERM)
+            await asyncio.sleep(0)
+    monkeypatch.setattr(notification, 'next_notice', reading)
+
+
+def stop_in_child(monkeypatch):
+    async def stop():
+        signal.raise_signal(signal.SIGTERM)
+
+    async def reading(*args):
+        async with anyio.create_task_group() as group:
+            group.start_soon(stop)
+    monkeypatch.setattr(notification, 'next_notice', reading)
+
+
+def stop_before_loop(monkeypatch):
+    run = asyncio.run
+
+    def launch(coroutine):
+        signal.raise_signal(signal.SIGTERM)
+        return run(coroutine)
+    monkeypatch.setattr(asyncio, 'run', launch)
+
+
+def stop_after_loop(monkeypatch):
+    run = asyncio.run
+
+    def returning(coroutine):
+        notices = run(coroutine)
+        signal.raise_signal(signal.SIGTERM)
+        return notices
+    monkeypatch.setattr(asyncio, 'run', returning)
+
+
+def stop_between_cycles(monkeypatch):
+    monkeypatch.setattr(cli, 'hand_off_notices', terminate_watching)
+
+
+def stop_with_transport_failure(monkeypatch):
+    async def interrupted(*args):
+        signal.raise_signal(signal.SIGTERM)
+        raise httpx.ReadError('closing connection')
+    monkeypatch.setattr(cli, 'poll_live_topics', interrupted)
+
+
+@pytest.mark.parametrize('interrupt', [stop_in_task_group, stop_in_child, stop_before_loop, stop_after_loop,
+                                       stop_between_cycles, stop_with_transport_failure])
+def test_sigterm_cleans_up_poll_before_one_close(tmp_path, two_windows, announced, monkeypatch, capsys, interrupt):
+    close_window(two_windows[0])
+    selected = window_options(tmp_path, two_windows[1])
+    for channel in ('one', 'two'):
+        topic = exchange.new_state(selected.session_id, {**TARGET, 'channel': channel}, 600)
+        open_exchange(tmp_path, selected.session_id, topic)
+
+    async def unread(client, path, reader, duration):
+        return {'path': path, 'through': '1-0'}
+
+    def repeated_stop(options, owner):
+        signal.raise_signal(signal.SIGTERM)
+        close(options, owner)
+
+    close = cli.announce_window_closed
+    monkeypatch.setattr(notification, 'next_notice', unread)
+    monkeypatch.setattr(cli, 'announce_window_closed', repeated_stop)
+    monkeypatch.setattr(cli.ReceiverOutages, 'recover', lambda *args: pytest.fail('stop reached outage backoff'))
+    interrupt(monkeypatch)
+    previous = signal.getsignal(signal.SIGTERM)
+    with pytest.raises(SystemExit) as ended:
+        cli.run_receiver(selected, cli.ContinuingStart())
+    assert ended.value.code == 0
+    assert signal.getsignal(signal.SIGTERM) is previous
+    assert announced == [('waiting', True), ('closed', True)]
+    assert capsys.readouterr().err == ''
+    states = exchange.read_states(tmp_path, selected.session_id)
+    assert [saved['notified'] for _, saved in states] == ['0-0', '0-0']
+
+
+@pytest.mark.parametrize('failure', [asyncio.CancelledError(), httpx.ReadError('failed'), RuntimeError('failed')])
+def test_poll_without_sigterm_preserves_failure(monkeypatch, failure):
+    async def failed(*args):
+        raise failure
+    monkeypatch.setattr(cli, 'poll_live_topics', failed)
+    with cli.receiver_signal(cli.terminate_receiver), pytest.raises(type(failure)) as raised:
+        cli.poll_for_notices(None, None, [])
+    assert raised.value is failure
+
+
+def test_poll_outside_receiver_preserves_handler_and_runs_in_worker(monkeypatch):
+    async def inspect_handler(*args):
+        return signal.getsignal(signal.SIGTERM)
+    monkeypatch.setattr(cli, 'poll_live_topics', inspect_handler)
+    with cli.receiver_signal(signal.SIG_IGN):
+        assert cli.poll_for_notices(None, None, []) is signal.SIG_IGN
+    with cli.receiver_signal(cli.terminate_receiver), ThreadPoolExecutor() as workers:
+        assert workers.submit(cli.poll_for_notices, None, None, []).result() is cli.terminate_receiver
 
 
 def test_receiver_whose_owner_is_gone_announces_closed_while_it_holds_the_slot(tmp_path, two_windows, announced):
