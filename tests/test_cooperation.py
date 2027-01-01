@@ -522,7 +522,7 @@ def test_topic_path_validation_and_small_bound(tmp_path):
 
 def hook_options(directory, *arguments):
     selected = cli.command_parser().parse_args(['--state-dir', str(directory), *arguments, 'hook'])
-    apply_config(selected, [])
+    apply_config(selected)
     return selected
 
 
@@ -578,7 +578,7 @@ def test_watch_start_by_client_and_option(tmp_path, monkeypatch, start_effects, 
     monkeypatch.setenv('ANTIGRAVITY_AGENTAPI_EXE', '/synthetic/agy')
     selected = cli.command_parser().parse_args(['--state-dir', str(tmp_path), '--client', client, '--session-id', 'native-a',
                                                 'watch', *arguments])
-    apply_config(selected, [])
+    apply_config(selected)
     assert (cli.run(selected), start_effects) == (2, expected)
 
 
@@ -935,7 +935,7 @@ def test_watch_receiver_whose_parent_died_announces_closed_though_another_proces
     monkeypatch.setattr(cli, 'watch_cycles', lambda options, start, owner: close_window(parent) or 0)
     selected = cli.command_parser().parse_args(['--state-dir', str(tmp_path), '--session-id', 'shared-session',
                                                 '--client', 'codex', 'watch'])
-    apply_config(selected, [])
+    apply_config(selected)
     assert (cli.run_receiver(selected, cli.ContinuingStart()), announced) == (0, [('closed', True)])
 
 
@@ -1059,7 +1059,7 @@ def test_receiver_retries_after_service_failure_without_waking(tmp_path, monkeyp
 def test_receiver_started_by_hand_reports_once_per_outage_and_keeps_retries(tmp_path, monkeypatch, capsys, failures, outages):
     opened(tmp_path)
     selected = cli.command_parser().parse_args(['--state-dir', str(tmp_path), '--session-id', 'native-a', 'watch'])
-    apply_config(selected, [])
+    apply_config(selected)
     remaining = list(failures)
     pauses = []
     def watch(options, key):
@@ -1112,7 +1112,7 @@ def outage(tmp_path, monkeypatch):
         remaining[:] = outcomes
         argv = ['--url', 'http://synthetic-service', '--state-dir', str(tmp_path), '--session-id', 'native-a', *arguments]
         selected = cli.command_parser().parse_args([*argv, command])
-        apply_config(selected, argv)
+        apply_config(selected)
         return cli.watch_cycles(selected, cli.ContinuingStart(), cli.receiver_owner(selected)), cli.last_callback(selected)
     return run
 
@@ -1166,7 +1166,7 @@ def next_outcome(outcomes, calls, value):
 def test_watch_cycles_retries_initial_join_until_it_succeeds_then_keeps_it_cleared(tmp_path, monkeypatch, capsys):
     opened(tmp_path)
     selected = cli.command_parser().parse_args(['--state-dir', str(tmp_path), '--session-id', 'native-a', 'watch'])
-    apply_config(selected, [])
+    apply_config(selected)
     join_outcomes, watch_outcomes = [NO_ANSWER, None], [NO_ANSWER, None]
     join_calls, watch_calls = [], []
 
@@ -1193,7 +1193,7 @@ def test_watch_cycles_retries_initial_join_until_it_succeeds_then_keeps_it_clear
 def test_receiver_begins_its_start_once_with_the_slot_held_and_prepares_it_until_that_succeeds(tmp_path, monkeypatch):
     directory = opened(tmp_path).parent
     selected = cli.command_parser().parse_args(['--state-dir', str(tmp_path), '--session-id', 'native-a', 'watch'])
-    apply_config(selected, [])
+    apply_config(selected)
     steps, prepared, cycles = [], [NO_ANSWER, None], [([], True), ([], False)]
     start = SimpleNamespace(begin=lambda options: steps.append(('begin', receiver_slot_is_free(directory))),
                             prepare=lambda options: next_outcome(prepared, steps, 'prepare'))
@@ -1240,7 +1240,7 @@ def configured_receiver(tmp_path, monkeypatch, argv, change):
     config.write_text('{"url":"http://first-service"}')
     selected = cli.command_parser().parse_args(['--config', str(config), '--state-dir', str(tmp_path),
                                                 '--session-id', 'native-a', *argv, 'watch'])
-    apply_config(selected, argv)
+    apply_config(selected)
     addresses = []
 
     def watch(options, key):
@@ -1399,7 +1399,7 @@ def agy_installed_options(tmp_path, monkeypatch, command='status', *extra):
     monkeypatch.setattr(cli, 'binding_diagnostics', lambda options: {'hook_binding': {'client': 'agy', 'status': 'installed'}})
     monkeypatch.setattr(cli, 'remembered_topics', lambda options: ['general/work'])
     selected = cli.command_parser().parse_args(['--state-dir', str(tmp_path), '--client', 'agy', '--session-id', 'native-a', command, *extra])
-    apply_config(selected, [])
+    apply_config(selected)
     return selected
 
 
@@ -1719,7 +1719,7 @@ def test_non_agy_watch_renews_open_topic_even_when_slot_is_held(tmp_path):
     codex_path = exchange.owned_state(tmp_path, 'codex-a')
     with exchange.receiver_slot(codex_path.parent):
         codex_watch = cli.command_parser().parse_args(['--state-dir', str(tmp_path), '--client', 'codex', '--session-id', 'codex-a', 'watch'])
-        apply_config(codex_watch, [])
+        apply_config(codex_watch)
         codex_status = cli.run_receiver(codex_watch, cli.ContinuingStart())
     codex_deadline = exchange.read_state(codex_path)['deadline']
     assert (codex_status, codex_deadline > short_deadline + 3600) == (0, True)
@@ -1732,7 +1732,7 @@ def test_refused_agy_watch_does_not_renew_open_topic(tmp_path):
     before_agy = exchange.read_state(agy_path)['deadline']
     with exchange.receiver_slot(agy_path.parent):
         agy_watch = cli.command_parser().parse_args(['--state-dir', str(tmp_path), '--client', 'agy', '--session-id', 'agy-a', 'watch'])
-        apply_config(agy_watch, [])
+        apply_config(agy_watch)
         error = run_watch_expecting_error(agy_watch)
     after_agy = exchange.read_state(agy_path)['deadline']
     assert (error, after_agy) == (cli.AGY_OWNER_UNKNOWN_ERROR + ': ' + cli.AGY_OWNER_UNKNOWN, before_agy)
@@ -1987,7 +1987,7 @@ def test_receiver_retries_a_failed_notice_until_it_is_delivered(tmp_path, monkey
     wanted = iter([True, True, True, False])
     monkeypatch.setattr(cli, 'receiver_wanted', lambda options, owner: next(wanted))
     selected = cli.command_parser().parse_args(['--client', 'codex', '--session-id', 'thread-under-test', '--state-dir', str(tmp_path), 'watch'])
-    apply_config(selected, [])
+    apply_config(selected)
     status = cli.watch_cycles(selected, cli.ContinuingStart(), cli.receiver_owner(selected))
     assert status == 0 and len(attempts) == 4 and exchange.read_state(exchange.owned_state(tmp_path, 'thread-under-test'))['notified'] == '1-0'
 
@@ -2150,7 +2150,7 @@ def test_two_clients_complete_an_exchange_through_the_http_contract(tmp_path, mo
     monkeypatch.delenv('CLAUDE_PID', raising=False)
     def invoke(client, session, *arguments):
         selected = cli.command_parser().parse_args(['--config', str(config), '--client', client, '--session-id', session, *arguments])
-        apply_config(selected, [])
+        apply_config(selected)
         result = cli.run(selected)
         return result, capsys.readouterr()
     queued = []
@@ -3110,7 +3110,7 @@ def test_agy_idle_exit_releases_receiver_and_owner_locks_inside_session_lock(tmp
     parsed = cli.command_parser().parse_args([
         '--config', str(root / 'config.json'), '--client', 'agy', '--session-id', 'agy-idle',
         '--project', str(project), 'watch'])
-    apply_config(parsed, [])
+    apply_config(parsed)
     observed = {}
     original_confirmed = cli.confirmed_live_or_idle
 
@@ -3203,11 +3203,11 @@ def test_watch_during_failed_connect_never_joins_failed_topic(tmp_path, monkeypa
     connect_opts = cli.command_parser().parse_args([
         '--config', str(root / 'config.json'), '--client', 'codex', '--session-id', 'native-a',
         '--project', str(project), 'connect', 'work'])
-    apply_config(connect_opts, [])
+    apply_config(connect_opts)
     watch_opts = cli.command_parser().parse_args([
         '--config', str(root / 'config.json'), '--client', 'codex', '--session-id', 'watcher-b',
         '--project', str(project), 'watch'])
-    apply_config(watch_opts, [])
+    apply_config(watch_opts)
     lock_held_during_http = []
 
     def fake_cursor(opts, key):
@@ -3273,7 +3273,7 @@ def installed_codex_options(tmp_path, monkeypatch, session_id, *command):
     parsed = cli.command_parser().parse_args([
         '--config', str(root / 'config.json'), '--client', 'codex', '--session-id', session_id,
         '--project', str(project), *command])
-    apply_config(parsed, [])
+    apply_config(parsed)
     return root, project, parsed
 
 
@@ -3515,7 +3515,7 @@ def test_finish_removed_installation_handles_symlinked_path_cleanly(tmp_path, sy
     config.write_text('{"url":"http://synthetic-service"}')
     watch_opts = cli.command_parser().parse_args([
         '--config', str(config), '--client', 'codex', '--session-id', 'native-a', 'watch'])
-    apply_config(watch_opts, [])
+    apply_config(watch_opts)
     config.unlink()
     cli.finish_removed_installation(watch_opts)
     assert root.exists() is True

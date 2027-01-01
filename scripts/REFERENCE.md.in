@@ -681,7 +681,10 @@ CHANNELS=$ROOT/bin/channels
 "$CHANNELS" --session-id operator close general --conversation-id main
 ```
 
-Global options precede the command:
+Global options precede the command. An explicit `--url` takes precedence over
+the installed address, then `CHANNEL_URL`, then the default. A supplied config
+must still be valid. After `--`, a channel such as `--url` is a literal argument.
+For recovery with older clients, always pass `--url="$SERVICE"` before the command.
 
 ```text
 {{cli.options}}

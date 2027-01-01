@@ -316,9 +316,9 @@ def local_reception_status(options, session):
     try:
         parsed = argparse.Namespace(
             config=options.config, client=options.client, session_id=session, project=Path.cwd(),
-            url=os.getenv('CHANNEL_URL', cli.DEFAULT_SERVICE_URL), key_file=os.getenv('CHANNEL_KEY_FILE'),
+            url=None, key_file=os.getenv('CHANNEL_KEY_FILE'),
             state_dir=os.getenv('CHANNEL_STATE_DIR'), command='status')
-        apply_config(parsed, ())
+        apply_config(parsed)
         return cli.reception_status(parsed)
     except Exception:  # noqa: BLE001 - best-effort local refresh must not fail a succeeded connect
         return None

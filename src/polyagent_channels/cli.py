@@ -29,7 +29,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidHandshake, InvalidStatus
 
 from polyagent_channels import agy_config, codex_listen, exchange, identity, membership, notification
-from polyagent_channels.client_config import (CLIENT_PROCESS_VARIABLES, SESSION_RESTART, SESSION_VARIABLES,
+from polyagent_channels.client_config import (CLIENT_PROCESS_VARIABLES, DEFAULT_SERVICE_URL, SESSION_RESTART, SESSION_VARIABLES,
                                               ConfigError, ConfigMissing, apply_config,
                                               installation_root as config_root, read_config)
 from polyagent_channels.state_cleanup import is_finite_time
@@ -177,16 +177,13 @@ def read_hook_input():
             continue
 
 
-DEFAULT_SERVICE_URL = 'http://127.0.0.1:18765'
-
-
 def command_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', help='Installation config.json; its URL applies unless --url is given, and its directory is the installation root. The installed wrapper passes it')
     parser.add_argument('--client', choices=tuple(SESSION_VARIABLES), help='Use this client adapter and its native session ID environment variable')
     parser.add_argument('--session-id', help='Name the session; required in a plain terminal for connect, publish, open, close, wait, ack and receive without --cursor. With neither --session-id nor --client, a required session is selected from exactly one native session variable')
     parser.add_argument('--project', type=Path, default=Path.cwd(), help='Project whose native hook binding is inspected; a subdirectory uses its installed parent; default %(default)s')
-    parser.add_argument('--url', default=os.getenv('CHANNEL_URL', DEFAULT_SERVICE_URL), help='Service address; CHANNEL_URL or default %(default)s')
+    parser.add_argument('--url', help='Service address; CHANNEL_URL or default ' + DEFAULT_SERVICE_URL)
     parser.add_argument('--key-file', default=os.getenv('CHANNEL_KEY_FILE'), help="Shared key; CHANNEL_KEY_FILE or the installation root's .env/channel.key")
     parser.add_argument('--state-dir', default=os.getenv('CHANNEL_STATE_DIR'), help="Session state; CHANNEL_STATE_DIR or the installation root's state directory")
     commands = parser.add_subparsers(dest='command', required=True)
@@ -2566,7 +2563,7 @@ def context_name(options):
 def run_long_lived(options):
     """Receivers and the tool adapter hold no lifecycle lock, so another project or client can install while sessions listen."""
     try:
-        apply_config(options, sys.argv[1:])
+        apply_config(options)
     except ConfigError as error:
         if options.command != 'hook':
             raise
@@ -2586,7 +2583,7 @@ def run_configured(options):
     if root.is_dir():
         lock = command_lock(root)
     with lock:
-        apply_config(options, sys.argv[1:])
+        apply_config(options)
         return run(options)
 
 

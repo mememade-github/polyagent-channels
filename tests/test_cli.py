@@ -44,7 +44,7 @@ from polyagent_channels.native_settings import wrapper_content
 
 def options(*arguments):
     result = cli.command_parser().parse_args(list(arguments))
-    apply_config(result, list(arguments))
+    apply_config(result)
     return result
 
 
@@ -168,6 +168,26 @@ def test_config_url_only_and_conventional_paths(tmp_path):
     selected = options('--config', str(config), 'status')
     assert (selected.url, selected.key_file, selected.state_dir) == (
         'https://service.example', str(tmp_path / '.env/channel.key'), str(tmp_path / 'state'))
+
+
+@pytest.mark.parametrize('channel', ['--url', '--url=ignored'])
+def test_literal_channel_keeps_the_installed_address_and_its_updates(tmp_path, monkeypatch, channel):
+    monkeypatch.setenv('CHANNEL_URL', 'https://environment.example')
+    config = tmp_path / 'config.json'
+    config.write_text('{"url":"https://installed.example"}')
+    selected = options('--config', str(config), 'receive', '--', channel)
+    assert selected.channel == channel
+    assert selected.url == 'https://installed.example'
+    config.write_text('{"url":"https://updated.example"}')
+    cli.follow_configured_url(selected)
+    assert selected.url == 'https://updated.example'
+
+
+def test_service_falls_back_to_the_environment_then_default(monkeypatch):
+    monkeypatch.setenv('CHANNEL_URL', 'https://environment.example')
+    assert options('status').url == 'https://environment.example'
+    monkeypatch.delenv('CHANNEL_URL')
+    assert options('status').url == cli.DEFAULT_SERVICE_URL
 
 
 def test_explicit_service_and_a_channel_named_like_its_option_are_independent(tmp_path):

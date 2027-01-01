@@ -1658,7 +1658,7 @@ def topics_after(root, project, command, channel):
     arguments = ['--config', str(root / 'config.json'), '--client', 'codex', '--session-id', 's1', '--project', str(project),
                  command, channel]
     selected = cli.command_parser().parse_args(arguments)
-    apply_config(selected, arguments)
+    apply_config(selected)
     cli.run(selected)
     return membership.topics(root, project, 'codex')
 
@@ -2825,7 +2825,7 @@ def status_report(root, project, client, session_id='s1'):
     arguments = ['--config', str(root / 'config.json'), '--client', client, '--session-id', session_id,
                  '--project', str(project), 'status']
     parsed = cli.command_parser().parse_args(arguments)
-    apply_config(parsed, arguments)
+    apply_config(parsed)
     return cli.reception_status(parsed)
 
 
@@ -3339,7 +3339,7 @@ def test_orphan_joined_topics_lock_removed_on_uninstall_after_default_connect(ar
         '--config', str(root / 'config.json'), '--client', 'codex', '--session-id', 's1',
         '--project', str(project), 'connect'])
     from polyagent_channels.client_config import apply_config
-    apply_config(parsed, [])
+    apply_config(parsed)
     cli.connect_topics(parsed, 'synthetic-key')
     lock_before = (root / 'joined-topics.lock').exists() and not (root / 'joined-topics.json').exists()
     removed = json.loads(invoke(artifact, 'uninstall', '--target', root, '--project', tmp_path, cwd=tmp_path).stdout)

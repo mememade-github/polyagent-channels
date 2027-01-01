@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
+DEFAULT_SERVICE_URL = 'http://127.0.0.1:18765'
 DEFAULT_ROOT = '.local/share/polyagent-channels'
 SESSION_VARIABLES = {'claude': 'CLAUDE_CODE_SESSION_ID', 'codex': 'CODEX_THREAD_ID',
                      'agy': 'ANTIGRAVITY_CONVERSATION_ID'}
@@ -100,15 +101,17 @@ def read_config(path):
     return service_url(data['url'])
 
 
-def apply_config(options, arguments):
+def apply_config(options):
     root = installation_root(options.config)
     # A long-lived receiver rereads address_file each cycle; an explicit --url leaves it None and keeps winning.
     options.address_file = None
     if options.config:
         url = read_config(options.config)
-        if not any(item == '--url' or item.startswith('--url=') for item in arguments):
+        if options.url is None:
             options.url = url
             options.address_file = options.config
+    if options.url is None:
+        options.url = os.getenv('CHANNEL_URL', DEFAULT_SERVICE_URL)
     options.url = service_url(options.url)
     if options.key_file is None:
         options.key_file = str(root / '.env/channel.key')
