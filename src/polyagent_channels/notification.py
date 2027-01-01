@@ -4,34 +4,39 @@ import math
 import time
 
 from polyagent_channels import exchange
+from polyagent_channels.exchange import cursor_order
 
 WATCH_POLL = 30
 NOTICE_WINDOW_SECONDS = 30
-# The cycle's bound counts from its start, the service's wait from the arrival of each read, which can come many
-# seconds late when many receivers start together. So this allowance is not the answer's travel time but the point
-# at which a service that does not answer is given up: a cycle ends at most 60 s after its start, below the presence
-# lease of a waiting receiver (cli.LIVE_LEASE_SECONDS, 90) and the request timeout of cli.exchange_client (70).
+# The service starts its wait when each read arrives. Allow late arrivals at startup,
+# keeping the whole cycle below both the live lease and the HTTP request timeout.
 ANSWER_GRACE_SECONDS = 30
 LARGEST_SEQUENCE = 2**64 - 1
 
 
 def preceding_cursor(message_id):
-    milliseconds, sequence = exchange.cursor_order(message_id)
+    milliseconds, sequence = cursor_order(message_id)
     if sequence:
         return f'{milliseconds}-{sequence - 1}'
-    return f'{max(milliseconds - 1, 0)}-{LARGEST_SEQUENCE if milliseconds else 0}'
+    if milliseconds:
+        return f'{milliseconds - 1}-{LARGEST_SEQUENCE}'
+    return '0-0'
 
 
 async def retained_message(client, target, message_id):
     """Return the retained row with this ID, or None when retention or capacity removed it."""
     rows = (await exchange.read_page(client, target, preceding_cursor(message_id), 0, limit=1))['messages']
-    return rows[0] if rows and rows[0].get('id') == message_id else None
+    if rows and rows[0].get('id') == message_id:
+        return rows[0]
+    return None
 
 
 async def reply_target(client, target, message):
     """Return the retained message this one answers, or None for a new or evicted target."""
     reply_to = message.get('reply_to')
-    return await retained_message(client, target, reply_to) if reply_to else None
+    if reply_to:
+        return await retained_message(client, target, reply_to)
+    return None
 
 
 async def addressed_to(client, target, message, reader):
@@ -57,13 +62,13 @@ class AwaitingRead:
     def record(self, notices):
         deadline = time.monotonic() + NOTICE_WINDOW_SECONDS
         for item in notices:
-            self.positions[item['path']] = (exchange.cursor_order(item['through']), deadline)
+            self.positions[item['path']] = (cursor_order(item['through']), deadline)
 
     def waiting(self, path, state):
         if path not in self.positions:
             return False
         position, deadline = self.positions[path]
-        unread = exchange.cursor_order(state['delivered']) < position <= exchange.cursor_order(state['notified'])
+        unread = cursor_order(state['delivered']) < position <= cursor_order(state['notified'])
         if unread and time.monotonic() < deadline:
             return True
         del self.positions[path]
@@ -83,13 +88,23 @@ async def next_notice(client, path, reader, duration):
     current = exchange.saved_state(path)
     if current is None:
         return None
-    for message in page['messages']:
-        exchange.validate_cursor(message['id'])
-        unseen = exchange.cursor_order(message['id']) > exchange.cursor_order(current['notified'])
-        if unseen and exchange.first_peer([message], reader['session_id']) and await addressed_to(client, state, message, reader):
-            return {'path': path, 'channel': state['channel'], 'conversation_id': state['conversation_id'], 'through': page['cursor']}
+    peers = unseen_peers(page['messages'], current['notified'], reader['session_id'])
+    if await has_recipient(client, state, peers, reader):
+        return {'path': path, 'channel': state['channel'], 'conversation_id': state['conversation_id'], 'through': page['cursor']}
     exchange.mark_notified(path, page['cursor'])
     return None
+
+
+def unseen_peers(messages, notified, session_id):
+    through = cursor_order(notified)
+    return (message for message in messages
+            if exchange.first_peer([message], session_id) and cursor_order(message['id']) > through)
+
+
+async def has_recipient(client, state, peers, reader):
+    """Stop at the first match so later replies need no lookup."""
+    addressed = (message for message in peers if await addressed_to(client, state, message, reader))
+    return await anext(addressed, None) is not None
 
 
 async def watch_topics(client, paths, reader, duration=WATCH_POLL):
@@ -97,21 +112,37 @@ async def watch_topics(client, paths, reader, duration=WATCH_POLL):
     Reads stop starting at the deadline; the answers of reads in flight may arrive up to ANSWER_GRACE_SECONDS later,
     so an idle cycle ends with the service's answers rather than cancelled requests."""
     deadline = time.monotonic() + duration
-    answers_due = deadline + ANSWER_GRACE_SECONDS
+    answers_due = None
+    if duration:
+        answers_due = deadline + ANSWER_GRACE_SECONDS
     tasks = {asyncio.create_task(watch_topic(client, path, reader, deadline)) for path in paths}
-    all_tasks = set(tasks)
     try:
-        while tasks:
-            remaining = max(0, answers_due - time.monotonic()) if duration else None
-            done, tasks = await asyncio.wait(tasks, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
-            notices = [notice for notice in [task.result() for task in done] if notice]
-            if notices or not done:
-                return notices
-        return []
+        return await first_notices(tasks, answers_due)
     finally:
-        for task in all_tasks:
-            task.cancel()
-        await asyncio.gather(*all_tasks, return_exceptions=True)
+        await stop_watches(tasks)
+
+
+async def first_notices(tasks, answers_due):
+    notices = []
+    timed_out = False
+    while tasks and not notices and not timed_out:
+        done, tasks = await asyncio.wait(tasks, timeout=answer_timeout(answers_due),
+                                         return_when=asyncio.FIRST_COMPLETED)
+        notices = [notice for task in done if (notice := task.result())]
+        timed_out = not done
+    return notices
+
+
+def answer_timeout(answers_due):
+    if answers_due is None:
+        return None
+    return max(0, answers_due - time.monotonic())
+
+
+async def stop_watches(tasks):
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def watch_topic(client, path, reader, deadline):
