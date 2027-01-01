@@ -4086,6 +4086,61 @@ def test_unlistable_session_cannot_allocate_an_extra_topic(connection_client):
     assert sent['history']['cursor'] == sent['id']
 
 
+def expired_questions(session):
+    session.invoke('connect')
+    add_peer_rows(session, 'main', 'question', 2)
+    session.invoke('receive', '--timeout', '0')
+    path = exchange.owned_state(session.directory, 'native-self')
+    state = exchange.read_state(path)
+    assert state['pending'] == ['2-0', '3-0']
+    exchange.write_state(path, {**state, 'deadline': time.time() - 1})
+    return path
+
+
+def conflict_with_pending(path, second_list):
+    document = json.dumps(exchange.read_state(path))
+    path.write_text(document.removesuffix('}') + ', "pending": ' + json.dumps(second_list) + '}')
+
+
+def session_files(folder):
+    return {path: path.read_bytes() for path in folder.iterdir() if path.is_file()}
+
+
+def test_reply_cannot_confirm_conflicting_pending_lists(connection_client):
+    session = connection_client
+    path = expired_questions(session)
+    original = path.read_bytes()
+    conflict_with_pending(path, ['2-0'])
+    before = session_files(path.parent)
+
+    sent = session.invoke('publish', '--text', 'answer', '--reply-to', '2-0')
+    assert session_files(path.parent) == before
+    assert sent['id'] == sent['history']['cursor'] == '4-0'
+    assert sent['confirmation_error'] == 'ValueError'
+    assert 'Do not resend' in sent['confirmation_warning']
+
+    path.write_bytes(original)
+    session.invoke('ack', '--message-id', sent['reply_to'])
+    repaired = exchange.read_state(path)
+    assert repaired['pending'] == ['3-0']
+    assert repaired['cursor'] == '1-0'
+
+
+def test_publication_cannot_evict_conflicting_pending_lists(connection_client):
+    session = connection_client
+    path = expired_questions(session)
+    for number in range(identity.MAX_SESSION_TOPICS - 1):
+        session.invoke('connect', f'room-{number}')
+    conflict_with_pending(path, [])
+    before = session_files(path.parent)
+
+    sent = session.invoke('publish', 'overflow', '--text', 'question')
+    assert session_files(path.parent) == before
+    assert sent['id'] == sent['history']['cursor'] == '4-0'
+    assert sent['position_error'] == 'ValueError'
+    assert 'Do not resend' in sent['position_warning']
+
+
 def test_publication_at_capacity_returns_a_recovery_cursor_without_displacing_work(connection_client):
     session = connection_client
     fill_topics(session, count=identity.MAX_SESSION_TOPICS)

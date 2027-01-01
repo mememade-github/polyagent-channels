@@ -310,13 +310,16 @@ def upgrade_state(state):
 
 
 def read_state(path):
+    """Reject duplicate fields before legacy conversion can mistake pending work for an idle topic."""
+    from polyagent_channels.native_settings import unique_mapping
+
     if path.is_symlink() or path.parent.is_symlink():
         raise ValueError('Exchange state must be a local regular file')
     details = path.stat()
     if not stat.S_ISREG(details.st_mode) or details.st_size > STATE_MAX_BYTES:
         raise ValueError('Invalid exchange state file')
     try:
-        state = json.loads(path.read_text(encoding='utf-8'))
+        state = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=unique_mapping)
     except RecursionError:
         raise ValueError('Invalid exchange state') from None
     upgrade_state(state)
