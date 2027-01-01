@@ -4011,8 +4011,8 @@ def test_failed_reply_confirmation_can_be_acked_without_resending(connection_cli
     assert session.messages[-1]['id'] == sent['id']
 
 
-@pytest.mark.parametrize('reply', [[], ['--reply-to', '1-0']])
-def test_accepted_send_survives_persistent_state_failure(connection_client, monkeypatch, reply):
+@pytest.mark.parametrize('reply, confirmation_error', [([], None), (['--reply-to', '1-0'], 'PermissionError')])
+def test_accepted_send_survives_persistent_state_failure(connection_client, monkeypatch, reply, confirmation_error):
     def unreadable(*args):
         raise PermissionError('private state path')
 
@@ -4024,7 +4024,7 @@ def test_accepted_send_survives_persistent_state_failure(connection_client, monk
     assert sent['reception_error'] == 'PermissionError'
     assert 'Restore' in sent['next_action']
     assert 'history' in sent['next_action']
-    assert sent.get('confirmation_error') == ('PermissionError' if reply else None)
+    assert sent.get('confirmation_error') == confirmation_error
     assert 'private' not in json.dumps(sent)
 
 

@@ -399,7 +399,9 @@ def test_adapter_and_receiver_follow_only_the_selected_address(tmp_path, monkeyp
     adapter = parser.parse_args(['--config', str(config), '--client', 'codex', *selection, 'mcp'])
     apply_config(adapter)
     config.write_text('{"url":"https://moved.example"}')
-    expected = 'https://selected.example' if selection else 'https://moved.example'
+    expected, address_file = 'https://moved.example', str(config)
+    if selection:
+        expected, address_file = 'https://selected.example', None
 
     def start(command, **settings):
         executed.append((command, settings))
@@ -414,7 +416,7 @@ def test_adapter_and_receiver_follow_only_the_selected_address(tmp_path, monkeyp
     for child in children:
         apply_config(child)
         assert child.url == expected
-        assert child.address_file == (None if selection else str(config))
+        assert child.address_file == address_file
 
     monkeypatch.setattr(cli, 'reception_status', lambda parsed: parsed.url)
     assert stdio_tools.local_reception_status(adapter, 'thread-a') == expected
