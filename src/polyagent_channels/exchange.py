@@ -219,12 +219,23 @@ def read_states(directory, session_id):
     folder = session_directory(directory, session_id)
     if Path(directory).is_symlink() or folder.is_symlink():
         raise ExchangeMismatch()
-    paths = [path for path in sorted(folder.glob('topic-*.json'))
-             if re.fullmatch(r'topic-[a-f0-9]{64}\.json', path.name)] + list(folder.glob('exchange.json'))
+    paths = stored_topic_paths(folder)
     states = [(path, state) for path in paths if (state := saved_state(path)) is not None]
     if any(state['session_id'] != session_id for path, state in states):
         raise ExchangeMismatch()
     return states
+
+
+def stored_topic_paths(folder):
+    """A failed listing must block allocation. Glob can silently treat an unreadable directory as empty."""
+    try:
+        names = os.listdir(folder)
+    except FileNotFoundError:
+        return []
+    paths = sorted(folder / name for name in names if re.fullmatch(r'topic-[a-f0-9]{64}\.json', name))
+    if 'exchange.json' in names:
+        paths.append(folder / 'exchange.json')
+    return paths
 
 
 def owned_state(directory, session_id, target=None):

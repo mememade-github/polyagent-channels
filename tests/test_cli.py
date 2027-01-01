@@ -4038,6 +4038,52 @@ def test_position_failure_reports_the_send_without_disclosing_local_details(conn
     assert 'private detail' not in json.dumps(sent)
 
 
+@contextlib.contextmanager
+def unlistable_session(session, mode):
+    folder = exchange.session_directory(session.directory, 'native-self')
+    original = folder.stat().st_mode
+    folder.chmod(mode)
+    try:
+        if os.access(folder, os.R_OK):
+            pytest.skip('This user can list a directory without read permission')
+        yield
+    finally:
+        folder.chmod(original)
+
+
+@pytest.mark.parametrize('mode', [0o300, 0o100])
+def test_unlistable_session_preserves_unanswered_work_on_reply(connection_client, mode):
+    session = connection_client
+    session.invoke('connect')
+    add_peer_rows(session, 'main', 'question', 2)
+    session.invoke('receive', '--timeout', '0')
+    path = exchange.owned_state(session.directory, 'native-self')
+    before = path.read_bytes()
+    assert exchange.read_state(path)['pending'] == ['2-0', '3-0']
+
+    with unlistable_session(session, mode):
+        sent = session.invoke('publish', '--text', 'answer', '--reply-to', '2-0')
+    assert path.read_bytes() == before
+    assert sent['id'] == sent['history']['cursor'] == '4-0'
+    assert sent['position_error'] == 'PermissionError'
+    assert sent['confirmation_error'] == 'PermissionError'
+    assert sent['reception_error'] == 'PermissionError'
+    session.invoke('ack', '--message-id', sent['reply_to'])
+    assert exchange.read_state(path)['pending'] == ['3-0']
+
+
+def test_unlistable_session_cannot_allocate_an_extra_topic(connection_client):
+    session = connection_client
+    fill_topics(session, count=identity.MAX_SESSION_TOPICS)
+    before = {path: path.read_bytes() for path in exchange.list_states(session.directory, 'native-self')}
+    with unlistable_session(session, 0o300):
+        sent = session.invoke('publish', 'overflow', '--text', 'question')
+    after = exchange.list_states(session.directory, 'native-self')
+    assert {path: path.read_bytes() for path in after} == before
+    assert sent['position_error'] == 'PermissionError'
+    assert sent['history']['cursor'] == sent['id']
+
+
 def test_publication_at_capacity_returns_a_recovery_cursor_without_displacing_work(connection_client):
     session = connection_client
     fill_topics(session, count=identity.MAX_SESSION_TOPICS)
