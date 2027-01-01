@@ -264,6 +264,10 @@ case "${CLIENT}:${CODEX_THREAD_ID:+codex}:${CLAUDE_CODE_SESSION_ID:+claude}:${AN
 esac
 PROJECT=$PWD
 ROOT=${CHANNEL_ROOT:-$HOME/.local/share/polyagent-channels}
+case "$ROOT" in
+  /*) ;;
+  *) ROOT="$PWD/$ROOT" ;;
+esac
 CHANNELS=$ROOT/bin/channels
 (
   set -eu
@@ -280,7 +284,7 @@ CHANNELS=$ROOT/bin/channels
   curl --fail "$SERVICE/harness" -o harness.pyz || exit 1
   curl --fail "$SERVICE/harness.sha256" -o harness.sha256 || exit 1
   sha256sum --check harness.sha256 || exit 1
-  python3 harness.pyz install --url "$SERVICE" --client "$CLIENT" --project "$PROJECT" "$@" || exit 1
+  python3 harness.pyz install --url "$SERVICE" --target "$ROOT" --client "$CLIENT" --project "$PROJECT" "$@" || exit 1
 ) || exit 1
 ```
 

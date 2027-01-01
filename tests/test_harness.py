@@ -3047,6 +3047,14 @@ def automatic_update(served_install_block, tmp_path):
     return install
 
 
+@pytest.mark.parametrize('root', ['$PWD/chosen root', 'chosen root'])
+def test_help_uses_the_selected_root_even_if_the_shell_did_not_export_it(served_install_block, tmp_path, root):
+    block = f'unset CHANNEL_ROOT\nCHANNEL_ROOT="{root}"\n' + served_install_block
+    result = run_install_block(block, tmp_path, {'CLIENT': 'codex', 'HOME': str(tmp_path)})
+    result.check_returncode()
+    assert (tmp_path / 'chosen root/install-manifest.json').is_file()
+
+
 def test_help_requires_a_name_for_an_empty_root(served_install_block, tmp_path):
     result = run_install_block(served_install_block, tmp_path, {'CLIENT': 'codex', 'NAME': ''})
     assert result.returncode != 0

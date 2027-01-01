@@ -6,6 +6,7 @@ import shlex
 
 from polyagent_channels.client_config import DEFAULT_ROOT, TRANSPORT_TRUST, service_url, ConfigError
 from polyagent_channels.identity import MAX_MEMBER_LABEL_BYTES
+from polyagent_channels.setup import MANIFEST_FILE
 from polyagent_channels.stdio_tools import PEER_TRUST
 from pathlib import Path
 
@@ -107,13 +108,17 @@ case "${CLIENT}:${CODEX_THREAD_ID:+codex}:${CLAUDE_CODE_SESSION_ID:+claude}:${AN
 esac
 PROJECT=$PWD
 ROOT=${CHANNEL_ROOT:-$HOME/""" + DEFAULT_ROOT + """}
+case "$ROOT" in
+  /*) ;;
+  *) ROOT="$PWD/$ROOT" ;;
+esac
 CHANNELS=$ROOT/bin/channels
 (
   set -eu
   set --
   if [ -n "$NAME" ]; then
     set -- --name="$NAME"
-  elif [ ! -f "$ROOT/install-manifest.json" ]; then
+  elif [ ! -f "$ROOT/""" + MANIFEST_FILE + """" ]; then
     echo 'Set NAME first for a new installation.' >&2
     exit 1
   fi
@@ -122,7 +127,7 @@ CHANNELS=$ROOT/bin/channels
   cd "$SETUP_DIR" || exit 1
   curl --fail "$SERVICE/harness" -o harness.pyz || exit 1
   printf '%s  harness.pyz\\n' '""" + digest + """' | sha256sum --check - || exit 1
-  python3 harness.pyz install --url "$SERVICE" --client "$CLIENT" --project "$PROJECT" "$@" || exit 1
+  python3 harness.pyz install --url "$SERVICE" --target "$ROOT" --client "$CLIENT" --project "$PROJECT" "$@" || exit 1
 ) || exit 1
 """
 
