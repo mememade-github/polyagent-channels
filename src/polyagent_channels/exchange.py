@@ -206,17 +206,17 @@ def closing_session_callback(directory, session_id):
 
 
 def _recorded_callback(folder, session_id):
-    # A decoder resource limit can raise ValueError independently of a JSON syntax error.
     try:
-        return _decode_recorded_callback(_session_report_text(folder), session_id)
-    except (OSError, UnicodeError, json.JSONDecodeError, ExchangeMismatch):
+        content = _session_report_text(folder)
+    except (OSError, UnicodeError, ExchangeMismatch):
         return None
-
-
-def _decode_recorded_callback(content, session_id):
     if content is None:
         return None
-    return _owned_callback(json.loads(content), session_id)
+    # Decode here to preserve the recursion budget. Resource failures must reach the close preflight.
+    try:
+        return _owned_callback(json.loads(content), session_id)
+    except (json.JSONDecodeError, ExchangeMismatch):
+        return None
 
 
 def checked_session_callback(directory, session_id):
