@@ -256,14 +256,14 @@ def test_concurrent_identical_key_writers_never_observe_an_empty_key(tmp_path, m
     monkeypatch.setattr(cli.os, 'fdopen', pause_first_writer)
     def write_first():
         try:
-            cli.save_key(selected, report=False)
+            cli.store_key(selected)
         except Exception as error:
             failures.append(type(error).__name__)
     worker = threading.Thread(target=write_first, name='key-writer')
     worker.start()
     try:
         assert opened.wait(5)
-        cli.save_key(selected, report=False)
+        cli.store_key(selected)
     finally:
         release.set()
         worker.join(5)

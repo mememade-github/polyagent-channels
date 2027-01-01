@@ -519,7 +519,11 @@ def key_input(options):
     return getpass.getpass('Shared channel key: ').strip()
 
 
-def save_key(options, report=True):
+def save_key(options):
+    print(json.dumps(store_key(options)))
+
+
+def store_key(options):
     secret = key_input(options)
     if not secret or any(character.isspace() for character in secret):
         raise ValueError('key_invalid')
@@ -530,7 +534,6 @@ def save_key(options, report=True):
     if path.parent.stat().st_mode & 0o077:
         raise ValueError('key_permissions')
     descriptor, temporary = tempfile.mkstemp(prefix='.channel-key-', dir=path.parent)
-    status = 'key_saved'
     try:
         with os.fdopen(descriptor, 'w') as output:
             output.write(secret + '\n')
@@ -538,18 +541,23 @@ def save_key(options, report=True):
             os.fsync(output.fileno())
         if options.replace_key:
             os.replace(temporary, path)
-        if not options.replace_key:
-            try:
-                # Publish a complete file without exposing an empty O_EXCL-created key.
-                os.link(temporary, path)
-            except FileExistsError:
-                if read_secret(path) != secret:
-                    raise ValueError('key_exists_different: use key --replace-key to replace the existing key') from None
-                status = 'key_unchanged'
+            status = 'key_saved'
+        else:
+            status = publish_new_key(temporary, path, secret)
     finally:
         Path(temporary).unlink(missing_ok=True)
-    if report:
-        print(json.dumps({'status': status, 'key_path': str(path)}))
+    return {'status': status, 'key_path': str(path)}
+
+
+def publish_new_key(temporary, path, secret):
+    """Publish a complete file without exposing an empty O_EXCL-created key."""
+    try:
+        os.link(temporary, path)
+    except FileExistsError:
+        if read_secret(path) != secret:
+            raise ValueError('key_exists_different: use key --replace-key to replace the existing key') from None
+        return 'key_unchanged'
+    return 'key_saved'
 
 
 def connection_key(options):
@@ -560,7 +568,7 @@ def connection_key(options):
             raise
     options.source_file = None
     options.replace_key = False
-    save_key(options, report=False)
+    store_key(options)
     return read_secret(options.key_file)
 
 
