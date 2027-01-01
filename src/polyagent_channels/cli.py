@@ -2236,12 +2236,26 @@ def brief_reception(status):
 def report_publication(options, row, recipients):
     """Remember the send position, confirm what a reply finished, and report without echoing the text to the model."""
     target = topic_of(options)
-    with contextlib.suppress(ValueError):
-        exchange.remember_position(options.state_dir, options.session_id, target, row['id'])
+    position = publication_position(options, target, row['id'])
     exchange.confirm_answered(options.state_dir, options.session_id, target, options.reply_to)
     summary = {field: row.get(field) for field in ('id', 'session_id', 'channel', 'conversation_id', 'reply_to')}
     reception = brief_reception(reception_status(options))
-    print(terminal_json({**summary, **recipient_report(options, recipients), **reception}))
+    print(terminal_json({**summary, **recipient_report(options, recipients), **reception, **position}))
+
+
+def publication_position(options, target, message_id):
+    """The service has accepted the message even if this session cannot store its position."""
+    try:
+        exchange.remember_position(options.state_dir, options.session_id, target, message_id)
+    except exchange.SessionTopicLimit as error:
+        reason = str(error)
+    except (OSError, ValueError) as error:
+        reason = type(error).__name__
+    else:
+        return {}
+    return {'position_error': reason, 'history': {**target, 'cursor': message_id},
+            'position_warning': 'Message sent. Do not resend. No position saved. '
+                                'Use receive with the history fields to check for retained replies.'}
 
 
 def recipient_report(options, recipients):

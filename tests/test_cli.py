@@ -3929,6 +3929,18 @@ def test_failed_connect_on_cursor_error_leaves_joined_topics_and_state_unchanged
     assert (joined_snapshot(session.root), after_states) == (before_joined, before_states)
 
 
+@pytest.mark.parametrize('error', [ValueError, OSError])
+def test_position_failure_reports_the_send_without_disclosing_local_details(connection_client, monkeypatch, error):
+    def fail(*args):
+        raise error('private detail')
+
+    monkeypatch.setattr(exchange, 'remember_position', fail)
+    sent = connection_client.invoke('publish', 'work', '--conversation-id', 'review', '--text', 'question')
+    assert sent['position_error'] == error.__name__
+    assert sent['history'] == {'channel': 'work', 'conversation_id': 'review', 'cursor': connection_client.messages[-1]['id']}
+    assert 'private detail' not in json.dumps(sent)
+
+
 def test_publication_at_capacity_returns_a_recovery_cursor_without_displacing_work(connection_client):
     session = connection_client
     fill_topics(session, count=identity.MAX_SESSION_TOPICS)
@@ -3937,6 +3949,10 @@ def test_publication_at_capacity_returns_a_recovery_cursor_without_displacing_wo
 
     sent = session.invoke('publish', 'overflow', '--text', 'question')
     assert sent['id'] == session.messages[-1]['id']
+    assert sent['position_error'] == 'session_topic_limit'
+    assert sent['history'] == {'channel': 'overflow', 'conversation_id': 'main', 'cursor': sent['id']}
+    assert 'Do not resend' in sent['position_warning']
+    assert 'text' not in sent
     add_peer_rows(session, 'main', 'answer', 1)
     session.requests.clear()
     history = session.invoke('receive', 'overflow', '--cursor', sent['id'], '--timeout', '0')
