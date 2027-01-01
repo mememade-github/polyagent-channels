@@ -551,6 +551,30 @@ def test_watch_exit_before_first_report_preserves_each_requested_result(tmp_path
     assert [call.args[0][-1] for call in started.call_args_list] == ['--redeliver', 'watch', 'watch']
 
 
+@pytest.mark.parametrize('failure, message', [
+    (subprocess.CompletedProcess(['connect'], 1, stderr='requested failure'), 'requested failure'),
+    (OSError('private path'), 'channel tool failed: OSError'),
+])
+def test_failed_connect_reaps_prior_watches_without_launching(tmp_path, monkeypatch, failure, message):
+    refused = subprocess.CompletedProcess(['connect'], 1, stderr='still refused')
+    monkeypatch.setattr(subprocess, 'run', Mock(side_effect=[failure, refused]))
+    launch = Mock()
+    monkeypatch.setattr(subprocess, 'Popen', launch)
+    receivers = supervision.Receivers()
+    receivers.track('thread-a', SimpleNamespace(poll=lambda: 7), supervision.REPORT_OBSERVED)
+    receivers.track('thread-a', SimpleNamespace(poll=lambda: 8), supervision.REPORT_OBSERVED)
+    options = adapter_options(tmp_path, 'codex')
+    request = {'name': 'connect', '_meta': {'threadId': 'thread-a'}}
+    result = stdio_tools.call(options, request, receivers)
+    assert result['isError']
+    assert result['content'][0]['text'] == message
+    displaced, current = result['_meta']['polyagent-channels/diagnostics']
+    assert 'watch failed (exit 7)' in displaced
+    assert 'watch failed (exit 8)' in current
+    assert '_meta' not in stdio_tools.call(options, request, receivers)
+    launch.assert_not_called()
+
+
 def test_exited_watch_takes_precedence_over_report_inspection(tmp_path, monkeypatch, executed):
     stamps = Mock(side_effect=[None, PermissionError('private')])
     monkeypatch.setattr(supervision, 'report_stamp', stamps)

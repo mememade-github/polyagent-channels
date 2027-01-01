@@ -663,8 +663,9 @@ thread. If launching its first receiver fails, the next call retries that
 launch with pending work eligible for replay. A receiver can exit normally
 when another process owns its slot. A free slot allows a replacement while
 the previous child finishes. A later call on that thread reports a newly
-observed failure of either child. The tool text and error flag describe the requested
-command. These notices use no stderr writes, so an unread diagnostic pipe
+observed failure of either child. A failed explicit `connect` still reports
+these exits without starting another receiver. The tool text and error
+flag describe the requested command. These notices use no stderr writes, so an unread diagnostic pipe
 cannot hold up the reply. A client can hide metadata. Check `status` for
 current reception and retry `connect` to join missing topics.
 

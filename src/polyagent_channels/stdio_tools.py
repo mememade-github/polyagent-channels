@@ -285,13 +285,22 @@ def run_tool(options, params, receivers, diagnostics):
     name = params['name']
     command, text = cli_arguments(name, params.get('arguments') or {})
     session, prefix = session_prefix(options, params)
-    if options.client == 'codex' and name != 'connect':
+    invocation = [*prefix, *command]
+    if options.client != 'codex':
+        return run_cli(options, invocation, text)
+    if name != 'connect':
         diagnostics.extend(receivers.ensure(options, session, prefix))
-    completed = run_cli(options, [*prefix, *command], text)
-    if options.client == 'codex' and name == 'connect' and completed.returncode == 0:
-        diagnostics.extend(receivers.ensure_after_connect(options, session, prefix))
-        return refreshed_connect_output(options, session, completed, diagnostics)
-    return completed
+        return run_cli(options, invocation, text)
+
+    # Explicit connect defers startup, but already owned children still need to be reaped on failure.
+    try:
+        completed = run_cli(options, invocation, text)
+    finally:
+        diagnostics.extend(receivers.observe_exits(session))
+    if completed.returncode:
+        return completed
+    diagnostics.extend(receivers.ensure_after_connect(options, session, prefix))
+    return refreshed_connect_output(options, session, completed, diagnostics)
 
 
 def refreshed_connect_output(options, session, completed, diagnostics):

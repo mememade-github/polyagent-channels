@@ -33,10 +33,14 @@ class Receivers:
             notice = self.ensure_watch(options, session, prefix, entries)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             notice = startup_failure('watch inspection', type(error).__name__)
-        notices = []
-        collect_exits(entries, notices)
+        notices = self.observe_exits(session)
         if notice:
             notices.append(notice)
+        return notices
+
+    def observe_exits(self, session):
+        notices = []
+        collect_exits(self.threads.get(session, ()), notices)
         return notices
 
     def ensure_watch(self, options, session, prefix, entries):
