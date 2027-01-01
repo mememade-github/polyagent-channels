@@ -330,7 +330,7 @@ def local_reception_status(options, session):
         parsed = argparse.Namespace(
             config=options.config, client=options.client, session_id=session, project=Path.cwd(),
             url_override=getattr(options, 'url_override', None), key_file=os.getenv('CHANNEL_KEY_FILE'),
-            state_dir=os.getenv('CHANNEL_STATE_DIR'), command='status')
+            state_dir=getattr(options, 'state_dir', None), command='status')
         apply_config(parsed)
         return cli.refreshed_reception_status(parsed)
     except Exception:  # noqa: BLE001 - best-effort local refresh must not fail a succeeded connect
@@ -344,9 +344,17 @@ def session_prefix(options, params):
     if session.startswith('-'):
         raise ValueError('session_invalid')
     override = optional_cli_option(vars(options), 'url_override', '--url')
-    prefix = [sys.executable, sys.argv[0], *config_option(options), *override, '--client', options.client,
-              '--session-id', session, '--project', str(Path.cwd())]
+    prefix = [sys.executable, sys.argv[0], *config_option(options), *state_option(options), *override,
+              '--client', options.client, '--session-id', session, '--project', str(Path.cwd())]
     return session, prefix
+
+
+def state_option(options):
+    """Use the same session inventory as the supervisor, including paths starting with a dash."""
+    directory = getattr(options, 'state_dir', None)
+    if directory is None:
+        return []
+    return [f'--state-dir={directory}']
 
 
 def run_cli(options, command, text):

@@ -389,14 +389,17 @@ def test_tool_after_removal_says_so_and_runs_nothing(tmp_path, monkeypatch, exec
 
 
 @pytest.mark.parametrize('selection', [[], ['--url=https://selected.example']])
-def test_adapter_and_receiver_follow_only_the_selected_address(tmp_path, monkeypatch, executed, selection):
+def test_adapter_and_receiver_follow_selected_state_and_address(tmp_path, monkeypatch, executed, selection):
     from polyagent_channels import cli
     from polyagent_channels.client_config import apply_config
 
     config = tmp_path / 'config.json'
     config.write_text('{"url":"https://installed.example"}')
+    monkeypatch.setenv('CHANNEL_STATE_DIR', str(tmp_path / 'unused'))
     parser = cli.command_parser()
-    adapter = parser.parse_args(['--config', str(config), '--client', 'codex', *selection, 'mcp'])
+    state = str(tmp_path / 'selected')
+    adapter = parser.parse_args(['--config', str(config), '--client', 'codex', '--state-dir', state,
+                                 *selection, 'mcp'])
     apply_config(adapter)
     config.write_text('{"url":"https://moved.example"}')
     expected, address_file = 'https://moved.example', str(config)
@@ -415,11 +418,14 @@ def test_adapter_and_receiver_follow_only_the_selected_address(tmp_path, monkeyp
     assert [child.command for child in children] == ['connect', 'watch', 'status']
     for child in children:
         apply_config(child)
+        assert child.state_dir == state
         assert child.url == expected
         assert child.address_file == address_file
 
-    monkeypatch.setattr(cli, 'refreshed_reception_status', lambda parsed: parsed.url)
-    assert stdio_tools.local_reception_status(adapter, 'thread-a') == expected
+    monkeypatch.setattr(cli, 'refreshed_reception_status', lambda parsed: parsed)
+    refresh = stdio_tools.local_reception_status(adapter, 'thread-a')
+    assert refresh.state_dir == state
+    assert refresh.url == expected
 
 
 @pytest.mark.parametrize('failure, reason', [
@@ -895,7 +901,7 @@ def test_failed_receiver_read_preserves_connect_and_exit_until_report_recovers(t
 
     options = adapter_options(tmp_path, 'codex')
     (tmp_path / 'config.json').write_text('{"url":"http://127.0.0.1:8788"}')
-    monkeypatch.setenv('CHANNEL_STATE_DIR', options.state_dir)
+    monkeypatch.setenv('CHANNEL_STATE_DIR', str(tmp_path / 'unused'))
     monkeypatch.setattr(cli, 'binding_diagnostics', lambda parsed: {})
     target = {'channel': 'work', 'conversation_id': 'main', 'cursor': '1-0'}
     folder = exchange.session_directory(options.state_dir, 'one')
@@ -907,7 +913,8 @@ def test_failed_receiver_read_preserves_connect_and_exit_until_report_recovers(t
                 '"reception":"waiting","callback_age_seconds":15}\n')
     command = subprocess.CompletedProcess(['connect'], 0, stdout=original, stderr='')
     monkeypatch.setattr(subprocess, 'run', Mock(return_value=command))
-    monkeypatch.setattr(supervision, 'slot_is_free', lambda path: False)
+    probe = Mock(return_value=False)
+    monkeypatch.setattr(supervision, 'slot_is_free', probe)
     receivers = supervision.Receivers()
     receivers.track('one', SimpleNamespace(poll=lambda: 7), supervision.REPORT_OBSERVED)
     receivers.track('one', SimpleNamespace(poll=lambda: None), supervision.REPORT_OBSERVED)
@@ -915,6 +922,7 @@ def test_failed_receiver_read_preserves_connect_and_exit_until_report_recovers(t
 
     report.write_bytes(invalid)
     failed = stdio_tools.call(options, request, receivers)
+    probe.assert_called_once_with(folder / 'receiver.lock')
     assert not failed['isError']
     assert failed['content'][0]['text'] == original
     exit_notice, refresh = failed['_meta']['polyagent-channels/diagnostics']
