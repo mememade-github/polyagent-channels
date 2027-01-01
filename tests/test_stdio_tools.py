@@ -440,12 +440,15 @@ def test_adapter_and_receiver_follow_selected_state_and_address(tmp_path, monkey
 ])
 def test_failed_initial_join_does_not_replace_requested_output(tmp_path, monkeypatch, capsys, failure, reason):
     status = subprocess.CompletedProcess(['status'], 0, stdout='{}', stderr='')
-    commands = Mock(side_effect=[failure, status])
+    commands = Mock(side_effect=[failure, status, confirmed_join('thread-a'), status, status])
     monkeypatch.setattr(subprocess, 'run', commands)
-    watch = Mock(return_value=SimpleNamespace(poll=lambda: 0))
+    watch = Mock(return_value=SimpleNamespace(poll=lambda: None))
     monkeypatch.setattr(subprocess, 'Popen', watch)
+    monkeypatch.setattr(supervision, 'wait_for_first_report', lambda *args: False)
     request = {'name': 'status', '_meta': {'threadId': 'thread-a'}}
-    result = stdio_tools.call(adapter_options(tmp_path, 'codex'), request, supervision.Receivers())
+    options = adapter_options(tmp_path, 'codex')
+    receivers = supervision.Receivers()
+    result = stdio_tools.call(options, request, receivers)
     assert not result['isError']
     assert result['content'][0]['text'] == '{}'
     assert [call.args[0][-1] for call in commands.call_args_list] == ['connect', 'status']
@@ -455,6 +458,12 @@ def test_failed_initial_join_does_not_replace_requested_output(tmp_path, monkeyp
     assert 'initial connect failed' in notice
     assert reason in notice
     assert 'private failure detail' not in json.dumps(result)
+    for _ in range(2):
+        retry = stdio_tools.call(options, request, receivers)
+        assert retry['content'][0]['text'] == '{}'
+        assert '_meta' not in retry
+    assert [call.args[0][-1] for call in commands.call_args_list] == ['connect', 'status', 'connect', 'status', 'status']
+    watch.assert_called_once()
 
 
 @pytest.fixture
@@ -469,7 +478,7 @@ def test_broken_stderr_preserves_status_after_failed_join(tmp_path, monkeypatch,
     monkeypatch.setattr(sys, 'stderr', broken_stderr)
     refused = subprocess.CompletedProcess(['connect'], 1, stderr=b'private detail')
     status = subprocess.CompletedProcess(['status'], 0, stdout='{}')
-    monkeypatch.setattr(subprocess, 'run', Mock(side_effect=[refused, status, status]))
+    monkeypatch.setattr(subprocess, 'run', Mock(side_effect=[refused, status, confirmed_join('thread-a'), status]))
     watch = Mock(return_value=SimpleNamespace(poll=lambda: 0))
     monkeypatch.setattr(subprocess, 'Popen', watch)
     options = adapter_options(tmp_path, 'codex')
@@ -526,9 +535,8 @@ def test_initial_join_must_confirm_the_selected_thread_once(tmp_path, monkeypatc
     options = adapter_options(tmp_path, 'codex')
     receivers = supervision.Receivers()
     wrong = subprocess.CompletedProcess(['connect'], 0, stdout=invalid)
-    correct = subprocess.CompletedProcess(['connect'], 0, stdout=b'{"type":"connected","session_id":"two","topics":[]}')
     status = subprocess.CompletedProcess(['status'], 0, stdout='{}')
-    commands = Mock(side_effect=[wrong, status, status, correct, status])
+    commands = Mock(side_effect=[wrong, status, confirmed_join('one'), status, confirmed_join('two'), status])
     monkeypatch.setattr(subprocess, 'run', commands)
     watch = Mock(return_value=SimpleNamespace(poll=lambda: 0))
     monkeypatch.setattr(subprocess, 'Popen', watch)
@@ -546,7 +554,7 @@ def test_initial_join_must_confirm_the_selected_thread_once(tmp_path, monkeypatc
         following = stdio_tools.call(options, request, receivers)
         assert not following['isError']
         assert '_meta' not in following
-    assert [call.args[0][-1] for call in commands.call_args_list] == ['connect', 'status', 'status', 'connect', 'status']
+    assert [call.args[0][-1] for call in commands.call_args_list] == ['connect', 'status', 'connect', 'status', 'connect', 'status']
 
 
 def test_codex_first_call_joins_once_and_keeps_one_receiver_per_thread(tmp_path, monkeypatch, executed):
@@ -572,7 +580,7 @@ def test_codex_first_call_joins_once_and_keeps_one_receiver_per_thread(tmp_path,
 def test_watch_exit_before_first_report_preserves_each_requested_result(tmp_path, monkeypatch, code):
     refused = subprocess.CompletedProcess(['connect'], 1, stderr=b'private join error')
     requested = subprocess.CompletedProcess(['status'], code, stdout='{}')
-    monkeypatch.setattr(subprocess, 'run', Mock(side_effect=[refused, requested, requested, requested]))
+    monkeypatch.setattr(subprocess, 'run', Mock(side_effect=[refused, requested, confirmed_join('thread-a'), requested, requested]))
     started = Mock(side_effect=[SimpleNamespace(poll=lambda: 1), SimpleNamespace(poll=lambda: 7),
                                 SimpleNamespace(poll=lambda: 0)])
     monkeypatch.setattr(subprocess, 'Popen', started)
@@ -784,6 +792,52 @@ def joined_work(session):
     target = {'channel': 'work', 'conversation_id': 'main', 'cursor': '1-0'}
     topic = exchange.new_state(session, target, exchange.RECEPTION_TIMEOUT)
     return json.dumps({'type': 'connected', 'session_id': session, 'topics': [topic], 'reception': 'absent'}) + '\n'
+
+
+def confirmed_join(session):
+    output = json.dumps({'type': 'connected', 'session_id': session, 'topics': []})
+    return subprocess.CompletedProcess(['connect'], 0, stdout=output, stderr='')
+
+
+@pytest.mark.parametrize('unconfirmed', [
+    subprocess.CompletedProcess(['connect'], 0, stdout=joined_work('another-thread')),
+    subprocess.CompletedProcess(['connect'], 1, stderr='not connected'),
+    subprocess.TimeoutExpired(['connect'], supervision.CLI_TIMEOUT_SECONDS),
+])
+def test_unconfirmed_explicit_connect_keeps_automatic_join_pending(tmp_path, monkeypatch, unconfirmed):
+    options = adapter_options(tmp_path, 'codex')
+    receivers = supervision.Receivers()
+    status = subprocess.CompletedProcess(['status'], 0, stdout='{}')
+    commands = Mock(side_effect=[unconfirmed, confirmed_join('one'), status, status])
+    monkeypatch.setattr(subprocess, 'run', commands)
+    watch = Mock(return_value=SimpleNamespace(poll=lambda: None))
+    monkeypatch.setattr(subprocess, 'Popen', watch)
+    monkeypatch.setattr(supervision, 'wait_for_first_report', lambda *args: False)
+    request = {'name': 'status', '_meta': {'threadId': 'one'}}
+    first = stdio_tools.call(options, {**request, 'name': 'connect'}, receivers)
+    assert first['isError'] or 'invalid response' in str(first['_meta'])
+    for _ in range(2):
+        assert stdio_tools.call(options, request, receivers)['content'][0]['text'] == '{}'
+    assert [call.args[0][-1] for call in commands.call_args_list] == ['connect', 'connect', 'status', 'status']
+    watch.assert_called_once()
+
+
+def test_explicit_join_ends_retries_after_automatic_failure(tmp_path, monkeypatch):
+    options = adapter_options(tmp_path, 'codex')
+    receivers = supervision.Receivers()
+    failed = subprocess.CompletedProcess(['connect'], 1, stderr=b'offline')
+    status = subprocess.CompletedProcess(['status'], 0, stdout='{}')
+    commands = Mock(side_effect=[failed, status, confirmed_join('one'), status])
+    monkeypatch.setattr(subprocess, 'run', commands)
+    monkeypatch.setattr(subprocess, 'Popen', Mock(return_value=SimpleNamespace(poll=lambda: 0)))
+    monkeypatch.setattr(stdio_tools, 'local_reception_status', lambda *args: None)
+    request = {'name': 'status', '_meta': {'threadId': 'one'}}
+    assert '_meta' in stdio_tools.call(options, request, receivers)
+    joined = stdio_tools.call(options, {**request, 'name': 'connect'}, receivers)
+    assert not joined['isError']
+    assert json.loads(joined['content'][0]['text'])['topics'] == []
+    assert '_meta' not in stdio_tools.call(options, request, receivers)
+    assert [call.args[0][-1] for call in commands.call_args_list] == ['connect', 'status', 'connect', 'status']
 
 
 def test_codex_connect_from_zero_topics_starts_watch_after_connect_without_duplicate_connect(tmp_path, monkeypatch):

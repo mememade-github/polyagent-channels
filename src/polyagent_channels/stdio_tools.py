@@ -299,8 +299,11 @@ def run_tool(options, params, receivers, diagnostics):
         diagnostics.extend(receivers.observe_exits(session))
     if completed.returncode:
         return completed
+    payload = supervision.connected_payload(completed.stdout, session)
+    if payload is not None:
+        receivers.confirm_join(session)
     diagnostics.extend(receivers.ensure_after_connect(options, session, prefix))
-    return refreshed_connect_output(options, session, completed, diagnostics)
+    return refreshed_connect_output(options, payload, completed, diagnostics)
 
 
 def connected_result(session_id, topics, reception):
@@ -308,11 +311,11 @@ def connected_result(session_id, topics, reception):
     return {'type': 'connected', 'session_id': session_id, 'topics': topics, **reception}
 
 
-def refreshed_connect_output(options, session, completed, diagnostics):
-    payload = supervision.connected_payload(completed.stdout, session)
+def refreshed_connect_output(options, payload, completed, diagnostics):
     if payload is None:
         diagnostics.append('channels connect returned an invalid response. Check status before retrying.')
         return completed
+    session = payload['session_id']
     status = local_reception_status(options, session)
     if status is None:
         diagnostics.append('channels reception refresh failed. Showing the original connect result. Check status.')

@@ -739,9 +739,13 @@ The tool result records the failure in
 under `polyagent-channels/diagnostics` for that call only. This includes
 receiver launch and inspection failures, the first observation of a failed
 receiver exit (exit code or signal), and failed local reception refreshes after a
-successful `connect`. The adapter attempts the automatic join once per
-thread. If launching its first receiver fails, the next call retries that
-launch with pending work eligible for replay. A receiver can exit normally
+successful `connect`. Until an automatic or explicit `connect` confirms the
+thread's participation, even with an empty topic list, each other tool call
+first retries the join. During an outage this can add a subprocess timeout
+of 70 seconds per call. After confirmation,
+closing a topic or replacing a receiver does not restart automatic joins.
+If launching the first receiver fails, the next call retries that launch
+with pending work eligible for replay. A receiver can exit normally
 when another process owns its slot. A free slot allows a replacement while
 the previous child finishes. A later call on that thread reports a newly
 observed failure of either child. A failed explicit `connect` still reports
@@ -754,8 +758,9 @@ a refresh. A successful refresh replaces the whole reception snapshot,
 including any previous callback age, and keeps the session and joined topics.
 These notices use no stderr writes, so an unread diagnostic pipe cannot
 hold up the reply. Codex 0.179.0 includes `_meta` in app-server events
-and omits it from model input. If the service was down on the first call,
-check `status` after recovery and run `connect` to rejoin missing topics.
+and omits it from model input. A new thread that could not join may be
+absent from `peers` and miss addressed notices until its next call.
+Check `status` after recovery and run `connect` for any missing topics.
 
 **Codex during a turn.** Before queueing a message notice, the receiver asks
 the local Codex app server for the target thread's status without its turns.

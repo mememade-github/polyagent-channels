@@ -12,19 +12,28 @@ REPORT_POLL_SECONDS = 0.1
 CLI_TIMEOUT_SECONDS = 70
 REPORT_OBSERVED = object()
 EXIT_REPORTED = object()
+JOIN_PENDING = object()
+JOIN_CONFIRMED = object()
 
 
 class Receivers:
-    """A thread joins once, independently of the outcome of its first launch."""
+    """Supervise each thread until shutdown. Only a confirmed join ends automatic attempts."""
 
     def __init__(self):
-        self._threads = defaultdict(ThreadWatches)
+        self._threads = defaultdict(lambda: (JOIN_PENDING, ThreadWatches()))
 
     def ensure(self, options, session, prefix):
         initial = None
-        if session not in self._threads:
+        join, _ = self._threads[session]
+        if join is JOIN_PENDING:
             initial = join_topics(prefix, session)
+            if initial is None:
+                self.confirm_join(session)
         return [initial, *self.ensure_after_connect(options, session, prefix)]
+
+    def confirm_join(self, session):
+        _, watches = self._threads[session]
+        self._threads[session] = JOIN_CONFIRMED, watches
 
     def ensure_after_connect(self, options, session, prefix):
         try:
@@ -37,21 +46,20 @@ class Receivers:
         return notices
 
     def observe_exits(self, session):
-        # A refused connect for a new thread must leave its automatic join available.
         if session not in self._threads:
             return []
-        watches = self._threads[session]
+        _, watches = self._threads[session]
         return watches.observe_exits()
 
     def ensure_watch(self, options, session, prefix):
-        watches = self._threads[session]
+        _, watches = self._threads[session]
         watch = watches.next_launch(options, session, prefix)
         if watch:
             return self.start_watch(options, session, watch)
         return None
 
     def track(self, session, process, stamp):
-        watches = self._threads[session]
+        _, watches = self._threads[session]
         watches.track(process, stamp)
 
     def start_watch(self, options, session, watch):
@@ -63,14 +71,14 @@ class Receivers:
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             return startup_failure('watch', type(error).__name__)
         self.track(session, process, previous)
-        watches = self._threads[session]
+        _, watches = self._threads[session]
         if wait_for_first_report(options, session, previous, process):
             watches.note_report(process)
         return None
 
     def children(self):
-        for session in self._threads:
-            yield from self._threads[session]
+        for _, watches in self._threads.values():
+            yield from watches
 
     def stop(self):
         with ExitStack() as shutdown:
