@@ -96,9 +96,34 @@ def redis_pool(url):
 
 async def close_storage(storage, primary):
     redis = storage.redis
+    closing = asyncio.create_task(redis.aclose())
+    cancellation = None
+    while not closing.done():
+        request = await wait_for_close(closing)
+        cancellation = cancellation or request
+    if primary is not None and cancellation is not None:
+        primary.add_note('Cancellation requested during storage shutdown')
+    if primary is None and cancellation is not None:
+        check_disconnect(closing, cancellation)
+        raise cancellation
+    check_disconnect(closing, primary)
+
+
+async def wait_for_close(closing):
+    # Direct Task.cancel() bypasses AnyIO's shield. Cancelling this wait leaves the close running.
     try:
-        await redis.aclose()
-    except Exception as error:
+        await asyncio.wait({closing})
+    except asyncio.CancelledError as request:
+        return request
+    return None
+
+
+def check_disconnect(closing, primary):
+    if closing.cancelled() and primary is None:
+        raise asyncio.CancelledError
+    try:
+        closing.result()
+    except (Exception, asyncio.CancelledError) as error:
         report_shutdown_failure(primary, type(error).__name__)
 
 

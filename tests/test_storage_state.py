@@ -205,13 +205,14 @@ def test_startup_redis_failure_reports_unix_socket_as_configured(inner, storage)
     assert not any(text in rendered for text in ('localhost', '6379', SOCKET_USER, SOCKET_SECRET, *RAW_FRAGMENTS))
 
 
-def test_startup_failure_survives_a_failed_disconnect(inner, storage):
+@pytest.mark.parametrize('error', [RedisConnectionError, asyncio.CancelledError])
+def test_startup_failure_survives_a_failed_disconnect(inner, storage, error):
     storage.eval.side_effect = ResponseError('Missing message clock')
-    storage.aclose.side_effect = RedisConnectionError(PRIVATE_DETAIL)
+    storage.aclose.side_effect = error(PRIVATE_DETAIL)
     with pytest.raises(persistence.StorageStateError, match='Missing message clock') as failure:
         start_service(inner)
     rendered = ''.join(traceback.format_exception(failure.value))
-    assert 'Storage shutdown failed: ConnectionError' in rendered
+    assert f'Storage shutdown failed: {error.__name__}' in rendered
     assert not contains_raw_text(rendered)
 
 
@@ -220,4 +221,58 @@ def test_shutdown_failure_is_visible_without_redis_details(inner, storage):
     with pytest.raises(RuntimeError, match='Storage shutdown failed: ConnectionError') as failure:
         start_service(inner)
     rendered = ''.join(traceback.format_exception(failure.value))
+    assert not contains_raw_text(rendered)
+
+
+def test_disconnect_cancellation_propagates_without_redis_details(inner, storage):
+    storage.aclose.side_effect = asyncio.CancelledError(PRIVATE_DETAIL)
+    with pytest.raises(asyncio.CancelledError) as failure:
+        asyncio.run(run_lifespan(inner))
+    assert not contains_raw_text(''.join(traceback.format_exception(failure.value)))
+
+
+async def run_lifespan(inner):
+    receive = AsyncMock(side_effect=[{'type': 'lifespan.startup'}, {'type': 'lifespan.shutdown'}])
+    await inner({'type': 'lifespan'}, receive, AsyncMock())
+
+
+async def cancel_during_disconnect(inner, storage, finished, disconnect_error=None):
+    owner = asyncio.current_task()
+
+    async def disconnect():
+        owner.cancel()
+        await asyncio.sleep(0)
+        owner.cancel()
+        await asyncio.sleep(0)
+        finished.set()
+        if disconnect_error is not None:
+            raise disconnect_error
+
+    storage.aclose.side_effect = disconnect
+    await run_lifespan(inner)
+
+
+def test_cancellation_during_close_preserves_startup_failure(inner, storage):
+    storage.eval.side_effect = ResponseError('Missing message clock')
+    finished = asyncio.Event()
+    with pytest.raises(persistence.StorageStateError, match='Missing message clock'):
+        asyncio.run(cancel_during_disconnect(inner, storage, finished))
+    assert finished.is_set()
+    storage.aclose.assert_awaited_once()
+
+
+def test_shutdown_waits_for_disconnect_before_propagating_cancellation(inner, storage):
+    finished = asyncio.Event()
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(cancel_during_disconnect(inner, storage, finished))
+    assert finished.is_set()
+    storage.aclose.assert_awaited_once()
+
+
+def test_cancelled_shutdown_reports_only_disconnect_error_class(inner, storage):
+    finished = asyncio.Event()
+    with pytest.raises(asyncio.CancelledError) as failure:
+        asyncio.run(cancel_during_disconnect(inner, storage, finished, RedisConnectionError(PRIVATE_DETAIL)))
+    rendered = ''.join(traceback.format_exception(failure.value))
+    assert 'Storage shutdown failed: ConnectionError' in rendered
     assert not contains_raw_text(rendered)
