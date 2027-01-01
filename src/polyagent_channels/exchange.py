@@ -192,20 +192,31 @@ def read_client_pointer(pointer):
 
 
 def read_session_callback(directory, session_id):
-    """Standalone commands tolerate missing or malformed observations. Resource limits still abort the command."""
+    """An auxiliary observation must not invalidate an already committed command."""
     folder = session_directory(directory, session_id)
     try:
         return _recorded_callback(folder, session_id)
-    except (OSError, UnicodeError, json.JSONDecodeError, ExchangeMismatch):
+    except (ValueError, RecursionError):
         return None
+
+
+def closing_session_callback(directory, session_id):
+    """Before removing a topic, let resource failures abort the close while all positions are intact."""
+    return _recorded_callback(session_directory(directory, session_id), session_id)
 
 
 def _recorded_callback(folder, session_id):
-    # The CLI reports legacy non-finite timestamps as stale.
-    content = _session_report_text(folder)
+    try:
+        content = _session_report_text(folder)
+    except (OSError, UnicodeError, ExchangeMismatch):
+        return None
     if content is None:
         return None
-    return _owned_callback(json.loads(content), session_id)
+    # The CLI tolerates malformed observations and reports legacy non-finite timestamps as stale.
+    try:
+        return _owned_callback(json.loads(content), session_id)
+    except ValueError:
+        return None
 
 
 def checked_session_callback(directory, session_id):
@@ -229,7 +240,7 @@ def _session_report_text(folder):
     if root.is_symlink() or folder.is_symlink():
         raise ExchangeMismatch()
     try:
-        report = open(folder / 'last-hook.json', encoding='utf-8', opener=open_report)
+        report = open(folder / 'last-hook.json', 'rb', opener=open_report)
     except FileNotFoundError:
         return None
     with report:
@@ -245,9 +256,11 @@ def read_report(report):
     details = os.fstat(report.fileno())
     if not stat.S_ISREG(details.st_mode):
         raise ExchangeMismatch()
-    if details.st_size > STATE_MAX_BYTES:
+    # Bound the read itself in case the file grows after the descriptor check.
+    content = report.read(STATE_MAX_BYTES + 1)
+    if len(content) > STATE_MAX_BYTES:
         raise ValueError('Receiver report exceeds the local state limit')
-    return report.read()
+    return content.decode('utf-8')
 
 
 def topic_key(target):

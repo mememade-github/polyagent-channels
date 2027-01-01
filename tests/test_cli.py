@@ -2304,6 +2304,39 @@ def announced(session):
     return latest['state'], latest['ttl_seconds'], sorted(latest['topics'])
 
 
+def padded_observation(size):
+    return json.dumps({'session_id': 'native-self', 'state': 'waiting', 'timestamp': NOW}).ljust(size)
+
+
+@pytest.mark.parametrize('observation', [
+    pytest.param(padded_observation(exchange.STATE_MAX_BYTES), id='at-limit'),
+    pytest.param(padded_observation(exchange.STATE_MAX_BYTES + 1), id='over-limit'),
+    pytest.param('{"session_id":"native-self","timestamp":' + '9' * (exchange.STATE_MAX_BYTES // 2) + '}',
+                 id='large-integer'),
+    pytest.param('[' * (exchange.STATE_MAX_BYTES // 2), id='nested'),
+])
+def test_auxiliary_observation_cannot_abort_a_saved_join(client_session, monkeypatch, capsys, observation):
+    session = client_session
+    session.folder.mkdir(parents=True)
+    report = session.folder / 'last-hook.json'
+    report.write_text(observation)
+    monkeypatch.setattr(sys, 'argv', ['channels', '--config', session.config, '--client', 'codex',
+                                     '--session-id', 'native-self', 'connect', 'work'])
+    cli.main()
+    result = json.loads(capsys.readouterr().out)
+    assert result['type'] == 'connected'
+    assert announced(session)[2] == ['work/main']
+    saved = saved_topics(session, 'codex')
+    assert saved == ([('work', '1-0', '1-0', [])], ['general/main', 'work/main'])
+    assert report.read_text() == observation
+
+    session.presence.clear()
+    cli.main()
+    assert json.loads(capsys.readouterr().out)['type'] == 'connected'
+    assert announced(session)[2] == ['work/main']
+    assert saved_topics(session, 'codex') == saved
+
+
 def connect_then_close(session, client, state, timestamp):
     """Join general, record STATE, join review, then close review while general stays open."""
     session.invoke(client, 'connect', 'general')

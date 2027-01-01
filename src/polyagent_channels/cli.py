@@ -974,7 +974,9 @@ def missing_binding_action(options, result, binding):
 
 
 def last_callback(options):
-    """Return this session's last receiver observation, or None when none was recorded."""
+    """Closing checks the remaining topics before mutation. Other commands report observations best effort."""
+    if getattr(options, 'command', None) == 'close':
+        return exchange.closing_session_callback(options.state_dir, options.session_id)
     return exchange.read_session_callback(options.state_dir, options.session_id)
 
 
