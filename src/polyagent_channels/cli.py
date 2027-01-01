@@ -2258,10 +2258,30 @@ def report_publication(options, row, recipients):
     """Remember the send position, confirm what a reply finished, and report without echoing the text to the model."""
     target = topic_of(options)
     position = publication_position(options, target, row['id'])
-    exchange.confirm_answered(options.state_dir, options.session_id, target, options.reply_to)
+    confirmation = publication_confirmation(options, target)
     summary = {field: row.get(field) for field in ('id', 'session_id', 'channel', 'conversation_id', 'reply_to')}
-    reception = brief_reception(reception_status(options))
-    print(terminal_json({**summary, **recipient_report(options, recipients), **reception, **position}))
+    reception = publication_reception(options)
+    print(terminal_json({**summary, **recipient_report(options, recipients), **reception, **position, **confirmation}))
+
+
+def publication_confirmation(options, target):
+    if options.reply_to is None:
+        return {}
+    try:
+        exchange.confirm_answered(options.state_dir, options.session_id, target, options.reply_to)
+    except (OSError, ValueError) as error:
+        return {'confirmation_error': type(error).__name__,
+                'confirmation_warning': 'Reply sent. Do not resend. Check pending work after restoring local state. '
+                                        'If the answered message is still pending, use ack with its ID.'}
+    return {}
+
+
+def publication_reception(options):
+    try:
+        return brief_reception(reception_status(options))
+    except (OSError, ValueError) as error:
+        return {'reception_error': type(error).__name__,
+                'next_action': 'Message sent. Do not resend. Restore access to local state and check status.'}
 
 
 def publication_position(options, target, message_id):

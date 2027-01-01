@@ -3949,6 +3949,43 @@ def test_failed_connect_on_cursor_error_leaves_joined_topics_and_state_unchanged
     assert (joined_snapshot(session.root), after_states) == (before_joined, before_states)
 
 
+def test_failed_reply_confirmation_can_be_acked_without_resending(connection_client, monkeypatch):
+    session = connection_client
+    session.invoke('connect')
+    session.messages.append({'id': '2-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'work'})
+    session.invoke('receive', '--timeout', '0')
+    path = exchange.owned_state(session.directory, 'native-self')
+
+    def unwritable(path, state):
+        raise PermissionError('private state path')
+
+    with monkeypatch.context() as fault:
+        fault.setattr(exchange, 'write_state', unwritable)
+        sent = session.invoke('publish', '--text', 'answer', '--reply-to', '2-0')
+    assert sent['id'] == '3-0'
+    assert sent['confirmation_error'] == 'PermissionError'
+    assert 'Do not resend' in sent['confirmation_warning']
+    assert exchange.read_state(path)['pending'] == ['2-0']
+    session.invoke('ack', '--message-id', sent['reply_to'])
+    assert exchange.read_state(path)['pending'] == []
+    assert session.messages[-1]['id'] == sent['id']
+
+
+@pytest.mark.parametrize('reply', [[], ['--reply-to', '1-0']])
+def test_accepted_send_survives_persistent_state_failure(connection_client, monkeypatch, reply):
+    def unreadable(*args):
+        raise PermissionError('private state path')
+
+    monkeypatch.setattr(exchange, 'read_states', unreadable)
+    sent = connection_client.invoke('publish', 'work', '--text', 'private message', *reply)
+    assert sent['id'] == connection_client.messages[-1]['id']
+    assert sent['history'] == {'channel': 'work', 'conversation_id': 'main', 'cursor': sent['id']}
+    assert sent['position_error'] == 'PermissionError'
+    assert sent['reception_error'] == 'PermissionError'
+    assert sent.get('confirmation_error') == ('PermissionError' if reply else None)
+    assert 'private' not in json.dumps(sent)
+
+
 @pytest.mark.parametrize('error', [ValueError, OSError])
 def test_position_failure_reports_the_send_without_disclosing_local_details(connection_client, monkeypatch, error):
     def fail(*args):
