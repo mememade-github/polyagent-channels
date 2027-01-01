@@ -765,7 +765,9 @@ def record_ownership(root, manifest, record):
     """Write the manifest with RECORD as the only binding record for its project and client."""
     hooks = manifest['hooks']
     matches = recorded_bindings(manifest, record['project'], record['client'])
-    position = hooks.index(matches[0]) if matches else len(hooks)
+    position = len(hooks)
+    if matches:
+        position = hooks.index(matches[0])
     # Updating the shared archive may leave every other binding unchanged.
     others = [item for item in hooks if (item['project'], item['client']) != (record['project'], record['client'])]
     others.insert(position, record)
