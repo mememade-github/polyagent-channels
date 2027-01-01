@@ -307,8 +307,8 @@ def test_service_binds_the_configured_redis_address(server_module, monkeypatch):
 
 def test_factories_keep_mcp_writes_and_shutdown_local(server_module, monkeypatch):
     clients = [AsyncMock(), AsyncMock()]
-    for client in clients:
-        client.eval.return_value = ['ok', '1-0']
+    clients[0].eval.return_value = ['ok', '1-0']
+    clients[1].eval.return_value = ['ok', '2-0']
     stores = [persistence.Storage(client, 0, persistence.DEFAULT_MAX_STORAGE_BYTES) for client in clients]
     headers = {'Authorization': 'Bearer ' + server_module.load_key()}
     monkeypatch.setattr(server_module, 'storage_factory', Mock(return_value=Mock(side_effect=stores)))
@@ -318,21 +318,14 @@ def test_factories_keep_mcp_writes_and_shutdown_local(server_module, monkeypatch
         publish_with_both(left, second, headers)
         clients[1].aclose.assert_awaited_once()
         clients[0].aclose.assert_not_awaited()
-        publish_via_mcp(left, 'again')
+        assert publish_via_mcp(left, 'again')['id'] == '1-0'
     clients[0].aclose.assert_awaited_once()
-    assert appended_texts(clients[0]) == ['first', 'again']
-    assert appended_texts(clients[1]) == ['second']
 
 
 def publish_with_both(left, second, headers):
     with TestClient(second, headers=headers) as right:
-        publish_via_mcp(left, 'first')
-        publish_via_mcp(right, 'second')
-
-
-def appended_texts(client):
-    calls = [call.args for call in client.eval.await_args_list if call.args[6] == 'append']
-    return [dict(zip(args[12::2], args[13::2]))['text'] for args in calls]
+        assert publish_via_mcp(left, 'first')['id'] == '1-0'
+        assert publish_via_mcp(right, 'second')['id'] == '2-0'
 
 
 def publish_via_mcp(client, text):
@@ -342,7 +335,9 @@ def publish_via_mcp(client, text):
         'params': {'name': 'publish', 'arguments': arguments},
     })
     response.raise_for_status()
-    assert not response.json()['result']['isError']
+    result = response.json()['result']
+    assert not result['isError']
+    return json.loads(result['content'][0]['text'])
 
 
 def test_production_app_wires_guard_with_message_body_limit(server_module):
