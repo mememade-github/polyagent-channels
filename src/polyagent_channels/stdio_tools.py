@@ -269,32 +269,55 @@ def call(options, params, receivers):
     archive = Path(sys.argv[0])
     if not archive.is_file():
         return {'content': [{'type': 'text', 'text': REMOVED_NOTICE}], 'isError': True}
+    diagnostics = []
     try:
-        completed = run_tool(options, params, receivers, name, values)
+        result = tool_result(run_tool(options, params, receivers, diagnostics))
     except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as error:
-        return tool_error(type(error).__name__)
-    return tool_result(completed)
+        result = tool_error(type(error).__name__)
+    return report_diagnostics(result, diagnostics)
 
 
-def run_tool(options, params, receivers, name, values):
-    command, text = cli_arguments(name, values)
+def report_diagnostics(result, diagnostics):
+    """A failed stderr write cannot change the command outcome. Keep undelivered notices on this call only."""
+    undelivered = [notice for notice in diagnostics if notice and not write_diagnostic(notice)]
+    if undelivered:
+        result['_meta'] = {'polyagent-channels/diagnostics': undelivered}
+    return result
+
+
+def write_diagnostic(notice):
+    stream = sys.stderr
+    if stream is None:
+        return False
+    line = notice + '\n'
+    try:
+        written = stream.write(line)
+        stream.flush()
+    except Exception:  # A host can replace stderr with its own stream implementation.
+        return False
+    return written == len(line)
+
+
+def run_tool(options, params, receivers, diagnostics):
+    name = params['name']
+    command, text = cli_arguments(name, params.get('arguments') or {})
     session, prefix = session_prefix(options, params)
     if options.client == 'codex' and name != 'connect':
-        receivers.ensure(options, session, prefix)
+        diagnostics.extend(receivers.ensure(options, session, prefix))
     completed = run_cli(options, [*prefix, *command], text)
     if options.client == 'codex' and name == 'connect' and completed.returncode == 0:
-        receivers.ensure_after_connect(options, session, prefix)
-        return refreshed_connect_output(options, session, completed)
+        diagnostics.append(receivers.ensure_after_connect(options, session, prefix))
+        return refreshed_connect_output(options, session, completed, diagnostics)
     return completed
 
 
-def refreshed_connect_output(options, session, completed):
+def refreshed_connect_output(options, session, completed, diagnostics):
     payload = connected_payload(completed.stdout)
     if payload is None:
         return completed
     status = local_reception_status(options, session)
     if status is None:
-        print('channels reception refresh failed. Showing the original connect result. Check status.', file=sys.stderr)
+        diagnostics.append('channels reception refresh failed. Showing the original connect result. Check status.')
         return completed
     return subprocess.CompletedProcess(completed.args, completed.returncode,
                                        stdout=json.dumps({**payload, **status}) + '\n', stderr=completed.stderr)

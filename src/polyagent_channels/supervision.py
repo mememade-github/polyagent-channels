@@ -1,6 +1,5 @@
 """Start and supervise the Codex receiver for each client thread."""
 import subprocess
-import sys
 import time
 
 from polyagent_channels import exchange
@@ -18,16 +17,18 @@ class Receivers:
         self.processes = {}
 
     def ensure(self, options, session, prefix):
+        # Only the first sight of a thread joins its topics and replays unconfirmed work.
+        initial = None
         if session not in self.processes:
-            # Only the first sight of a thread joins its topics and replays unconfirmed work.
-            join_topics(prefix)
-        self.ensure_after_connect(options, session, prefix)
+            initial = join_topics(prefix)
+        return initial, self.ensure_after_connect(options, session, prefix)
 
     def ensure_after_connect(self, options, session, prefix):
         try:
             self.ensure_watch(options, session, prefix)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
-            report_startup_failure('watch', type(error).__name__)
+            return startup_failure('watch', type(error).__name__)
+        return None
 
     def ensure_watch(self, options, session, prefix):
         entry = self.processes.get(session)
@@ -76,15 +77,15 @@ def join_topics(prefix):
         joined = subprocess.run([*prefix, 'connect'], stdin=subprocess.DEVNULL, capture_output=True,
                                 timeout=CLI_TIMEOUT_SECONDS)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        report_startup_failure('initial connect', type(error).__name__)
-        return
+        return startup_failure('initial connect', type(error).__name__)
     if joined.returncode:
-        report_startup_failure('initial connect', f'exit {joined.returncode}')
+        return startup_failure('initial connect', f'exit {joined.returncode}')
+    return None
 
 
-def report_startup_failure(operation, reason):
-    print(f'channels {operation} failed ({reason}). '
-          'Check status and run connect to retry joining topics.', file=sys.stderr)
+def startup_failure(operation, reason):
+    return (f'channels {operation} failed ({reason}). '
+            'Check status and run connect to retry joining topics.')
 
 
 def session_directory(options, session):

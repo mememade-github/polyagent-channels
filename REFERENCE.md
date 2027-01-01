@@ -734,6 +734,11 @@ failure also goes to stderr. The requested tool keeps its own result.
 Check `status` and retry `connect` to join missing topics. If reception
 cannot be refreshed after a successful `connect`, stderr reports the
 failed refresh. Check `status` for current reception.
+If stderr is unavailable, the tool result carries undelivered notices in
+[`_meta`](https://modelcontextprotocol.io/specification/2025-11-25/basic#_meta)
+under `polyagent-channels/diagnostics` for that call only. The tool text
+and error flag still describe the requested command. A client can hide
+metadata, so use `status` to verify reception.
 
 **Codex during a turn.** Before queueing a message notice, the receiver asks
 the local Codex app server for the target thread's status without its turns.

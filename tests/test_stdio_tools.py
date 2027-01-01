@@ -1,4 +1,5 @@
 """The stdio adapter exposes named tools and fills in what the model must not supply."""
+import io
 import json
 import os
 import re
@@ -438,6 +439,49 @@ def test_failed_initial_join_does_not_replace_requested_output(tmp_path, monkeyp
     assert 'initial connect failed' in diagnostics
     assert reason in diagnostics
     assert 'private failure detail' not in diagnostics
+
+
+@pytest.fixture
+def broken_stderr():
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    with io.TextIOWrapper(os.fdopen(write_end, 'wb', buffering=0), write_through=True) as stream:
+        yield stream
+
+
+def test_broken_stderr_preserves_status_after_failed_join(tmp_path, monkeypatch, broken_stderr):
+    monkeypatch.setattr(sys, 'stderr', broken_stderr)
+    refused = subprocess.CompletedProcess(['connect'], 1, stderr=b'private detail')
+    status = subprocess.CompletedProcess(['status'], 0, stdout='{}')
+    monkeypatch.setattr(subprocess, 'run', Mock(side_effect=[refused, status, status]))
+    watch = Mock(return_value=SimpleNamespace(poll=lambda: 0))
+    monkeypatch.setattr(subprocess, 'Popen', watch)
+    options = adapter_options(tmp_path, 'codex')
+    request = {'name': 'status', '_meta': {'threadId': 'thread-a'}}
+    receivers = supervision.Receivers()
+    result = stdio_tools.call(options, request, receivers)
+    assert not result['isError']
+    assert result['content'][0]['text'] == '{}'
+    watch.assert_called_once()
+    notice, = result['_meta']['polyagent-channels/diagnostics']
+    assert 'initial connect failed (exit 1)' in notice
+    assert 'private detail' not in json.dumps(result)
+    assert '_meta' not in stdio_tools.call(options, request, receivers)
+
+
+def test_broken_stderr_preserves_connect_and_both_diagnostics(tmp_path, monkeypatch, broken_stderr):
+    monkeypatch.setattr(sys, 'stderr', broken_stderr)
+    payload = '{"type":"connected"}'
+    monkeypatch.setattr(subprocess, 'run', Mock(return_value=subprocess.CompletedProcess(['connect'], 0, stdout=payload)))
+    monkeypatch.setattr(subprocess, 'Popen', Mock(side_effect=OSError('private path')))
+    request = {'name': 'connect', '_meta': {'threadId': 'thread-a'}}
+    result = stdio_tools.call(adapter_options(tmp_path, 'codex'), request, supervision.Receivers())
+    assert not result['isError']
+    assert result['content'][0]['text'] == payload
+    launch, refresh = result['_meta']['polyagent-channels/diagnostics']
+    assert 'watch failed' in launch
+    assert 'reception refresh failed' in refresh
+    assert 'private path' not in json.dumps(result)
 
 
 def test_watch_launch_failure_keeps_the_requested_command_error(tmp_path, monkeypatch, capsys):
