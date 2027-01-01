@@ -108,19 +108,21 @@ def config_option(options):
     return []
 
 
+def selected_address(config, override):
+    """Validate the installation even with an override. Only installed addresses follow file changes."""
+    installed = None
+    if config:
+        installed = read_config(config)
+    if override is not None:
+        return service_url(override), None
+    if installed is not None:
+        return installed, config
+    return service_url(os.getenv('CHANNEL_URL', DEFAULT_SERVICE_URL)), None
+
+
 def apply_config(options):
     root = installation_root(options.config)
-    options.url = options.url_override
-    # A long-lived receiver rereads address_file each cycle; an explicit --url leaves it None and keeps winning.
-    options.address_file = None
-    if options.config:
-        url = read_config(options.config)
-        if options.url is None:
-            options.url = url
-            options.address_file = options.config
-    if options.url is None:
-        options.url = os.getenv('CHANNEL_URL', DEFAULT_SERVICE_URL)
-    options.url = service_url(options.url)
+    options.url, options.address_file = selected_address(options.config, options.url_override)
     if options.key_file is None:
         options.key_file = str(root / '.env/channel.key')
     if options.state_dir is None:
