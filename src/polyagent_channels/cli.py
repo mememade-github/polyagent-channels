@@ -537,31 +537,53 @@ def store_key(options):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if path.parent.stat().st_mode & 0o077:
         raise ValueError('key_permissions')
-    descriptor, temporary = tempfile.mkstemp(prefix='.channel-key-', dir=path.parent)
+    install = install_new_key
+    if options.replace_key:
+        install = replace_key
+    return {'status': install(path, secret), 'key_path': str(path)}
+
+
+@contextlib.contextmanager
+def staged_key(directory, secret):
+    descriptor, temporary = tempfile.mkstemp(prefix='.channel-key-', dir=directory)
     try:
-        with os.fdopen(descriptor, 'w') as output:
-            output.write(secret + '\n')
-            output.flush()
-            os.fsync(output.fileno())
-        if options.replace_key:
-            os.replace(temporary, path)
-            status = 'key_saved'
-        else:
-            status = publish_new_key(temporary, path, secret)
+        write_key(descriptor, secret)
+        yield temporary
     finally:
         Path(temporary).unlink(missing_ok=True)
-    return {'status': status, 'key_path': str(path)}
 
 
-def publish_new_key(temporary, path, secret):
+def write_key(descriptor, secret):
+    with os.fdopen(descriptor, 'w') as output:
+        output.write(secret + '\n')
+        output.flush()
+        os.fsync(output.fileno())
+
+
+def replace_key(path, secret):
+    with staged_key(path.parent, secret) as temporary:
+        os.replace(temporary, path)
+    return 'key_saved'
+
+
+def install_new_key(path, secret):
     """Publish a complete file without exposing an empty O_EXCL-created key."""
+    with staged_key(path.parent, secret) as temporary:
+        return link_key(temporary, path, secret)
+
+
+def link_key(temporary, path, secret):
     try:
         os.link(temporary, path)
     except FileExistsError:
-        if read_secret(path) != secret:
-            raise ValueError('key_exists_different: use key --replace-key to replace the existing key') from None
-        return 'key_unchanged'
+        return existing_key_status(path, secret)
     return 'key_saved'
+
+
+def existing_key_status(path, secret):
+    if read_secret(path) == secret:
+        return 'key_unchanged'
+    raise ValueError('key_exists_different: use key --replace-key to replace the existing key') from None
 
 
 def connection_key(options):
