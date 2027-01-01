@@ -612,14 +612,17 @@ def planned_record(options, root, project, manifest):
 
 
 def planned_name(requested, existing, root):
-    """The requested name, or the one the EXISTING record keeps. A recorded name that breaks the rule is not kept: every
-    channel command of the root would go on failing after an installation that reports success."""
-    if requested is KEEP_NAME:
-        if not existing:
-            raise SetupError('Set NAME first for a new project or client. Supply --name instead of --keep-name.')
-        requested = None
-    if requested is not None or 'name' not in existing:
+    if requested is KEEP_NAME and not existing:
+        raise SetupError('Set NAME first for a new project or client. Supply --name instead of --keep-name.')
+    if requested is not None and requested is not KEEP_NAME:
         return requested
+    return saved_name(existing, root)
+
+
+def saved_name(existing, root):
+    """A malformed saved label would make every channel command at this root fail after installation."""
+    if 'name' not in existing:
+        return None
     recorded = existing['name']
     try:
         validate_member_label(recorded, 'name')
