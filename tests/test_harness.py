@@ -738,6 +738,16 @@ def test_agy_completed_manifest_keeps_existing_schema(artifact, tmp_path):
         0, {'project', 'client', 'path', 'command', 'created', 'agy_entries'}, 'already_installed')
 
 
+def test_updating_a_shared_archive_keeps_the_manifest_in_install_order(artifact, tmp_path):
+    for client in ('claude', 'codex', 'agy'):
+        invoke(artifact, 'install', *args(tmp_path, client), cwd=tmp_path).check_returncode()
+    manifest = tmp_path / 'root/install-manifest.json'
+    fresh = manifest.read_bytes()
+    (tmp_path / 'root/harness.pyz').unlink()
+    invoke(artifact, 'install', *args(tmp_path, 'claude'), cwd=tmp_path).check_returncode()
+    assert manifest.read_bytes() == fresh
+
+
 def test_supplied_name_updates_the_record_without_changing_the_binding(artifact, tmp_path):
     invoke(artifact, 'install', *args(tmp_path, 'codex'), '--name', 'first name', cwd=tmp_path)
     binding = tmp_path / '.codex/config.toml'

@@ -745,8 +745,13 @@ def commit_created_ownership(root, manifest, record, created):
 
 def record_ownership(root, manifest, record):
     """Write the manifest with RECORD as the only binding record for its project and client."""
-    others = [item for item in manifest['hooks'] if (item['project'], item['client']) != (record['project'], record['client'])]
-    manifest['hooks'] = others + [record]
+    hooks = manifest['hooks']
+    matches = recorded_bindings(manifest, record['project'], record['client'])
+    position = hooks.index(matches[0]) if matches else len(hooks)
+    # Updating the shared archive may leave every other binding unchanged.
+    others = [item for item in hooks if (item['project'], item['client']) != (record['project'], record['client'])]
+    others.insert(position, record)
+    manifest['hooks'] = others
     write_manifest(root, manifest, 0o600)
 
 
