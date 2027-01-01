@@ -734,8 +734,12 @@ The tool result records the error class or exit code in
 under `polyagent-channels/diagnostics` for that call only. This includes
 receiver launch failures, the first observation of a failed receiver exit
 (exit code or signal), and failed local reception refreshes after a
-successful `connect`. A receiver can exit normally when another process
-owns its slot. The tool text and error flag describe the requested
+successful `connect`. The adapter attempts the automatic join once per
+thread. If launching its first receiver fails, the next call retries that
+launch with pending work eligible for replay. A receiver can exit normally
+when another process owns its slot. A free slot allows a replacement while
+the previous child finishes. A later call on that thread reports a newly
+observed failure of either child. The tool text and error flag describe the requested
 command. These notices use no stderr writes, so an unread diagnostic pipe
 cannot hold up the reply. A client can hide metadata. Check `status` for
 current reception and retry `connect` to join missing topics.

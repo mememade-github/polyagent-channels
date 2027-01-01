@@ -29,6 +29,7 @@ outside the checkout too. Never put a running project's installed entries in a r
   and [receiver dispatch](../src/polyagent_channels/cli.py).
   [Thread supervision](../src/polyagent_channels/supervision.py) checks the Codex
   receiver slot and its first report before deciding when to restart a watch.
+  It tracks the thread's initial join and the exits of displaced children separately.
   For a session missing at startup, check [Codex startup](../src/polyagent_channels/codex_listen.py)
   or [Antigravity startup](../src/polyagent_channels/agy_config.py) first.
 - **Impact.** [Membership](../src/polyagent_channels/membership.py) restores

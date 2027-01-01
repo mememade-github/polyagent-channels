@@ -562,6 +562,71 @@ def test_late_exit_is_reported_once_even_if_replacement_fails(tmp_path, monkeypa
     assert '_meta' not in stdio_tools.call(options, request, receivers)
 
 
+def test_retry_after_first_watch_launch_error_never_rejoins_closed_topics(tmp_path, monkeypatch, executed):
+    launch = Mock(side_effect=[OSError('private'), SimpleNamespace(poll=lambda: 0)])
+    monkeypatch.setattr(subprocess, 'Popen', launch)
+    options = adapter_options(tmp_path, 'codex')
+    receivers = supervision.Receivers()
+    request = {'name': 'close', '_meta': {'threadId': 'thread-a'}}
+    result = stdio_tools.call(options, request, receivers)
+    assert not result['isError']
+    notice, = result['_meta']['polyagent-channels/diagnostics']
+    assert 'watch failed' in notice
+    retry = stdio_tools.call(options, {**request, 'name': 'status'}, receivers)
+    assert '_meta' not in retry
+    assert [command[-1] for command, _ in executed] == ['connect', 'main', 'status']
+    assert [call.args[0][-1] for call in launch.call_args_list] == ['--redeliver', '--redeliver']
+
+
+@pytest.mark.parametrize('replacement_exit', [None, 5])
+def test_handoff_observes_displaced_child_once(tmp_path, monkeypatch, executed, replacement_exit):
+    original = Mock()
+    original.poll.return_value = None
+    replacement = Mock()
+    replacement.poll.return_value = replacement_exit
+    healthy = Mock()
+    healthy.poll.return_value = None
+    launches = Mock(side_effect=[replacement, healthy])
+    monkeypatch.setattr(subprocess, 'Popen', launches)
+    monkeypatch.setattr(supervision, 'wait_for_first_report', lambda *args: None)
+    options = adapter_options(tmp_path, 'codex')
+    request = {'name': 'status', '_meta': {'threadId': 'thread-a'}}
+    receivers = supervision.Receivers()
+    receivers.track('thread-a', original, supervision.REPORT_OBSERVED)
+    monkeypatch.setattr(supervision, 'slot_is_free', lambda path: True)
+    handoff = stdio_tools.call(options, request, receivers)
+    assert not handoff['isError']
+    if replacement_exit:
+        assert 'exit 5' in handoff['_meta']['polyagent-channels/diagnostics'][0]
+    original.poll.return_value = 7
+    refused = subprocess.CompletedProcess(['status'], 1, stderr='requested failure')
+    success = subprocess.CompletedProcess(['status'], 0, stdout='{}')
+    monkeypatch.setattr(subprocess, 'run', Mock(side_effect=[refused, success]))
+    result = stdio_tools.call(options, request, receivers)
+    assert result['isError']
+    assert result['content'][0]['text'] == 'requested failure'
+    notice, = result['_meta']['polyagent-channels/diagnostics']
+    assert 'watch failed (exit 7)' in notice
+    assert '_meta' not in stdio_tools.call(options, request, receivers)
+
+
+def test_stop_reaches_all_live_watches_during_handoff(tmp_path, monkeypatch, executed):
+    original = Mock()
+    original.poll.return_value = None
+    replacement = Mock()
+    replacement.poll.return_value = None
+    monkeypatch.setattr(subprocess, 'Popen', Mock(return_value=replacement))
+    monkeypatch.setattr(supervision, 'slot_is_free', lambda path: True)
+    monkeypatch.setattr(supervision, 'wait_for_first_report', lambda *args: None)
+    receivers = supervision.Receivers()
+    receivers.track('thread-a', original, supervision.REPORT_OBSERVED)
+    request = {'name': 'status', '_meta': {'threadId': 'thread-a'}}
+    stdio_tools.call(adapter_options(tmp_path, 'codex'), request, receivers)
+    receivers.stop()
+    original.terminate.assert_called_once()
+    replacement.terminate.assert_called_once()
+
+
 def test_stopped_receiver_is_restarted_by_the_next_tool_call(tmp_path, monkeypatch, executed):
     started = []
     class Receiver:
@@ -637,10 +702,10 @@ def test_codex_connect_keeps_live_receiver_holding_slot_even_with_stale_absent_r
     monkeypatch.setattr(stdio_tools.subprocess, 'run', lambda command, **settings: subprocess.CompletedProcess(command, 0, stdout='{"ok": true}', stderr=''))
     monkeypatch.setattr(stdio_tools.subprocess, 'Popen', lambda command, **settings: started.append(command))
     receivers = supervision.Receivers()
-    receivers.processes['thread-race'] = (old_process, supervision.REPORT_OBSERVED)
+    receivers.track('thread-race', old_process, supervision.REPORT_OBSERVED)
     with exchange.receiver_slot(session_dir) as held:
         result = stdio_tools.call(options, {'name': 'connect', 'arguments': {'channel': 'work'}, '_meta': {'threadId': 'thread-race'}}, receivers)
-    assert (held, result['isError'], started, receivers.processes['thread-race'][0] is old_process) == (True, False, [], True)
+    assert (held, result['isError'], started, next(receivers.children()) is old_process) == (True, False, [], True)
 
 
 def test_codex_connect_restarts_when_receiver_slot_is_already_free(tmp_path, monkeypatch):
@@ -659,7 +724,7 @@ def test_codex_connect_restarts_when_receiver_slot_is_already_free(tmp_path, mon
     monkeypatch.setattr(stdio_tools.subprocess, 'Popen', Receiver)
     monkeypatch.setattr(supervision, 'wait_for_first_report', lambda *args: None)
     receivers = supervision.Receivers()
-    receivers.processes['thread-slot'] = (old_process, supervision.REPORT_OBSERVED)
+    receivers.track('thread-slot', old_process, supervision.REPORT_OBSERVED)
     result = stdio_tools.call(options, {'name': 'connect', 'arguments': {'channel': 'work'}, '_meta': {'threadId': 'thread-slot'}}, receivers)
     assert (result['isError'], len(started), started[0][-1]) == (False, 1, 'watch')
 

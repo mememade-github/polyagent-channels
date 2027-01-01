@@ -2449,7 +2449,7 @@ def test_codex_mcp_connect_after_closing_all_topics_wakes_on_peer_message(tmp_pa
         outcome = observe()
     finally:
         receivers.stop()
-        for process, _ in receivers.processes.values():
+        for process in receivers.children():
             process.wait(timeout=5)
         server.shutdown()
         server.server_close()
@@ -2501,7 +2501,7 @@ def pause_watch_script(source_root, ready, release, pause_point, idle_state):
 
 def stop_watch_processes(receivers, *extra):
     receivers.stop()
-    tracked = [process for process, _ in receivers.processes.values()]
+    tracked = list(receivers.children())
     seen = {process for process in [*extra, *tracked] if process is not None}
     for process in seen:
         if process.poll() is None and process not in tracked:
@@ -2548,7 +2548,7 @@ def test_codex_connect_during_idle_watch_shutdown_still_wakes_on_peer_message(
          '--session-id', 'thread-e2e', '--project', str(tmp_path / 'project'), 'watch'],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr_file)
     receivers = supervision.Receivers()
-    receivers.processes['thread-e2e'] = (old_watch, supervision.REPORT_OBSERVED)
+    receivers.track('thread-e2e', old_watch, supervision.REPORT_OBSERVED)
     connected_box = []
     revives_existing = pause_point in ('before_join_missing', 'before_lock')
     blocks_on_lock = pause_point == 'before_record'
@@ -2706,8 +2706,7 @@ def idle_watch_held_after_slot_release(codex_environment, tmp_path, monkeypatch)
     discard = subprocess.DEVNULL
     old_watch = subprocess.Popen(command, stdin=discard, stdout=discard, stderr=discard)
     receivers = supervision.Receivers()
-    processes = receivers.processes
-    processes['thread-e2e'] = (old_watch, supervision.REPORT_OBSERVED)
+    receivers.track('thread-e2e', old_watch, supervision.REPORT_OBSERVED)
     try:
         yield SimpleNamespace(**vars(codex_environment), ready=ready, release=release, old_watch=old_watch,
                               receivers=receivers, announced_states=announced_states)
@@ -2827,7 +2826,7 @@ def test_codex_connect_during_mid_handoff_keeps_watch_without_duplicate_queue(tm
          '--session-id', 'thread-e2e', '--project', str(tmp_path / 'project'), 'watch'],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     receivers = supervision.Receivers()
-    receivers.processes['thread-e2e'] = (old_watch, supervision.REPORT_OBSERVED)
+    receivers.track('thread-e2e', old_watch, supervision.REPORT_OBSERVED)
 
     def observe():
         if not wait_for_gate(ready, process_deadline()):
@@ -2836,7 +2835,7 @@ def test_codex_connect_during_mid_handoff_keeps_watch_without_duplicate_queue(tm
             'name': 'connect', 'arguments': {'channel': 'work'}, '_meta': {'threadId': 'thread-e2e'}}, receivers)
         if connected['isError']:
             return connected_outcome(connected)
-        kept_same_watch = receivers.processes['thread-e2e'][0] is old_watch
+        kept_same_watch = next(receivers.children()) is old_watch
         release.write_text('go')
         work_path = exchange.owned_state(options.state_dir, 'thread-e2e', {'channel': 'work', 'conversation_id': 'main'})
         wait_for_notified(work_path, '1-0', process_deadline())
@@ -2903,7 +2902,7 @@ def test_tool_calls_after_slot_handoff_do_not_duplicate_or_orphan(tmp_path, monk
 
     monkeypatch.setattr(stdio_tools.subprocess, 'Popen', tracking_popen)
     receivers = supervision.Receivers()
-    receivers.processes['thread-e2e'] = (old_watch, supervision.REPORT_OBSERVED)
+    receivers.track('thread-e2e', old_watch, supervision.REPORT_OBSERVED)
 
     def observe():
         if not wait_for_gate(ready, process_deadline()):
@@ -2924,7 +2923,7 @@ def test_tool_calls_after_slot_handoff_do_not_duplicate_or_orphan(tmp_path, monk
             return connected_outcome(second_connect)
         release.write_text('go')
         old_watch.wait(timeout=PROCESS_WAIT_SECONDS)
-        tracked = receivers.processes['thread-e2e'][0]
+        tracked = next(receivers.children())
         peer_messages.append({'id': '1-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'wake once'})
         peer_event.set()
         notifications = wait_for_queued(queued, process_deadline())
@@ -2999,7 +2998,7 @@ def test_codex_watch_blocked_before_slot_past_start_timeout_is_not_duplicated_an
 
     monkeypatch.setattr(stdio_tools.subprocess, 'Popen', tracking_popen)
     receivers = supervision.Receivers()
-    receivers.processes['thread-e2e'] = (old_watch, supervision.REPORT_OBSERVED)
+    receivers.track('thread-e2e', old_watch, supervision.REPORT_OBSERVED)
 
     def observe():
         if not wait_for_gate(ready, process_deadline()):
@@ -3020,7 +3019,7 @@ def test_codex_watch_blocked_before_slot_past_start_timeout_is_not_duplicated_an
         state_before_stop = wait_for_reported_state(report, 'waiting', process_deadline())
         release.write_text('go')
         old_watch.wait(timeout=PROCESS_WAIT_SECONDS)
-        tracked_before_stop = receivers.processes['thread-e2e'][0]
+        tracked_before_stop = next(receivers.children())
         receivers.stop()
         watch_exit_status = tracked_before_stop.wait(timeout=PROCESS_WAIT_SECONDS)
         slot_free_after_stop = supervision.slot_is_free(supervision.lock_path(options, 'thread-e2e'))
