@@ -318,9 +318,9 @@ def http_client(**settings):
 
 def receive_hooks(options, check):
     """Each request starts a new wait or lookup. A request already in flight keeps its own result."""
-    if options.command != 'receive':
-        return {}
-    return {'request': [functools.partial(check, options)]}
+    if options.command == 'receive':
+        return {'request': [functools.partial(check, options)]}
+    return {}
 
 
 def check_receive_request(options, _request):
