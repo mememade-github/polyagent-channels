@@ -283,7 +283,7 @@ def read_states(directory, session_id):
         raise ExchangeMismatch()
     owners = _TopicOwners()
     for path in stored_topic_paths(folder):
-        owners.register(path, session_id)
+        owners.register(path, saved_state(path), session_id)
     return list(owners)
 
 
@@ -291,8 +291,7 @@ class _TopicOwners:
     def __init__(self):
         self._by_topic = {}
 
-    def register(self, path, session_id):
-        state = saved_state(path)
+    def register(self, path, state, session_id):
         if state is None:
             return
         key = topic_key(state)
