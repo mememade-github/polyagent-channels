@@ -212,7 +212,7 @@ def _recorded_callback(folder, session_id):
         return None
     if content is None:
         return None
-    # Decode here to preserve the recursion budget. Resource failures must reach the close preflight.
+    # Resource failures must reach the close preflight.
     try:
         return _owned_callback(json.loads(content), session_id)
     except (json.JSONDecodeError, ExchangeMismatch):
