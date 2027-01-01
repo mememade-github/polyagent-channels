@@ -1109,7 +1109,7 @@ def agy_start_instruction(options):
     return agy_config.START + agy_config.receiver_command(wrapper)
 
 
-def agy_receiver_snapshot(options, read_callback=exchange.read_session_callback):
+def agy_receiver_snapshot(options, read_callback):
     """Return (running, verified_owner, callback) from one locked snapshot."""
     from polyagent_channels.setup import directory_lock
     directory = agy_session_directory(options)

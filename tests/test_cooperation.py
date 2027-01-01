@@ -1387,7 +1387,7 @@ def test_agy_status_probe_cannot_take_the_receivers_place(tmp_path, monkeypatch)
 
     monkeypatch.setattr(exchange, 'receiver_slot', paused_probe)
     with ThreadPoolExecutor(max_workers=2) as workers:
-        probe = workers.submit(cli.agy_receiver_snapshot, selected)
+        probe = workers.submit(cli.agy_receiver_snapshot, selected, exchange.read_session_callback)
         active = entered.wait(5)
         start = workers.submit(start_receiver)
         time.sleep(.05)
@@ -1524,7 +1524,7 @@ def test_agy_watch_refuses_another_process_without_hijacking_or_redelivering(tmp
         monkeypatch.setattr(cli.os, 'getppid', lambda: 22222)
         second = agy_installed_options(tmp_path, monkeypatch, 'watch', '--redeliver')
         error = run_agy_watch_expecting_error(second)
-        still_running = cli.agy_receiver_snapshot(owner_options)[0]
+        still_running = cli.agy_receiver_snapshot(owner_options, exchange.read_session_callback)[0]
         saved_topic = exchange.read_state(path)
         saved_callback = cli.last_callback(owner_options)
     assert (error, still_running, saved_topic['notified'], saved_topic['delivered'],
@@ -1843,7 +1843,7 @@ def test_agy_watch_refuses_nonpositive_parent_without_disturbing_active_receiver
         monkeypatch.setattr(cli.os, 'getppid', lambda: 0)
         starting = agy_installed_options(tmp_path, monkeypatch, 'watch', '--redeliver')
         error = run_agy_watch_expecting_error(starting)
-        still_running = cli.agy_receiver_snapshot(owner_options)[0]
+        still_running = cli.agy_receiver_snapshot(owner_options, exchange.read_session_callback)[0]
         saved_callback = cli.last_callback(owner_options)
     assert (error, still_running, saved_callback['owner_pid']) == (
         cli.AGY_OWNER_UNKNOWN_ERROR + ': ' + cli.AGY_OWNER_UNVERIFIABLE, True, 11111)
@@ -3119,7 +3119,7 @@ def test_agy_idle_exit_releases_receiver_and_owner_locks_inside_session_lock(tmp
         with exchange.receiver_slot(directory) as slot_free:
             observed['slot_free'] = slot_free
         observed['owner_held'] = exchange.owner_lock_held(directory)
-        observed['snapshot'] = cli.agy_receiver_snapshot(opts)
+        observed['snapshot'] = cli.agy_receiver_snapshot(opts, exchange.read_session_callback)
         return result
 
     monkeypatch.setattr(cli, 'confirmed_live_or_idle', inspect_after_release)
