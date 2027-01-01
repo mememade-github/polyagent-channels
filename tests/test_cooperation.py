@@ -21,7 +21,7 @@ import httpx
 import pytest
 
 from helpers import open_exchange, record_delivery
-from polyagent_channels import cli, exchange, notification
+from polyagent_channels import cli, exchange, notification, supervision
 from polyagent_channels.client_config import apply_config
 from polyagent_channels.native_settings import canonical_path, wrapper_content
 
@@ -2416,7 +2416,7 @@ def read_report(report):
 def test_codex_mcp_connect_after_closing_all_topics_wakes_on_peer_message(tmp_path, monkeypatch):
     from polyagent_channels import stdio_tools
 
-    monkeypatch.setattr(stdio_tools, 'RECEIVER_START_SECONDS', PROCESS_WAIT_SECONDS)
+    monkeypatch.setattr(supervision, 'RECEIVER_START_SECONDS', PROCESS_WAIT_SECONDS)
     peer_messages = []
     peer_event = Event()
     server = make_synthetic_codex_server(peer_messages, peer_event)
@@ -2429,7 +2429,7 @@ def test_codex_mcp_connect_after_closing_all_topics_wakes_on_peer_message(tmp_pa
     report = exchange.session_directory(options.state_dir, 'thread-e2e') / 'last-hook.json'
     report.parent.mkdir(parents=True, exist_ok=True)
     exchange.write_state(report, {'session_id': 'thread-e2e', 'state': 'absent', 'timestamp': 1.0})
-    receivers = stdio_tools.Receivers()
+    receivers = supervision.Receivers()
 
     def observe():
         connected = stdio_tools.call(options, {
@@ -2520,7 +2520,7 @@ def test_codex_connect_during_idle_watch_shutdown_still_wakes_on_peer_message(
         tmp_path, monkeypatch, idle_state, pause_point):
     from polyagent_channels import stdio_tools
 
-    monkeypatch.setattr(stdio_tools, 'RECEIVER_START_SECONDS', PROCESS_WAIT_SECONDS)
+    monkeypatch.setattr(supervision, 'RECEIVER_START_SECONDS', PROCESS_WAIT_SECONDS)
     peer_messages = []
     peer_event = Event()
     server = make_synthetic_codex_server(peer_messages, peer_event)
@@ -2547,12 +2547,12 @@ def test_codex_connect_during_idle_watch_shutdown_still_wakes_on_peer_message(
         [sys.executable, str(paused_runner), '--config', str(root / 'config.json'), '--client', 'codex',
          '--session-id', 'thread-e2e', '--project', str(tmp_path / 'project'), 'watch'],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr_file)
-    receivers = stdio_tools.Receivers()
-    receivers.processes['thread-e2e'] = (old_watch, stdio_tools.REPORT_OBSERVED)
+    receivers = supervision.Receivers()
+    receivers.processes['thread-e2e'] = (old_watch, supervision.REPORT_OBSERVED)
     connected_box = []
     revives_existing = pause_point in ('before_join_missing', 'before_lock')
     blocks_on_lock = pause_point == 'before_record'
-    call_bound = stdio_tools.CLI_TIMEOUT_SECONDS + PROCESS_WAIT_SECONDS
+    call_bound = supervision.CLI_TIMEOUT_SECONDS + PROCESS_WAIT_SECONDS
 
     def observe():
         if not wait_for_gate(ready, process_deadline()):
@@ -2684,7 +2684,7 @@ def idle_watch_held_after_slot_release(codex_environment, tmp_path, monkeypatch)
     """The Codex environment with an old watch that its gate holds after its idle commit released the slot."""
     from polyagent_channels import stdio_tools
 
-    monkeypatch.setattr(stdio_tools, 'RECEIVER_START_SECONDS', PROCESS_WAIT_SECONDS)
+    monkeypatch.setattr(supervision, 'RECEIVER_START_SECONDS', PROCESS_WAIT_SECONDS)
     ready = tmp_path / 'ready'
     release = tmp_path / 'release'
     paused_runner = tmp_path / 'paused_watch.py'
@@ -2705,9 +2705,9 @@ def idle_watch_held_after_slot_release(codex_environment, tmp_path, monkeypatch)
         '--session-id', 'thread-e2e', '--project', str(tmp_path / 'project'), 'watch']
     discard = subprocess.DEVNULL
     old_watch = subprocess.Popen(command, stdin=discard, stdout=discard, stderr=discard)
-    receivers = stdio_tools.Receivers()
+    receivers = supervision.Receivers()
     processes = receivers.processes
-    processes['thread-e2e'] = (old_watch, stdio_tools.REPORT_OBSERVED)
+    processes['thread-e2e'] = (old_watch, supervision.REPORT_OBSERVED)
     try:
         yield SimpleNamespace(**vars(codex_environment), ready=ready, release=release, old_watch=old_watch,
                               receivers=receivers, announced_states=announced_states)
@@ -2826,8 +2826,8 @@ def test_codex_connect_during_mid_handoff_keeps_watch_without_duplicate_queue(tm
         [sys.executable, str(paused_runner), '--config', str(root / 'config.json'), '--client', 'codex',
          '--session-id', 'thread-e2e', '--project', str(tmp_path / 'project'), 'watch'],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    receivers = stdio_tools.Receivers()
-    receivers.processes['thread-e2e'] = (old_watch, stdio_tools.REPORT_OBSERVED)
+    receivers = supervision.Receivers()
+    receivers.processes['thread-e2e'] = (old_watch, supervision.REPORT_OBSERVED)
 
     def observe():
         if not wait_for_gate(ready, process_deadline()):
@@ -2859,7 +2859,7 @@ def test_codex_connect_during_mid_handoff_keeps_watch_without_duplicate_queue(tm
 def test_tool_calls_after_slot_handoff_do_not_duplicate_or_orphan(tmp_path, monkeypatch):
     from polyagent_channels import stdio_tools
 
-    monkeypatch.setattr(stdio_tools, 'RECEIVER_START_SECONDS', PROCESS_WAIT_SECONDS)
+    monkeypatch.setattr(supervision, 'RECEIVER_START_SECONDS', PROCESS_WAIT_SECONDS)
     peer_messages = []
     peer_event = Event()
     delay_watch_announce = Event()
@@ -2902,8 +2902,8 @@ def test_tool_calls_after_slot_handoff_do_not_duplicate_or_orphan(tmp_path, monk
         return process
 
     monkeypatch.setattr(stdio_tools.subprocess, 'Popen', tracking_popen)
-    receivers = stdio_tools.Receivers()
-    receivers.processes['thread-e2e'] = (old_watch, stdio_tools.REPORT_OBSERVED)
+    receivers = supervision.Receivers()
+    receivers.processes['thread-e2e'] = (old_watch, supervision.REPORT_OBSERVED)
 
     def observe():
         if not wait_for_gate(ready, process_deadline()):
@@ -2950,7 +2950,7 @@ def test_codex_watch_blocked_before_slot_past_start_timeout_is_not_duplicated_an
     import fcntl
     from polyagent_channels import stdio_tools
 
-    monkeypatch.setattr(stdio_tools, 'RECEIVER_START_SECONDS', 0.25)
+    monkeypatch.setattr(supervision, 'RECEIVER_START_SECONDS', 0.25)
     peer_messages = []
     peer_event = Event()
     lock_holder_fd = []
@@ -2998,8 +2998,8 @@ def test_codex_watch_blocked_before_slot_past_start_timeout_is_not_duplicated_an
         return process
 
     monkeypatch.setattr(stdio_tools.subprocess, 'Popen', tracking_popen)
-    receivers = stdio_tools.Receivers()
-    receivers.processes['thread-e2e'] = (old_watch, stdio_tools.REPORT_OBSERVED)
+    receivers = supervision.Receivers()
+    receivers.processes['thread-e2e'] = (old_watch, supervision.REPORT_OBSERVED)
 
     def observe():
         if not wait_for_gate(ready, process_deadline()):
@@ -3009,7 +3009,7 @@ def test_codex_watch_blocked_before_slot_past_start_timeout_is_not_duplicated_an
             'name': 'connect', 'arguments': {'channel': 'work'}, '_meta': {'threadId': 'thread-e2e'}}, receivers)
         if connect_result['isError']:
             return connected_outcome(connect_result)
-        slot_free_before_status = stdio_tools.slot_is_free(stdio_tools.lock_path(options, 'thread-e2e'))
+        slot_free_before_status = supervision.slot_is_free(supervision.lock_path(options, 'thread-e2e'))
         status_result = stdio_tools.call(options, {
             'name': 'status', 'arguments': {}, '_meta': {'threadId': 'thread-e2e'}}, receivers)
         if status_result['isError']:
@@ -3023,7 +3023,7 @@ def test_codex_watch_blocked_before_slot_past_start_timeout_is_not_duplicated_an
         tracked_before_stop = receivers.processes['thread-e2e'][0]
         receivers.stop()
         watch_exit_status = tracked_before_stop.wait(timeout=PROCESS_WAIT_SECONDS)
-        slot_free_after_stop = stdio_tools.slot_is_free(stdio_tools.lock_path(options, 'thread-e2e'))
+        slot_free_after_stop = supervision.slot_is_free(supervision.lock_path(options, 'thread-e2e'))
         peer_messages.append({'id': '1-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'after stop'})
         peer_event.set()
         time.sleep(0.3)
@@ -3051,10 +3051,10 @@ def test_codex_connect_returning_before_first_report_wakes_once_on_peer_message_
         codex_environment, tmp_path, monkeypatch):
     from polyagent_channels import stdio_tools
 
-    monkeypatch.setattr(stdio_tools, 'RECEIVER_START_SECONDS', START_BOUND_BEFORE_FIRST_REPORT_SECONDS)
+    monkeypatch.setattr(supervision, 'RECEIVER_START_SECONDS', START_BOUND_BEFORE_FIRST_REPORT_SECONDS)
     ready = tmp_path / 'ready'
     release = tmp_path / 'release'
-    receivers = stdio_tools.Receivers()
+    receivers = supervision.Receivers()
     options = codex_environment.options
     report = codex_environment.report
     queued = codex_environment.queued
@@ -3651,7 +3651,7 @@ def test_probe_lock_during_uninstall_never_resurrects_receiver_lock(tmp_path, mo
         return original_open(path, *args, **kwargs)
 
     def run_probe():
-        observed['slot_free'] = stdio_tools.slot_is_free(lock)
+        observed['slot_free'] = supervision.slot_is_free(lock)
 
     monkeypatch.setattr(os, 'open', gated_open)
     probe_thread = threading.Thread(target=run_probe)

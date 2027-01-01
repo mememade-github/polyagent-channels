@@ -209,9 +209,9 @@ def adapter_process(tmp_path):
     archive.write_text(
         'import sys\n'
         'from types import SimpleNamespace\n'
-        'from polyagent_channels import cli, stdio_tools\n'
+        'from polyagent_channels import cli, stdio_tools, supervision\n'
         'if sys.argv[-1] == "mcp":\n'
-        '    stdio_tools.wait_for_first_report = lambda *args: None\n'
+        '    supervision.wait_for_first_report = lambda *args: None\n'
         '    stdio_tools.serve(SimpleNamespace(client="codex", config="unused"))\n'
         'elif sys.argv[-1] == "codex-listen":\n'
         '    cli.main()\n'

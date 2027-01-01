@@ -27,6 +27,8 @@ outside the checkout too. Never put a running project's installed entries in a r
 
 - **Active path.** Trace native metadata through [stdio tools](../src/polyagent_channels/stdio_tools.py)
   and [receiver dispatch](../src/polyagent_channels/cli.py).
+  [Thread supervision](../src/polyagent_channels/supervision.py) checks the Codex
+  receiver slot and its first report before deciding when to restart a watch.
   For a session missing at startup, check [Codex startup](../src/polyagent_channels/codex_listen.py)
   or [Antigravity startup](../src/polyagent_channels/agy_config.py) first.
 - **Impact.** [Membership](../src/polyagent_channels/membership.py) restores

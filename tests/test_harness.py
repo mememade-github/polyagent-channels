@@ -76,7 +76,7 @@ def synthetic_claude(tmp_path_factory, monkeypatch):
 
 def test_bundled_delivery_imports_without_checkout_or_site_packages(artifact):
     load = ('import sys; sys.path.insert(0, sys.argv[1]); '
-            'from polyagent_channels import notification')
+            'from polyagent_channels import notification, supervision')
     subprocess.run([sys.executable, '-I', '-S', '-c', load, str(artifact)], check=True)
 
 
