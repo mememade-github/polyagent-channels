@@ -1,4 +1,5 @@
 """Start and supervise the Codex receiver for each client thread."""
+from collections import defaultdict
 from contextlib import ExitStack
 import json
 import stat
@@ -15,22 +16,20 @@ EXIT_REPORTED = object()
 
 
 class Receivers:
-    """A seen thread can have no watch yet, or a new watch while older children finish releasing their slots."""
+    """A thread joins once, independently of the outcome of its first launch."""
 
     def __init__(self):
-        self.threads = {}
+        self._threads = defaultdict(ThreadWatches)
 
     def ensure(self, options, session, prefix):
         initial = None
-        if session not in self.threads:
-            self.threads[session] = []
+        if session not in self._threads:
             initial = join_topics(prefix)
         return [initial, *self.ensure_after_connect(options, session, prefix)]
 
     def ensure_after_connect(self, options, session, prefix):
-        entries = self.threads.setdefault(session, [])
         try:
-            notice = self.ensure_watch(options, session, prefix, entries)
+            notice = self.ensure_watch(options, session, prefix)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             notice = startup_failure('watch inspection', type(error).__name__)
         notices = self.observe_exits(session)
@@ -39,43 +38,22 @@ class Receivers:
         return notices
 
     def observe_exits(self, session):
-        notices = []
-        collect_exits(self.threads.get(session, ()), notices)
-        return notices
+        # A refused connect for a new thread must leave its automatic join available.
+        if session not in self._threads:
+            return []
+        watches = self._threads[session]
+        return watches.observe_exits()
 
-    def ensure_watch(self, options, session, prefix, entries):
-        if entries and not self.needs_restart(options, session, entries[0]):
-            return
-        watch = [*prefix, 'watch']
-        if not entries:
-            watch.append('--redeliver')
-        return self.start_watch(options, session, watch)
-
-    def needs_restart(self, options, session, entry):
-        process, before_start = entry
-        if before_start is EXIT_REPORTED or process.poll() is not None:
-            return True
-        if self.awaiting_first_report(options, session, process, before_start):
-            return False
-        return slot_is_free(lock_path(options, session))
-
-    def awaiting_first_report(self, options, session, process, before_start):
-        if before_start is REPORT_OBSERVED:
-            return False
-        report = report_path(options, session)
-        if report is not None and not report_changed(report, before_start):
-            return True
-        self.note_report(session, process)
-        return False
-
-    def note_report(self, session, process):
-        entries = self.threads.get(session)
-        if entries:
-            entries[0] = (process, REPORT_OBSERVED)
+    def ensure_watch(self, options, session, prefix):
+        watches = self._threads[session]
+        watch = watches.next_launch(options, session, prefix)
+        if watch:
+            return self.start_watch(options, session, watch)
+        return None
 
     def track(self, session, process, stamp):
-        # Keep the new owner first. A free slot does not imply that its previous owner has exited.
-        self.threads.setdefault(session, []).insert(0, (process, stamp))
+        watches = self._threads[session]
+        watches.track(process, stamp)
 
     def start_watch(self, options, session, watch):
         report = report_path(options, session)
@@ -86,12 +64,14 @@ class Receivers:
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             return startup_failure('watch', type(error).__name__)
         self.track(session, process, previous)
+        watches = self._threads[session]
         if wait_for_first_report(options, session, previous, process):
-            self.note_report(session, process)
+            watches.note_report(process)
         return None
 
     def children(self):
-        return (process for entries in self.threads.values() for process, _ in entries)
+        for session in self._threads:
+            yield from self._threads[session]
 
     def stop(self):
         with ExitStack() as shutdown:
@@ -102,28 +82,67 @@ class Receivers:
             shutdown.callback(process.terminate)
 
 
-def collect_exits(entries, notices):
-    """Report each failure once. Retain the latest entry for restart and first-launch replay decisions."""
-    if not entries:
-        return
-    current, *displaced = entries
-    running = []
-    for child in displaced:
-        retain_running(child, notices, running)
-    if finished(current, notices):
-        current = (current[0], EXIT_REPORTED)
-    entries[:] = [current, *running]
+class ThreadWatches:
+    """Keep the latest launch first and retain displaced children until their exits are observed."""
+
+    def __init__(self):
+        self._entries = ()
+
+    def __iter__(self):
+        return (process for process, _ in self._entries)
+
+    def track(self, process, stamp):
+        self._entries = ((process, stamp), *self._entries)
+
+    def next_launch(self, options, session, prefix):
+        if not self._entries:
+            return [*prefix, 'watch', '--redeliver']
+        if self._needs_restart(options, session):
+            return [*prefix, 'watch']
+        return None
+
+    def _needs_restart(self, options, session):
+        process, before_start = self._entries[0]
+        if before_start is EXIT_REPORTED or process.poll() is not None:
+            return True
+        if self._awaiting_first_report(options, session):
+            return False
+        return slot_is_free(lock_path(options, session))
+
+    def _awaiting_first_report(self, options, session):
+        process, before_start = self._entries[0]
+        if before_start is REPORT_OBSERVED:
+            return False
+        report = report_path(options, session)
+        if report is not None and not report_changed(report, before_start):
+            return True
+        self.note_report(process)
+        return False
+
+    def note_report(self, process):
+        if not self._entries:
+            return
+        (owner, state), *displaced = self._entries
+        if owner is process and state is not EXIT_REPORTED:
+            self._entries = ((owner, REPORT_OBSERVED), *displaced)
+
+    def observe_exits(self):
+        if not self._entries:
+            return []
+        notices = []
+        current, *displaced = self._entries
+        running = [child for child in displaced if not self._finished(child, notices)]
+        if self._finished(current, notices):
+            current = (current[0], EXIT_REPORTED)
+        self._entries = (current, *running)
+        return notices
+
+    def _finished(self, entry, notices):
+        process, state = entry
+        return state is EXIT_REPORTED or observe_exit(process, notices)
 
 
-def retain_running(child, notices, running):
-    if not finished(child, notices):
-        running.append(child)
-
-
-def finished(entry, notices):
-    process, state = entry
-    if state is EXIT_REPORTED:
-        return True
+def observe_exit(process, notices):
     try:
         code = process.poll()
     except (OSError, ValueError, subprocess.SubprocessError) as error:

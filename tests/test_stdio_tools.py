@@ -804,12 +804,12 @@ def test_free_slot_allows_restart_only_after_the_new_watch_reports(tmp_path):
         assert held
     report = directory / 'last-hook.json'
     exchange.write_state(report, {'session_id': session, 'state': 'absent'})
-    entry = (SimpleNamespace(poll=lambda: None), supervision.report_stamp(report))
-    receivers = supervision.Receivers()
+    watches = supervision.ThreadWatches()
+    watches.track(SimpleNamespace(poll=lambda: None), supervision.report_stamp(report))
 
-    assert receivers.needs_restart(options, session, entry) is False
+    assert watches.next_launch(options, session, []) is None
     exchange.write_state(report, {'session_id': session, 'state': 'waiting'})
-    assert receivers.needs_restart(options, session, entry) is True
+    assert watches.next_launch(options, session, []) == ['watch']
 
 
 def test_wait_for_first_report_waits_past_stale_report_until_refreshed(tmp_path, monkeypatch):
@@ -901,8 +901,9 @@ def test_codex_connect_stays_succeeded_with_non_dict_topic_file(tmp_path, monkey
     assert (result['isError'], result['content'][0]['text']) == (False, stdout)
 
 
-def test_receivers_needs_restart_handles_options_without_state_dir():
+def test_live_watch_is_kept_without_state_dir():
     options = SimpleNamespace(client='codex', config='unused')
     process = SimpleNamespace(poll=lambda: None)
-    receivers = supervision.Receivers()
-    assert receivers.needs_restart(options, 'thread-no-state', (process, supervision.REPORT_OBSERVED)) is False
+    watches = supervision.ThreadWatches()
+    watches.track(process, supervision.REPORT_OBSERVED)
+    assert watches.next_launch(options, 'thread-no-state', []) is None
