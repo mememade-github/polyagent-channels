@@ -93,7 +93,7 @@ It must be nonblank and at most """ + str(MAX_MEMBER_LABEL_BYTES) + """ UTF-8 by
 
 def installation_commands(origin, digest):
     return """SERVICE=""" + shlex.quote(origin) + """
-: "${NAME:?Set NAME first (for example myrepo-claude).}"
+: "${NAME?Set NAME first (for example myrepo-claude).}"
 case "${CLIENT-}" in
   codex|claude|agy) ;;
   *) CLIENT= ;;
@@ -110,12 +110,19 @@ ROOT=${CHANNEL_ROOT:-$HOME/""" + DEFAULT_ROOT + """}
 CHANNELS=$ROOT/bin/channels
 (
   set -eu
+  set --
+  if [ -n "$NAME" ]; then
+    set -- --name="$NAME"
+  elif [ ! -f "$ROOT/install-manifest.json" ]; then
+    echo 'Set NAME first for a new installation.' >&2
+    exit 1
+  fi
   SETUP_DIR=$(mktemp -d) || exit 1
   trap 'rm -f "$SETUP_DIR/harness.pyz"; rmdir "$SETUP_DIR"' EXIT
   cd "$SETUP_DIR" || exit 1
   curl --fail "$SERVICE/harness" -o harness.pyz || exit 1
   printf '%s  harness.pyz\\n' '""" + digest + """' | sha256sum --check - || exit 1
-  python3 harness.pyz install --url "$SERVICE" --client "$CLIENT" --project "$PROJECT" --name="$NAME" || exit 1
+  python3 harness.pyz install --url "$SERVICE" --client "$CLIENT" --project "$PROJECT" "$@" || exit 1
 ) || exit 1
 """
 
@@ -153,46 +160,17 @@ receiver's first notice before it answers and does not exit while the receiver l
 
 To remove, use:
 python3 "$ROOT/harness.pyz" uninstall --target "$ROOT" --project "$PROJECT"
-To update this client after the service is upgraded, first coordinate with
-each session using this root. Removing the last installation deletes idle,
-valid topic files with pending: [] even when newer messages are unread.
-Rejoining without a saved position starts at the stream end.
 
-Have each session run status with its own client. Verify that its url matches
-the trusted service for this installation. Record that URL, its session_id and
-each saved topic's channel, conversation_id, cursor and pending IDs outside
-the installation root. Include topics saved by publishing without joining.
-For unavailable sessions use a verified inventory and plan a history review.
-If any session or topic is unaccounted for, defer the last removal.
+To update in place from 0.4.9 through 0.4.15 or a compatible 0.5.0+
+installation, verify the trusted service URL and saved topics with status
+in each session. Coordinate all users of the root. Stop old clients, tool
+servers and receivers and take a private snapshot. Keep the installation.
+From each project, repeat step 1 from the new service's /help for its CLIENT
+with CHANNEL_ROOT set to the same root. Set NAME='' to preserve the saved
+name or supply a new name to change it. Check the name returned by install.
+Resume the original sessions in fresh processes. Verify the URL, version,
+saved topics and pending work with status. Stop on any mismatch.
 
-In each session set SERVICE to that verified URL, SESSION to its ID and
-CHANNEL and CONVERSATION to the saved topic's channel and conversation_id.
-Specify the address explicitly so a channel name cannot change the service
-the client reads. Read one page.
-
-    "$CHANNELS" --url="$SERVICE" --session-id="$SESSION" receive --conversation-id="$CONVERSATION" --timeout 0 -- "$CHANNEL"
-
-Handle that page before repeating. Reply or ack only completed work. If more
-is true, read again. Stop if the page stalls on unresolved work. Keep its IDs
-for the original session. Ordinary removal preserves pending records for
-resumption. Keep the saved cursor from status for history review even if a
-page returns a later cursor.
-
-Run the uninstall command with --client "$CLIENT". Check uninstall's kept paths.
-Repeat steps 1 and 2. Check that status still reports the recorded URL and
-set SERVICE to that URL again. Stop on a mismatch.
-Resume pending work in the original session. For topics
-that should wake the session, verify reception or reconnect to that topic
-before catch-up. Leave intentionally unjoined topics unjoined.
-
-For each recorded session and topic set ID to the recorded status cursor,
-or use 0-0 for all retained history if the position is missing.
-
-    "$CHANNELS" --url="$SERVICE" --session-id="$SESSION" receive --conversation-id="$CONVERSATION" --cursor="$ID" --timeout 0 -- "$CHANNEL"
-
-Review each page and check for duplicates before acting. Set ID to the
-returned cursor and repeat while more is true. For unjoined topics keep
-that last ID for the next history read, including a final catch-up after
-any later join. History reads leave saved positions unchanged and cannot
-recover expired or evicted messages.
+For older versions, snapshot, recovery or downgrade, see
+https://github.com/mememade-github/polyagent-channels/blob/main/REFERENCE.md#updating-a-client
 """

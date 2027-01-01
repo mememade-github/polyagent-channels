@@ -4,6 +4,12 @@ The procedure, backup and rollback are in
 [REFERENCE.md § Upgrade and rollback](REFERENCE.md#upgrade-and-rollback). This
 file lists only what a release needs beyond that procedure.
 
+## Client updates
+
+Choose the [update procedure](REFERENCE.md#updating-a-client) by the installed
+client version, even when skipping service releases. Check the relevant
+downgrade steps below before restoring an older client to a shared root.
+
 ## 0.4.15
 
 ### Upgrading from 0.4.14 or earlier — container rebuild required
@@ -132,8 +138,8 @@ there with its [removal command](REFERENCE.md#uninstall) plus
 A client older than 0.4.5 refuses an address with a path. To move to such an
 address, either [update each client](REFERENCE.md#updating-a-client) at its
 current address and then [change the address](REFERENCE.md#changing-the-service-address),
-or remove every project and client of the installation root as
-[Updating a client](REFERENCE.md#updating-a-client) does and install each from
+or remove every project and client of the installation root using
+[legacy replacement](REFERENCE.md#legacy-client-replacement) and install each from
 the new address's `/help`. While one of them remains, the `address` command
 that installation's refusal names runs the root's older client, which refuses
 the path.

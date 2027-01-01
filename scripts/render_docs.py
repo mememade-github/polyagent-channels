@@ -133,14 +133,8 @@ def connection_sections(content):
         'help.next': between(content, '\n2. ', '\n3. '),
         'help.starts': between(content, 'instructions.\n', '\nTo remove,'),
         'help.remove': between(content, 'To remove, use:\n', '\nTo update'),
-        'help.update': update_procedure(content),
+        'help.update': 'To update ' + between(content, '\nTo update ', '\nFor older versions,'),
     }
-
-
-def update_procedure(content):
-    update = 'To update ' + content.split('\nTo update', 1)[1].strip()
-    update = update.replace('uninstall command', '[uninstall command](#uninstall)')
-    return update.replace('steps 1 and 2', '[installation and restart steps](#client-installation)')
 
 
 def command_defaults():

@@ -3031,6 +3031,29 @@ def test_help_stops_before_installation_when_name_is_unset(monkeypatch, tmp_path
     assert (result.returncode != 0, 'Set NAME first' in result.stderr, '--name="$NAME"' in block) == (True, True, True)
 
 
+@pytest.mark.parametrize('client_name', ['claude', 'codex', 'agy'])
+def test_help_update_preserves_or_changes_the_label(automatic_update, client_name):
+    assert automatic_update(client_name, 'first label')['name'] == 'first label'
+    assert automatic_update(client_name, '')['name'] == 'first label'
+    assert automatic_update(client_name, '-new label')['name'] == '-new label'
+
+
+@pytest.fixture
+def automatic_update(served_install_block, tmp_path):
+    def install(client_name, name):
+        result = run_install_block(served_install_block, tmp_path, {'CLIENT': client_name, 'NAME': name})
+        result.check_returncode()
+        return json.loads(result.stdout.splitlines()[-1])
+    return install
+
+
+def test_help_requires_a_name_for_an_empty_root(served_install_block, tmp_path):
+    result = run_install_block(served_install_block, tmp_path, {'CLIENT': 'codex', 'NAME': ''})
+    assert result.returncode != 0
+    assert 'Set NAME first' in result.stderr
+    assert not (tmp_path / 'selected').exists()
+
+
 def test_busy_closed_session_lock_refuses_uninstall(artifact, tmp_path):
     invoke(artifact, 'install', *args(tmp_path), cwd=tmp_path)
     root = tmp_path / 'root'
