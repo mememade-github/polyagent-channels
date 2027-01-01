@@ -2433,16 +2433,16 @@ def judged_while_the_clock_crosses(session, monkeypatch, client, command, readin
     session.invoke(client, 'connect', 'review')
     judged = []
     readings = itertools.count(1)
-    report = cli.reception_report
-    def recorded_report(selected):
-        reported = report(selected)
+    report = cli.reception_with_binding
+    def recorded_report(selected, diagnostics, read_callback):
+        reported = report(selected, diagnostics, read_callback)
         status = reported[0]
         judged.append(status['reception'])
         return reported
     def clock():
         return NOW + math.copysign(CROSSING_SECONDS, next(readings) - reading)
     with monkeypatch.context() as patched:
-        patched.setattr(cli, 'reception_report', recorded_report)
+        patched.setattr(cli, 'reception_with_binding', recorded_report)
         patched.setattr(time, 'time', clock)
         session.invoke(client, command, 'review')
     state, lease, _ = announced(session)

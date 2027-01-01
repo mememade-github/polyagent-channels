@@ -974,9 +974,6 @@ def missing_binding_action(options, result, binding):
 
 
 def last_callback(options):
-    """Closing checks the remaining topics before mutation. Other commands report observations best effort."""
-    if getattr(options, 'command', None) == 'close':
-        return exchange.closing_session_callback(options.state_dir, options.session_id)
     return exchange.read_session_callback(options.state_dir, options.session_id)
 
 
@@ -1001,19 +998,15 @@ def reception_status(options):
 
 
 def reception_report(options):
-    return reception_with_binding(options, binding_diagnostics(options))
-
-
-CALLBACK_UNREAD = object()
+    return reception_with_binding(options, binding_diagnostics(options), exchange.read_session_callback)
 
 
 def refreshed_reception_status(options):
-    callback = exchange.checked_session_callback(options.state_dir, options.session_id)
-    status, _, _ = reception_with_binding(options, binding_diagnostics(options), callback)
+    status, _, _ = reception_with_binding(options, binding_diagnostics(options), exchange.checked_session_callback)
     return status
 
 
-def reception_with_binding(options, diagnostics, callback=CALLBACK_UNREAD):
+def reception_with_binding(options, diagnostics, read_callback):
     """Return (report, last callback, listening), all from one judgment. listening is the receiver state that connect
     and close announce, or None when a diagnostic decides the report or the recorded state no longer stands."""
     result = {'reception_open': False, 'callback_observation': 'hook_unobserved', 'reception': 'not_open',
@@ -1022,14 +1015,15 @@ def reception_with_binding(options, diagnostics, callback=CALLBACK_UNREAD):
               **diagnostics}
     binding = result.get('hook_binding')
     if binding and binding['status'] != 'installed':
-        return result, session_last_callback(options, callback), None
+        callback = read_callback(options.state_dir, options.session_id) if options.session_id else None
+        return result, callback, None
     if not options.session_id:
         result['next_action'] = 'Select --client in its native session, or provide --session-id.'
         return result, None, None
     result['reception_open'] = topic_reception_open(options)
     if binding and binding['client'] == 'agy':
-        return agy_reception_report(options, result)
-    return callback_reception_report(options, result, session_last_callback(options, callback))
+        return agy_reception_report(options, result, read_callback)
+    return callback_reception_report(options, result, read_callback(options.state_dir, options.session_id))
 
 
 def topic_reception_open(options):
@@ -1040,16 +1034,8 @@ def topic_reception_open(options):
     return any(topic['deadline'] > time.time() for topic in topics)
 
 
-def session_last_callback(options, callback):
-    if callback is not CALLBACK_UNREAD:
-        return callback
-    if not options.session_id:
-        return None
-    return last_callback(options)
-
-
-def agy_reception_report(options, result):
-    running, verified_owner, callback = agy_receiver_snapshot(options)
+def agy_reception_report(options, result, read_callback):
+    running, verified_owner, callback = agy_receiver_snapshot(options, read_callback)
     age = record_callback_age(result, callback)
     if not running:
         return agy_stopped_report(options, result), callback, None
@@ -1123,21 +1109,21 @@ def agy_start_instruction(options):
     return agy_config.START + agy_config.receiver_command(wrapper)
 
 
-def agy_receiver_snapshot(options):
+def agy_receiver_snapshot(options, read_callback=exchange.read_session_callback):
     """Return (running, verified_owner, callback) from one locked snapshot."""
     from polyagent_channels.setup import directory_lock
     directory = agy_session_directory(options)
     lock = directory / 'receiver.lock'
     if not lock.is_file():
-        return False, None, last_callback(options)
+        return False, None, read_callback(options.state_dir, options.session_id)
     with directory_lock(directory, fcntl.LOCK_EX):
-        return probe_agy_receiver(directory, options)
+        return probe_agy_receiver(directory, options, read_callback)
 
 
-def probe_agy_receiver(directory, options):
+def probe_agy_receiver(directory, options, read_callback):
     with exchange.receiver_slot(directory) as free:
         running = not free
-    callback = last_callback(options)
+    callback = read_callback(options.state_dir, options.session_id)
     if not running:
         return False, None, callback
     return True, verified_agy_owner(directory, callback), callback
@@ -1999,7 +1985,7 @@ def listening_beside(options, target):
     if not set(live_topic_labels(options)) - {label}:
         return None
     remaining = argparse.Namespace(**{**vars(options), 'channel': None, 'conversation_id': None})
-    _, _, listening = reception_report(remaining)
+    _, _, listening = reception_with_binding(remaining, binding_diagnostics(remaining), exchange.closing_session_callback)
     return listening
 
 
@@ -2430,7 +2416,7 @@ def page_metadata(options, key, rows, mode):
     if options.session_id:
         marked, evicted = asyncio.run(read_details(options, key, rows, mode))
     # The installation can change while waiting, even for an empty page or a read without a session.
-    status, _, _ = reception_with_binding(options, checked_binding_diagnostics(options))
+    status, _, _ = reception_with_binding(options, checked_binding_diagnostics(options), exchange.read_session_callback)
     return marked, evicted, brief_reception(status)
 
 

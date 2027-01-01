@@ -1852,19 +1852,19 @@ def test_agy_watch_refuses_nonpositive_parent_without_disturbing_active_receiver
 def test_agy_client_status_reads_callback_and_reception_from_one_snapshot(tmp_path, monkeypatch, capsys):
     with held_agy_receiver(tmp_path, monkeypatch):
         reads = []
-        original = cli.last_callback
+        original = exchange.read_session_callback
 
-        def counting_callback(options):
-            reads.append(options.session_id)
-            return original(options)
+        def counting_callback(directory, session_id):
+            reads.append(session_id)
+            return original(directory, session_id)
 
-        monkeypatch.setattr(cli, 'last_callback', counting_callback)
+        monkeypatch.setattr(exchange, 'read_session_callback', counting_callback)
         use_transport(monkeypatch, httpx.MockTransport(lambda request: httpx.Response(200, json={'status': 'ready'})))
         monkeypatch.setenv('AGY_PID', '22222')
         selected = agy_installed_options(tmp_path, monkeypatch)
         cli.client_status(selected, 'synthetic-key')
         reads_during_status = len(reads)
-        monkeypatch.setattr(cli, 'last_callback', original)
+        monkeypatch.setattr(exchange, 'read_session_callback', original)
     payload = json.loads(capsys.readouterr().out)
     assert (reads_during_status, payload['reception'], payload['last_callback']['owner_pid']) == (1, 'other_process', 11111)
 
