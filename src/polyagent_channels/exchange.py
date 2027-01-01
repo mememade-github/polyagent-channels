@@ -206,16 +206,13 @@ def closing_session_callback(directory, session_id):
 
 
 def _recorded_callback(folder, session_id):
+    # A decoder resource limit can raise ValueError independently of a JSON syntax error.
     try:
         content = _session_report_text(folder)
-    except (OSError, UnicodeError, ExchangeMismatch):
-        return None
-    if content is None:
-        return None
-    # The CLI tolerates malformed observations and reports legacy non-finite timestamps as stale.
-    try:
+        if content is None:
+            return None
         return _owned_callback(json.loads(content), session_id)
-    except ValueError:
+    except (OSError, UnicodeError, json.JSONDecodeError, ExchangeMismatch):
         return None
 
 

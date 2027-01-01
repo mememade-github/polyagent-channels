@@ -2677,6 +2677,32 @@ def local_state(session):
     return {path.name: path.read_bytes() for path in paths}
 
 
+def test_integer_limit_blocks_close_before_mutation_and_allows_retry(client_session, monkeypatch, capsys):
+    session = client_session
+    limit = sys.get_int_max_str_digits()
+    timestamp = '9' * (min(limit, exchange.STATE_MAX_BYTES) + 1)
+    observation = '{"session_id":"native-self","state":"waiting","timestamp":' + timestamp + '}'
+    if not limit or len(observation) > exchange.STATE_MAX_BYTES:
+        pytest.skip('The interpreter cannot reach its integer limit inside a bounded report')
+
+    session.invoke('codex', 'connect', 'general')
+    session.invoke('codex', 'connect', 'work')
+    session.presence.clear()
+    report = session.folder / 'last-hook.json'
+    report.write_text(observation)
+    before = local_state(session)
+    code, error = run_failing(session, monkeypatch, capsys, 'codex', 'close', 'work')
+    assert code == 1
+    assert 'invalid_input_or_state' in error
+    assert local_state(session) == before
+    assert session.presence == []
+
+    report.unlink()
+    assert session.invoke('codex', 'close', 'work')['type'] == 'closed'
+    assert announced(session)[2] == ['general/main']
+    assert saved_topics(session, 'codex') == ([('general', '1-0', '1-0', [])], ['general/main'])
+
+
 @DAMAGED_INPUTS
 def test_a_close_that_cannot_read_the_reception_changes_nothing_and_can_be_repeated(joined_session, monkeypatch, capsys,
                                                                                     client, damage, repaired):
