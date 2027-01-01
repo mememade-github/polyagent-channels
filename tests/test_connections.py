@@ -28,7 +28,7 @@ def stored_session(session_id='synthetic-session', **updates):
 def test_cursor_reports_stream_end_and_server_time_without_mutation(storage, rows, expected):
     storage.xrevrange.return_value = rows
     storage.time.return_value = (1700, 123000)
-    result = asyncio.run(persistence.channel_cursor('general'))
+    result = asyncio.run(persistence.channel_cursor(storage, 'general'))
     assert (result, [call[0] for call in storage.mock_calls]) == (
         {'cursor': expected, 'time_ms': 1700123}, ['xrevrange', 'time'])
 
@@ -36,7 +36,7 @@ def test_cursor_reports_stream_end_and_server_time_without_mutation(storage, row
 def test_lease_stores_atomic_expiring_observation_and_preserves_omitted_labels(session_storage):
     storage, transaction = session_storage
     transaction.execute.return_value = [1, True, stored_session(client='codex', name='Synthetic peer'), 90000, (1700, 123000)]
-    record = asyncio.run(persistence.lease_session('synthetic-session', 'waiting', 90))
+    record = asyncio.run(persistence.lease_session(storage, 'synthetic-session', 'waiting', 90))
     mapping = transaction.hset.call_args.kwargs['mapping']
     assert (record, storage.pipeline.call_args.kwargs, mapping, transaction.expire.call_args.args) == (
         {'session_id': 'synthetic-session', 'client': 'codex', 'name': 'Synthetic peer', 'state': 'waiting',
@@ -47,9 +47,9 @@ def test_lease_stores_atomic_expiring_observation_and_preserves_omitted_labels(s
 
 
 def test_lease_accepts_client_and_name_labels(session_storage):
-    _, transaction = session_storage
+    storage, transaction = session_storage
     transaction.execute.return_value = [1, True, stored_session(client='cli', name='peer'), 600000, (1700, 123000)]
-    asyncio.run(persistence.lease_session('synthetic-session', 'connected', 600, client='cli', name='peer'))
+    asyncio.run(persistence.lease_session(storage, 'synthetic-session', 'connected', 600, client='cli', name='peer'))
     assert transaction.hset.call_args.kwargs['mapping'] == {
         'session_id': 'synthetic-session', 'client': 'cli', 'name': 'peer', 'state': 'connected',
         'ttl_seconds': 600}
@@ -57,7 +57,7 @@ def test_lease_accepts_client_and_name_labels(session_storage):
 
 @pytest.mark.parametrize('topics', [[], ['general/main'], [f'room-{number}/main' for number in range(16)]])
 def test_sessions_accept_store_and_return_topics(client, headers, session_storage, topics):
-    _, transaction = session_storage
+    storage, transaction = session_storage
     transaction.execute.return_value = [1, True, stored_session(topics=json.dumps(topics)), 90000, (1700, 123000)]
     response = client.post('/sessions', headers=headers, json={
         'session_id': 'synthetic-session', 'state': 'waiting', 'ttl_seconds': 90, 'topics': topics})
@@ -66,9 +66,9 @@ def test_sessions_accept_store_and_return_topics(client, headers, session_storag
 
 
 def test_omitted_topics_preserve_the_stored_list(session_storage):
-    _, transaction = session_storage
+    storage, transaction = session_storage
     transaction.execute.return_value = [1, True, stored_session(topics='["general/main"]'), 90000, (1700, 123000)]
-    record = asyncio.run(persistence.lease_session('synthetic-session', 'waiting', 90))
+    record = asyncio.run(persistence.lease_session(storage, 'synthetic-session', 'waiting', 90))
     assert (record['topics'], 'topics' in transaction.hset.call_args.kwargs['mapping']) == (['general/main'], False)
 
 
@@ -84,7 +84,7 @@ def test_lease_timestamps_follow_delayed_redis_commit(session_storage):
     storage, transaction = session_storage
     storage.time.return_value = (100, 0)
     transaction.execute.return_value = [1, True, stored_session(ttl_seconds='60'), 60000, (161, 0)]
-    record = asyncio.run(persistence.lease_session('synthetic-session', 'waiting', 60))
+    record = asyncio.run(persistence.lease_session(storage, 'synthetic-session', 'waiting', 60))
     assert (record['last_seen_ms'], record['expires_at_ms'], storage.time.await_count) == (161000, 221000, 0)
 
 
@@ -96,7 +96,7 @@ def test_lease_timestamps_follow_delayed_redis_commit(session_storage):
 def test_invalid_lease_is_rejected_before_storage(storage, updates):
     arguments = {'session_id': 'synthetic-session', 'state': 'waiting', 'ttl_seconds': 90, **updates}
     with pytest.raises(ValueError):
-        asyncio.run(persistence.lease_session(**arguments))
+        asyncio.run(persistence.lease_session(storage, **arguments))
     assert storage.mock_calls == []
 
 
@@ -112,7 +112,7 @@ def test_list_sessions_excludes_expired_closed_and_expired_during_scan(session_s
         stored_session('expired'), 0,
         stored_session('closed', state='closed'), 90000,
         {}, -2, stored_session('live'), 90000, (1700, 123000)]
-    result = asyncio.run(persistence.list_sessions())
+    result = asyncio.run(persistence.list_sessions(storage))
     assert result == {'sessions': [{'session_id': 'live', 'client': None, 'name': None, 'state': 'waiting',
                                    'topics': None, 'ttl_seconds': 90, 'last_seen_ms': 1700123, 'expires_at_ms': 1790123}]}
 
@@ -127,7 +127,7 @@ def test_list_sessions_sorts_by_session_id(session_storage, monkeypatch):
     transaction.execute.return_value = [
         stored_session('zulu'), 90000, stored_session('alpha'), 90000,
         stored_session('mike'), 90000, (1700, 123000)]
-    result = asyncio.run(persistence.list_sessions())
+    result = asyncio.run(persistence.list_sessions(storage))
     assert [record['session_id'] for record in result['sessions']] == ['alpha', 'mike', 'zulu']
 
 
@@ -150,7 +150,7 @@ def listed_sessions(session_storage, monkeypatch, leases, remembered):
     transaction.hgetall.side_effect = lambda key: queued.append(stored[key][0])
     transaction.pttl.side_effect = lambda key: queued.append(stored[key][1])
     transaction.execute.side_effect = lambda: [*queued, (1700, 123000)]
-    return asyncio.run(persistence.list_sessions())['sessions']
+    return asyncio.run(persistence.list_sessions(storage))['sessions']
 
 
 def remembered_row(session_id, age_ms, **updates):
@@ -188,7 +188,7 @@ def test_away_listing_excludes_sessions_superseded_or_not_listening(session_stor
 def test_lease_remembers_the_session_in_the_same_transaction(session_storage):
     storage, transaction = session_storage
     transaction.execute.return_value = [1, True, 1, True, stored_session(), 90000, (1700, 123000)]
-    asyncio.run(persistence.lease_session('synthetic-session', 'waiting', 90, name='peer'))
+    asyncio.run(persistence.lease_session(storage, 'synthetic-session', 'waiting', 90, name='peer'))
     record = {'session_id': 'synthetic-session', 'state': 'waiting', 'ttl_seconds': 90, 'name': 'peer'}
     assert (storage.pipeline.call_args.kwargs, [call.args for call in transaction.expire.call_args_list],
             [call.kwargs['mapping'] for call in transaction.hset.call_args_list],

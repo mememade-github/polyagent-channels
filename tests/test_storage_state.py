@@ -32,10 +32,10 @@ def contains_raw_text(text):
     return any(fragment in text for fragment in RAW_FRAGMENTS)
 
 
-def lifecycle_failure(storage, error):
-    storage.eval.side_effect = error
+def lifecycle_failure(store, error):
+    store.redis.eval.side_effect = error
     with pytest.raises(Exception) as failure:
-        asyncio.run(persistence.lifecycle())
+        asyncio.run(persistence.lifecycle(store))
     return failure.value
 
 
@@ -47,8 +47,8 @@ def test_lifecycle_script_fails_only_with_listed_storage_states():
 
 @pytest.mark.parametrize('message,phrase', [*((phrase, phrase) for phrase in REPLY_PHRASES),
                                             (KEY_TYPE_ERROR, 'Unexpected storage key type')])
-def test_lifecycle_failure_becomes_canonical_storage_state(storage, message, phrase):
-    error = lifecycle_failure(storage, ResponseError(message))
+def test_lifecycle_failure_becomes_canonical_storage_state(store, message, phrase):
+    error = lifecycle_failure(store, ResponseError(message))
     assert (type(error), str(error), error.__cause__) == (persistence.StorageStateError, f'storage state: {phrase}', None)
     assert not contains_raw_text(''.join(traceback.format_exception(error)))
 
@@ -64,25 +64,25 @@ def test_lifecycle_failure_becomes_canonical_storage_state(storage, message, phr
     ResponseError(f'user_script:13: Missing message clock script: {SCRIPT_SHA}, on @user_script:13.'),
     RedisConnectionError('Missing message clock'),
 ])
-def test_other_redis_failures_stay_unclassified(storage, error):
-    assert lifecycle_failure(storage, error) is error
+def test_other_redis_failures_stay_unclassified(store, error):
+    assert lifecycle_failure(store, error) is error
 
 
-def run_sweep_once(storage, monkeypatch, error):
-    storage.eval.side_effect = error
+def run_sweep_once(store, monkeypatch, error):
+    store.redis.eval.side_effect = error
     monkeypatch.setattr(persistence.asyncio, 'sleep', AsyncMock(side_effect=asyncio.CancelledError))
     with pytest.raises(asyncio.CancelledError):
-        asyncio.run(persistence.sweep_history())
+        asyncio.run(persistence.sweep_history(store))
 
 
-def test_sweep_logs_canonical_storage_state(storage, monkeypatch, caplog):
-    run_sweep_once(storage, monkeypatch, ResponseError(KEY_TYPE_ERROR))
+def test_sweep_logs_canonical_storage_state(store, monkeypatch, caplog):
+    run_sweep_once(store, monkeypatch, ResponseError(KEY_TYPE_ERROR))
     expected = 'Message retention sweep failed: storage state: Unexpected storage key type; retry in 60 seconds'
     assert expected in caplog.text and not contains_raw_text(caplog.text)
 
 
-def test_sweep_logs_only_class_of_other_redis_failures(storage, monkeypatch, caplog):
-    run_sweep_once(storage, monkeypatch, RedisConnectionError(PRIVATE_DETAIL))
+def test_sweep_logs_only_class_of_other_redis_failures(store, monkeypatch, caplog):
+    run_sweep_once(store, monkeypatch, RedisConnectionError(PRIVATE_DETAIL))
     expected = 'Message retention sweep failed: ConnectionError; retry in 60 seconds'
     assert expected in caplog.text and not contains_raw_text(caplog.text)
 
@@ -160,20 +160,21 @@ def test_mcp_tools_keep_operation_schemas_and_descriptions(client, headers):
     tools = {tool['name']: tool for tool in response.json()['result']['tools']}
     assert {name: (set(tool['inputSchema']['properties']), set(tool['inputSchema']['required']), tool['description'])
             for name, tool in tools.items()} == {
-        'publish': ({'channel', 'text', 'session_id', 'sender', 'reply_to', 'conversation_id', 'to'}, {'channel', 'text', 'session_id'}, persistence.publish.__doc__),
-        'receive': ({'channel', 'cursor', 'timeout', 'limit', 'conversation_id'}, {'channel'}, persistence.receive.__doc__),
+        'publish': ({'channel', 'text', 'session_id', 'sender', 'reply_to', 'conversation_id', 'to'}, {'channel', 'text', 'session_id'}, persistence.MessageHistory.publish.__doc__),
+        'receive': ({'channel', 'cursor', 'timeout', 'limit', 'conversation_id'}, {'channel'}, persistence.MessageHistory.receive.__doc__),
     }
 
 
-def start_service(server_module):
-    with TestClient(server_module.inner):
+def start_service(inner):
+    with TestClient(inner):
         pass
 
 
-def test_startup_storage_state_propagates_canonically(server_module, storage):
+def test_startup_storage_state_propagates_canonically(inner, storage):
     storage.eval.side_effect = ResponseError(KEY_TYPE_ERROR)
     with pytest.raises(persistence.StorageStateError) as failure:
-        start_service(server_module)
+        start_service(inner)
+    storage.aclose.assert_awaited_once()
     assert (str(failure.value), failure.value.__cause__) == ('storage state: Unexpected storage key type', None)
     assert not contains_raw_text(''.join(traceback.format_exception(failure.value)))
 
@@ -181,22 +182,24 @@ def test_startup_storage_state_propagates_canonically(server_module, storage):
 @pytest.mark.parametrize('error_type,message', MASKED_FAILURES)
 @pytest.mark.parametrize('url,address', [('redis://127.0.0.1:6379/0', '127.0.0.1:6379/0'),
                                          ('redis://redis:6379', 'redis:6379/0')])
-def test_startup_redis_failure_reports_class_and_address_only(server_module, storage, error_type, message, url, address):
+def test_startup_redis_failure_reports_class_and_address_only(inner, storage, error_type, message, url, address):
     storage.connection_pool = ConnectionPool.from_url(url)
     storage.eval.side_effect = error_type(message)
     with pytest.raises(RuntimeError) as failure:
-        start_service(server_module)
+        start_service(inner)
+    storage.aclose.assert_awaited_once()
     expected = f'Storage initialization failed: {error_type.__name__} at {address}'
     assert (str(failure.value), failure.value.__cause__) == (expected, None)
     assert not contains_raw_text(''.join(traceback.format_exception(failure.value)))
 
 
-def test_startup_redis_failure_reports_unix_socket_as_configured(server_module, storage):
+def test_startup_redis_failure_reports_unix_socket_as_configured(inner, storage):
     storage.connection_pool = ConnectionPool.from_url(
         f'unix://{SOCKET_USER}:{SOCKET_SECRET}@/tmp/synthetic.sock?db=2')
     storage.eval.side_effect = RedisConnectionError(PRIVATE_DETAIL)
     with pytest.raises(RuntimeError) as failure:
-        start_service(server_module)
+        start_service(inner)
+    storage.aclose.assert_awaited_once()
     rendered = ''.join(traceback.format_exception(failure.value))
     assert str(failure.value) == 'Storage initialization failed: ConnectionError at unix:/tmp/synthetic.sock/2'
     assert not any(text in rendered for text in ('localhost', '6379', SOCKET_USER, SOCKET_SECRET, *RAW_FRAGMENTS))

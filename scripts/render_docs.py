@@ -1,11 +1,9 @@
 """Render the marked document regions from runtime, Compose and maintenance definitions."""
 import argparse
-import ast
 from contextlib import redirect_stdout
 import hashlib
 import html
 from io import StringIO
-import inspect
 import os
 from pathlib import Path
 import re
@@ -86,7 +84,7 @@ def definitions():
     values['receive.recovery'] = cli.EVICTED_RECOVERY
     values['cli.diagnostics'] = diagnostics()
     values['storage.version'] = re.search(r"if version and version ~= '([^']+)'", persistence.LIFECYCLE)[1]
-    values['subscribe.timeout'] = subscription_timeout()
+    values['subscribe.timeout'] = server.SUBSCRIPTION_SECONDS
     values['protocol'] = protocol_reference()
     return values
 
@@ -183,13 +181,6 @@ def created_key_permissions(path):
     directory = path.parent
     return {'key.file_mode': format(stat.S_IMODE(path.stat().st_mode), '04o'),
             'key.directory_mode': format(stat.S_IMODE(directory.stat().st_mode), '04o')}
-
-
-def subscription_timeout():
-    source = inspect.getsource(server.follow_channel)
-    calls = [node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Call)]
-    receive = next(call for call in calls if isinstance(call.func, ast.Name) and call.func.id == 'receive')
-    return ast.literal_eval(receive.args[2])
 
 
 def protocol_reference():

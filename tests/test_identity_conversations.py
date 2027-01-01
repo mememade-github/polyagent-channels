@@ -4,27 +4,25 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from polyagent_channels import persistence
-
 
 @pytest.mark.parametrize('session_id', ['', 'has/slash', 'has space', '한글', 'x' * 257, None, 123])
-def test_invalid_session_rejected_before_storage(storage, session_id):
+def test_invalid_session_rejected_before_storage(history, storage, session_id):
     with pytest.raises(ValueError, match='session_id'):
-        asyncio.run(persistence.publish('general', 'hello', session_id))
+        asyncio.run(history.publish('general', 'hello', session_id))
     storage.eval.assert_not_awaited()
 
 
 @pytest.mark.parametrize('sender', ['', '  ', '🙂' * 65, 123])
-def test_invalid_sender_rejected_before_storage(storage, sender):
+def test_invalid_sender_rejected_before_storage(history, storage, sender):
     with pytest.raises(ValueError, match='sender'):
-        asyncio.run(persistence.publish('general', 'hello', 'native:session', sender=sender))
+        asyncio.run(history.publish('general', 'hello', 'native:session', sender=sender))
     storage.eval.assert_not_awaited()
 
 
 @pytest.mark.parametrize('recipient', ['', '  ', '🙂' * 65, 123])
-def test_invalid_recipient_rejected_before_storage(storage, recipient):
+def test_invalid_recipient_rejected_before_storage(history, storage, recipient):
     with pytest.raises(ValueError, match='to must'):
-        asyncio.run(persistence.publish('general', 'hello', 'native:session', to=recipient))
+        asyncio.run(history.publish('general', 'hello', 'native:session', to=recipient))
     storage.eval.assert_not_awaited()
 
 
@@ -39,9 +37,9 @@ def test_service_stores_and_returns_recipient(client, headers, storage, recipien
         200, recipient, recipient, recipient)
 
 
-def test_read_without_recipient_returns_null(storage):
+def test_read_without_recipient_returns_null(history, storage):
     storage.xread.return_value = [('channel:general', [('1-0', {'text': 'old'})])]
-    assert asyncio.run(persistence.receive('general'))['messages'][0]['to'] is None
+    assert asyncio.run(history.receive('general'))['messages'][0]['to'] is None
 
 
 @pytest.mark.parametrize('session_id', ['native:session._-42', 'a' * 256])
@@ -100,29 +98,29 @@ def test_concurrent_mcp_calls_keep_asserted_sessions(client, headers):
                for message in messages)
 
 
-def test_reply_validation_keeps_channel_and_conversation(storage):
+def test_reply_validation_keeps_channel_and_conversation(history, storage):
     storage.eval.return_value = ['reply']
     with pytest.raises(ValueError, match='same channel and conversation'):
-        asyncio.run(persistence.publish('other-channel', 'reply', 'session', '1-0', 'work'))
+        asyncio.run(history.publish('other-channel', 'reply', 'session', '1-0', 'work'))
     assert storage.eval.call_args.args[7:12] == ('channel:other-channel', '0', '1073741824', '1-0', 'work')
 
 
-def test_mixed_legacy_and_session_history_is_preserved(storage):
+def test_mixed_legacy_and_session_history_is_preserved(history, storage):
     legacy = {'conversation_id': 'work', 'agent_id': 'old-agent', 'sender': 'old', 'text': 'old'}
     current = {'conversation_id': 'work', 'session_id': 'native', 'sender': 'native', 'text': 'new'}
     storage.xread.return_value = [('channel:general', [('1-0', legacy), ('2-0', current)])]
-    result = asyncio.run(persistence.receive('general', conversation_id='work'))
+    result = asyncio.run(history.receive('general', conversation_id='work'))
     assert [(row['agent_id'], row['session_id'], row['text']) for row in result['messages']] == [
         ('old-agent', None, 'old'), (None, 'native', 'new')]
     storage.hset.assert_not_awaited()
     storage.delete.assert_not_awaited()
 
 
-def test_filtered_read_advances_over_nonmatching_and_legacy_rows(storage):
+def test_filtered_read_advances_over_nonmatching_and_legacy_rows(history, storage):
     storage.xread.return_value = [('channel:general', [
         ('1-0', {'sender': 'legacy'}),
         ('2-0', {'conversation_id': 'other', 'session_id': 'other'}),
         ('3-0', {'conversation_id': 'work', 'session_id': 'peer'}),
     ])]
-    result = asyncio.run(persistence.receive('general', conversation_id='work'))
+    result = asyncio.run(history.receive('general', conversation_id='work'))
     assert ([row['id'] for row in result['messages']], result['cursor']) == (['3-0'], '3-0')

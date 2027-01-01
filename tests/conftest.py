@@ -1,11 +1,10 @@
-import importlib
 import os
 from unittest.mock import AsyncMock
 
 import pytest
 from starlette.testclient import TestClient
 
-from polyagent_channels import cli, persistence
+from polyagent_channels import cli, persistence, server
 from polyagent_channels.auth import CredentialAuth
 
 # The service container exports settings for the live deployment, including the path of its shared key, and client
@@ -23,29 +22,42 @@ def isolated_environment(monkeypatch, tmp_path_factory):
 
 
 @pytest.fixture
-def storage(monkeypatch):
-    # Existing transport fixtures use synthetic stream IDs, without wall-clock expiration.
-    monkeypatch.setattr(persistence, 'RETENTION_DAYS', 0)
+def storage():
     connection = AsyncMock()
     connection.eval.return_value = ['ok', '1-0']
     connection.xread.return_value = []
     connection.xrange.return_value = [('0-1', {'conversation_id': 'main'})]
-    monkeypatch.setattr(persistence, 'redis', connection)
     return connection
 
 
 @pytest.fixture
-def server_module(monkeypatch, tmp_path, storage):
+def store(storage):
+    # Synthetic stream IDs have no wall-clock expiration.
+    return persistence.Storage(storage, 0, persistence.DEFAULT_MAX_STORAGE_BYTES)
+
+
+@pytest.fixture
+def history(store):
+    return persistence.MessageHistory(store)
+
+
+@pytest.fixture
+def server_module(monkeypatch, tmp_path):
     artifact = tmp_path / 'harness.pyz'
     artifact.write_bytes(b'synthetic-built-artifact')
     monkeypatch.setenv('CHANNEL_HARNESS_FILE', str(artifact))
     monkeypatch.setenv('CHANNEL_KEY_FILE', str(tmp_path / '.env/channel.key'))
-    return importlib.reload(importlib.import_module('polyagent_channels.server'))
+    return server
 
 
 @pytest.fixture
-def client(server_module):
-    with TestClient(CredentialAuth(server_module.inner, 'synthetic-admin-key', server_module.MAX_BODY)) as client:
+def inner(server_module, store):
+    return server_module.service(store)
+
+
+@pytest.fixture
+def client(inner, server_module):
+    with TestClient(CredentialAuth(inner, 'synthetic-admin-key', server_module.MAX_BODY)) as client:
         yield client
 
 

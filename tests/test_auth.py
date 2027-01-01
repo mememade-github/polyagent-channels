@@ -77,12 +77,12 @@ def test_protected_transports_reject_missing_wrong_or_duplicate_bearer(scope_typ
     assert application.await_count == 0
 
 
-def test_shared_key_rotation_invalidates_previous_key(server_module):
+def test_shared_key_rotation_invalidates_previous_key(server_module, inner):
     from starlette.testclient import TestClient
 
     from polyagent_channels.auth import CredentialAuth
 
-    with TestClient(CredentialAuth(server_module.inner, 'replacement', server_module.MAX_BODY)) as client:
+    with TestClient(CredentialAuth(inner, 'replacement', server_module.MAX_BODY)) as client:
         previous = client.get('/status', headers={'Authorization': 'Bearer synthetic-admin-key'})
         replacement = client.get('/status', headers={'Authorization': 'Bearer replacement'})
     assert (previous.status_code, replacement.status_code, replacement.json()) == (401, 200, {'status': 'ready'})

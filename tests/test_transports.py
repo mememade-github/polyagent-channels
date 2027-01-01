@@ -7,13 +7,16 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import anyio
 import pytest
 from redis.exceptions import RedisError
+from starlette.applications import Starlette
+from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+from polyagent_channels import persistence
 from polyagent_channels.auth import CredentialAuth
 
 
@@ -170,7 +173,7 @@ def test_websocket_reports_storage_failure(client, headers, storage):
 
 
 @pytest.mark.parametrize('query,failure', [(b'', RedisError('synthetic outage')), (b'cursor=bad', None)])
-def test_websocket_failure_after_subscriber_left_ends_quietly(server_module, storage, query, failure):
+def test_websocket_failure_after_subscriber_left_ends_quietly(inner, storage, query, failure):
     storage.xread.side_effect = failure
     async def send(message):
         if message['type'] == 'websocket.send':
@@ -181,15 +184,15 @@ def test_websocket_failure_after_subscriber_left_ends_quietly(server_module, sto
             return pending.pop()
         await anyio.sleep_forever()  # a vanished subscriber sends no close
     scope = {'type': 'websocket', 'path': '/channels/general/subscribe', 'root_path': '', 'query_string': query, 'headers': []}
-    assert asyncio.run(server_module.inner(scope, receive, send)) is None
+    assert asyncio.run(inner(scope, receive, send)) is None
 
 
 async def idle_read(*arguments, **options):
     await anyio.sleep_forever()
 
 
-def test_websocket_client_data_ends_subscription(client, headers, server_module, monkeypatch):
-    monkeypatch.setattr(server_module, 'receive', idle_read)
+def test_websocket_client_data_ends_subscription(client, headers, storage):
+    storage.xread.side_effect = idle_read
     with client.websocket_connect('/channels/general/subscribe', headers=headers) as websocket, pytest.raises(WebSocketDisconnect) as closed:
         websocket.send_text('unread')
         error = websocket.receive_json()
@@ -197,7 +200,7 @@ def test_websocket_client_data_ends_subscription(client, headers, server_module,
     assert (error, closed.value.code) == ({'error': 'Subscribers send no data'}, 1008)
 
 
-def test_websocket_client_close_ends_waiting_read(client, headers, server_module, monkeypatch):
+def test_websocket_client_close_ends_waiting_read(client, headers, storage):
     cancelled = []
     async def tracked_read(*arguments, **options):
         try:
@@ -205,22 +208,24 @@ def test_websocket_client_close_ends_waiting_read(client, headers, server_module
         except anyio.get_cancelled_exc_class():
             cancelled.append('read')
             raise
-    monkeypatch.setattr(server_module, 'receive', tracked_read)
+    storage.xread.side_effect = tracked_read
     with client.websocket_connect('/channels/general/subscribe', headers=headers):
         pass
     assert cancelled == ['read']
 
 
-def test_websocket_sends_message_and_advances_cursor(client, headers, server_module, monkeypatch):
-    read_messages = AsyncMock(side_effect=[{'messages': [{'id': '5-0', 'text': 'hello'}], 'cursor': '5-0'}, WebSocketDisconnect()])
-    monkeypatch.setattr(server_module, 'receive', read_messages)
+def test_websocket_sends_message_and_advances_cursor(client, headers, storage):
+    storage.xread.side_effect = [[('channel:general', [('5-0', {'text': 'hello'})])], WebSocketDisconnect()]
     with client.websocket_connect('/channels/general/subscribe', headers=headers) as websocket:
         message = websocket.receive_json()
-    assert message == {'id': '5-0', 'text': 'hello'} and read_messages.call_args.args == ('general', '5-0', 30)
+    assert message['id'] == '5-0'
+    assert message['text'] == 'hello'
+    assert storage.xread.call_args.args == ({'channel:general': '5-0'},)
+    assert storage.xread.call_args.kwargs['block'] == 30000
 
 
-def test_websocket_sends_idle_heartbeat(client, headers, server_module, monkeypatch):
-    monkeypatch.setattr(server_module, 'receive', AsyncMock(side_effect=[{'messages': [], 'cursor': '0-0'}, WebSocketDisconnect()]))
+def test_websocket_sends_idle_heartbeat(client, headers, storage):
+    storage.xread.side_effect = [[], WebSocketDisconnect()]
     with client.websocket_connect('/channels/general/subscribe', headers=headers) as websocket:
         assert websocket.receive_json() == {'type': 'heartbeat', 'cursor': '0-0'}
 
@@ -247,15 +252,15 @@ def test_mcp_validation_failure_is_tool_error(client, headers):
     assert response.json()['result']['isError']
 
 
-def test_retention_task_starts_and_stops_before_redis_closes(server_module, storage, monkeypatch):
+def test_retention_task_starts_and_stops_before_redis_closes(server_module, inner, storage, monkeypatch):
     import threading
 
     import anyio
-    from starlette.testclient import TestClient
 
     started, stopped = threading.Event(), threading.Event()
 
-    async def sweep():
+    async def sweep(store):
+        assert store.redis is storage
         started.set()
         try:
             await anyio.sleep_forever()
@@ -264,7 +269,7 @@ def test_retention_task_starts_and_stops_before_redis_closes(server_module, stor
             stopped.set()
 
     monkeypatch.setattr(server_module, 'sweep_history', sweep)
-    with TestClient(server_module.inner):
+    with TestClient(inner):
         assert started.wait(1)
     assert stopped.is_set()
     storage.aclose.assert_awaited_once()
@@ -292,13 +297,57 @@ def test_service_start_reads_storage_settings(server_module, monkeypatch):
 
 def test_service_start_connects_to_the_configured_redis(server_module, monkeypatch):
     monkeypatch.setenv('REDIS_URL', 'redis://synthetic-redis:6390/3')
+    build = Mock(wraps=server_module.service)
+    monkeypatch.setattr(server_module, 'service', build)
     server_module.create_app()
-    assert server_module.storage_address() == 'synthetic-redis:6390/3'
+    store, = build.call_args.args
+    assert server_module.storage_address(store.redis) == 'synthetic-redis:6390/3'
+
+
+def test_factories_keep_mcp_writes_and_shutdown_local(server_module, monkeypatch):
+    clients = [AsyncMock(), AsyncMock()]
+    for client in clients:
+        client.eval.return_value = ['ok', '1-0']
+    stores = [persistence.Storage(client, 0, persistence.DEFAULT_MAX_STORAGE_BYTES) for client in clients]
+    headers = {'Authorization': 'Bearer ' + server_module.load_key()}
+    monkeypatch.setattr(server_module, 'configure_storage', Mock(side_effect=stores))
+    first = server_module.create_app()
+    second = server_module.create_app()
+    with TestClient(first, headers=headers) as left:
+        publish_with_both(left, second, headers)
+        clients[1].aclose.assert_awaited_once()
+        clients[0].aclose.assert_not_awaited()
+        publish_via_mcp(left, 'again')
+    clients[0].aclose.assert_awaited_once()
+    assert appended_texts(clients[0]) == ['first', 'again']
+    assert appended_texts(clients[1]) == ['second']
+
+
+def publish_with_both(left, second, headers):
+    with TestClient(second, headers=headers) as right:
+        publish_via_mcp(left, 'first')
+        publish_via_mcp(right, 'second')
+
+
+def appended_texts(client):
+    calls = [call.args for call in client.eval.await_args_list if call.args[6] == 'append']
+    return [dict(zip(args[12::2], args[13::2]))['text'] for args in calls]
+
+
+def publish_via_mcp(client, text):
+    arguments = dict(channel='general', text=text, session_id='test')
+    response = client.post('/mcp', headers=MCP_HEADERS, json={
+        'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+        'params': {'name': 'publish', 'arguments': arguments},
+    })
+    response.raise_for_status()
+    assert not response.json()['result']['isError']
 
 
 def test_production_app_wires_guard_with_message_body_limit(server_module):
     app = server_module.create_app()
-    assert isinstance(app, CredentialAuth) and app.application is server_module.inner
+    assert isinstance(app, CredentialAuth)
+    assert isinstance(app.application, Starlette)
     assert app.max_body == server_module.MAX_BODY == server_module.MAX_TEXT + 65536
 
 

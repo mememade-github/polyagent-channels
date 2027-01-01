@@ -6,6 +6,7 @@ import os
 import re
 import time
 from importlib.resources import files
+from typing import NamedTuple
 
 from polyagent_channels.identity import (DEFAULT_CONVERSATION, MAX_IDENTIFIER_LENGTH, MAX_SESSION_TOPICS, is_cursor_form,
                                          is_identifier, validate_member_label, validate_sender, validate_session_id,
@@ -36,21 +37,22 @@ def max_storage_bytes():
     return int(value)
 
 
-# Import loads the bundled Lua script. configure_storage() reads the environment and creates the Redis client at startup.
-MAX_STORAGE_BYTES = DEFAULT_MAX_STORAGE_BYTES
 LIFECYCLE = files('polyagent_channels').joinpath('lifecycle.lua').read_text(encoding='utf-8')
 STORAGE_KEYS = ('channels:heads', 'channels:bytes', 'channels:version', 'channels:clock')
-RETENTION_DAYS = DEFAULT_RETENTION_DAYS
+MILLISECONDS_PER_DAY = 86_400_000
 RETENTION_SWEEP_SECONDS = 60
 MAX_TEXT = 8 * 1024 * 1024
 READ_CURSOR = '0-0'
 READ_TIMEOUT = 0
 MAX_READ_TIMEOUT = 60
+REDIS_CONNECT_SECONDS = 3
+REDIS_RESPONSE_MARGIN_SECONDS = 5
 MAX_READ_LIMIT = 100
 SESSION_STATES = ('connected', 'waiting', 'active', 'closed')
 LISTENING_STATES = ('waiting', 'active')
 AWAY_STATE = 'away'
 MAX_SESSION_TTL = 600
+SESSION_SCAN_HINT = 100
 SESSION_KEY = 'channels:session:'
 REMEMBERED_KEY = 'channels:remembered:'
 REMEMBERED_SESSION_DAYS = 7
@@ -63,32 +65,34 @@ STORAGE_STATE_REPLIES = frozenset({
 # Lua error() adds the script position; Redis and redis-py add the script SHA and source suffix.
 STORAGE_TYPE_ERROR = re.compile(
     r'user_script:[0-9]+: Unexpected storage key type script: [0-9a-f]{40}, on @user_script:[0-9]+\.')
-redis = None
+
+
+class Storage(NamedTuple):
+    """One application's Redis client and the retention policy that governs its data."""
+
+    redis: Redis
+    days: int
+    byte_limit: int
 
 
 def configure_storage():
-    """Read the storage settings and create the Redis client; the service calls this once when it starts."""
-    global redis, RETENTION_DAYS, MAX_STORAGE_BYTES
-    RETENTION_DAYS, MAX_STORAGE_BYTES = retention_days(), max_storage_bytes()
-    redis = Redis.from_url(os.environ.get('REDIS_URL', DEFAULT_REDIS_URL), decode_responses=True,
-                           max_connections=REDIS_POOL_CONNECTIONS, socket_connect_timeout=3, socket_timeout=65)
+    days = retention_days()
+    limit = max_storage_bytes()
+    url = os.environ.get('REDIS_URL', DEFAULT_REDIS_URL)
+    client = Redis.from_url(url, decode_responses=True, max_connections=REDIS_POOL_CONNECTIONS,
+                            socket_connect_timeout=REDIS_CONNECT_SECONDS,
+                            socket_timeout=MAX_READ_TIMEOUT + REDIS_RESPONSE_MARGIN_SECONDS)
+    return Storage(client, days, limit)
 
 
-def storage_address():
+def storage_address(redis):
     """Display the Redis target without credentials, using database 0 if none is specified."""
-    settings = redis.connection_pool.connection_kwargs
+    pool = redis.connection_pool
+    settings = pool.connection_kwargs
     database = settings.get('db', 0)
     if 'path' in settings:
         return f"unix:{settings['path']}/{database}"
     return f"{settings.get('host', '')}:{settings.get('port', '')}/{database}"
-
-
-async def ping_storage():
-    await redis.ping()
-
-
-async def close_storage():
-    await redis.aclose()
 
 
 class StorageStateError(RedisError):
@@ -106,22 +110,24 @@ def storage_state_phrase(message):
     return None
 
 
-def retention_cutoff():
-    return max(0, int(time.time() * 1000) - RETENTION_DAYS * 86_400_000) if RETENTION_DAYS else 0
+def retention_cutoff(days):
+    if days == 0:
+        return 0
+    return max(0, int(time.time() * 1000) - days * MILLISECONDS_PER_DAY)
 
 
-async def lifecycle(key='', fields=None, reply_to=None, conversation_id=''):
-    arguments = ['append' if fields is not None else 'cleanup', key,
-                 str(retention_cutoff()), str(MAX_STORAGE_BYTES), reply_to or '', conversation_id]
+async def lifecycle(storage, key='', fields=None, reply_to=None, conversation_id=''):
+    redis = storage.redis
+    cutoff = retention_cutoff(storage.days)
+    arguments = ['cleanup', key, str(cutoff), str(storage.byte_limit), reply_to or '', conversation_id]
     if fields is not None:
+        arguments[0] = 'append'
         arguments.extend(value for pair in fields.items() for value in pair)
     try:
         result = await redis.eval(LIFECYCLE, len(STORAGE_KEYS), *STORAGE_KEYS, *arguments)
     except ResponseError as error:
-        phrase = storage_state_phrase(str(error))
-        if phrase is None:
-            raise
-        raise StorageStateError(phrase) from None
+        raise_storage_state(error)
+        raise
     if result[0] == 'oversized':
         raise ValueError('message exceeds CHANNEL_MAX_STORAGE_BYTES')
     if result[0] == 'reply':
@@ -129,15 +135,31 @@ async def lifecycle(key='', fields=None, reply_to=None, conversation_id=''):
     return result[1]
 
 
-async def sweep_history():
+def raise_storage_state(error):
+    phrase = storage_state_phrase(str(error))
+    if phrase is not None:
+        raise StorageStateError(phrase) from None
+
+
+async def sweep_history(storage):
     while True:
-        try:
-            await lifecycle()
-        except RedisError as error:
-            # Only canonical storage states carry text; other Redis errors log their class alone.
-            reason = error if isinstance(error, StorageStateError) else type(error).__name__
-            logging.getLogger(__name__).error('Message retention sweep failed: %s; retry in %s seconds', reason, RETENTION_SWEEP_SECONDS)
+        await sweep_once(storage)
         await asyncio.sleep(RETENTION_SWEEP_SECONDS)
+
+
+async def sweep_once(storage):
+    try:
+        await lifecycle(storage)
+    except RedisError as error:
+        report_sweep_failure(error)
+
+
+def report_sweep_failure(error):
+    reason = type(error).__name__
+    if isinstance(error, StorageStateError):
+        reason = error
+    logger = logging.getLogger(__name__)
+    logger.error('Message retention sweep failed: %s; retry in %s seconds', reason, RETENTION_SWEEP_SECONDS)
 
 
 def channel_key(channel):
@@ -157,18 +179,21 @@ def validate_conversation(conversation_id):
     channel_key(conversation_id)
 
 
-async def server_time_ms():
+async def server_time_ms(redis):
     seconds, microseconds = await redis.time()
     return seconds * 1000 + microseconds // 1000
 
 
-async def channel_cursor(channel: str) -> dict:
+async def channel_cursor(redis, channel: str) -> dict:
     """Observe the current stream end without changing retained messages."""
     rows = await redis.xrevrange(channel_key(channel), count=1)
-    return {'cursor': rows[0][0] if rows else '0-0', 'time_ms': await server_time_ms()}
+    cursor = READ_CURSOR
+    if rows:
+        cursor = rows[0][0]
+    return {'cursor': cursor, 'time_ms': await server_time_ms(redis)}
 
 
-async def lease_session(session_id: str, state: str, ttl_seconds: int,
+async def lease_session(redis, session_id: str, state: str, ttl_seconds: int,
                         client: str | None = None, name: str | None = None, topics: list[str] | None = None) -> dict:
     """Record a bounded, asserted observation, not model liveness or verified identity."""
     validate_session_id(session_id)
@@ -219,11 +244,11 @@ def remembered_record(fields, remaining_ms, now):
     return session_record({**fields, 'ttl_seconds': str(REMEMBERED_SESSION_SECONDS)}, remaining_ms, now)
 
 
-async def list_sessions() -> dict:
+async def list_sessions(redis) -> dict:
     """List unexpired lease observations and away sessions; absent sessions may simply be disconnected."""
-    lease_keys = [key async for key in redis.scan_iter(match=SESSION_KEY + '*', count=100)]
-    remembered_keys = [key async for key in redis.scan_iter(match=REMEMBERED_KEY + '*', count=100)]
-    stored, now = await stored_sessions(lease_keys + remembered_keys)
+    lease_keys = [key async for key in redis.scan_iter(match=SESSION_KEY + '*', count=SESSION_SCAN_HINT)]
+    remembered_keys = [key async for key in redis.scan_iter(match=REMEMBERED_KEY + '*', count=SESSION_SCAN_HINT)]
+    stored, now = await stored_sessions(redis, lease_keys + remembered_keys)
     live = {fields['session_id']: session_record(fields, remaining_ms, now)
             for fields, remaining_ms in unexpired(stored[:len(lease_keys)])}
     remembered = {fields['session_id']: remembered_record(fields, remaining_ms, now)
@@ -232,7 +257,7 @@ async def list_sessions() -> dict:
     return {'sessions': [listed[key] for key in sorted(listed)]}
 
 
-async def stored_sessions(keys):
+async def stored_sessions(redis, keys):
     async with redis.pipeline(transaction=True) as transaction:
         queue_session_reads(transaction, keys)
         transaction.time()
@@ -269,53 +294,72 @@ def latest_by_name(records):
     return {record['name']: record for record in ordered if record['name'] is not None}
 
 
-async def publish(channel: str, text: str, session_id: str, reply_to: str | None = None,
-                  conversation_id: str = DEFAULT_CONVERSATION, sender: str | None = None, to: str | None = None) -> dict:
-    """Publish with an asserted routing session, not a verified person identity."""
-    validate_session_id(session_id)
-    if sender is None:
-        sender = session_id
-    validate_sender(sender)
-    if to is not None:
-        validate_member_label(to, 'to')
-    key = channel_key(channel)
-    validate_conversation(conversation_id)
+class MessageHistory:
+    """The same application-bound operations serve HTTP, WebSocket and MCP."""
+
+    def __init__(self, storage: Storage):
+        self._storage = storage
+
+    async def publish(self, channel: str, text: str, session_id: str, reply_to: str | None = None,
+                      conversation_id: str = DEFAULT_CONVERSATION, sender: str | None = None, to: str | None = None) -> dict:
+        """Publish with an asserted routing session, not a verified person identity."""
+        validate_session_id(session_id)
+        if sender is None:
+            sender = session_id
+        validate_sender(sender)
+        if to is not None:
+            validate_member_label(to, 'to')
+        key = channel_key(channel)
+        validate_conversation(conversation_id)
+        validate_text(text)
+        if reply_to is not None:
+            validate_cursor(reply_to)
+        fields = {'session_id': session_id, 'sender': sender, 'channel': channel,
+                  'conversation_id': conversation_id, 'text': text}
+        if reply_to is not None:
+            fields['reply_to'] = reply_to
+        if to is not None:
+            fields['to'] = to
+        message_id = await lifecycle(self._storage, key, fields, reply_to, conversation_id)
+        return {**fields, 'reply_to': reply_to, 'id': message_id, 'cursor': message_id}
+
+    async def receive(self, channel: str, cursor: str = READ_CURSOR, timeout: int = READ_TIMEOUT, limit: int = MAX_READ_LIMIT,
+                      conversation_id: str | None = None) -> dict:
+        """Read one bounded stream page, optionally filtered; cursor includes skipped rows."""
+        key = channel_key(channel)
+        validate_cursor(cursor)
+        if conversation_id is not None:
+            validate_conversation(conversation_id)
+        if not 0 <= timeout <= MAX_READ_TIMEOUT or not 1 <= limit <= MAX_READ_LIMIT:
+            raise ValueError(f'timeout must be 0..{MAX_READ_TIMEOUT}; limit must be 1..{MAX_READ_LIMIT}')
+        storage = self._storage
+        await lifecycle(storage, key)
+        redis = storage.redis
+        block = None
+        if timeout:
+            block = timeout * 1000
+        rows = await redis.xread({key: cursor}, count=limit, block=block)
+        return message_page(rows, cursor, conversation_id, retention_cutoff(storage.days))
+
+
+def validate_text(text):
     if not isinstance(text, str) or not text:
         raise ValueError('text must be a nonempty string')
     if len(text.encode('utf-8')) > MAX_TEXT:
         raise ValueError(f'text exceeds {MAX_TEXT // (1024 * 1024)} MiB UTF-8 limit')
-    if reply_to is not None:
-        validate_cursor(reply_to)
-    fields = {'session_id': session_id, 'sender': sender, 'channel': channel, 'conversation_id': conversation_id, 'text': text}
-    if reply_to is not None:
-        fields['reply_to'] = reply_to
-    if to is not None:
-        fields['to'] = to
-    message_id = await lifecycle(key, fields, reply_to, conversation_id)
-    return {**fields, 'reply_to': reply_to, 'id': message_id, 'cursor': message_id}
 
 
-async def receive(channel: str, cursor: str = READ_CURSOR, timeout: int = READ_TIMEOUT, limit: int = MAX_READ_LIMIT,
-                  conversation_id: str | None = None) -> dict:
-    """Read one bounded stream page, optionally filtered; cursor includes skipped rows."""
-    key = channel_key(channel)
-    validate_cursor(cursor)
-    if conversation_id is not None:
-        validate_conversation(conversation_id)
-    if not 0 <= timeout <= MAX_READ_TIMEOUT or not 1 <= limit <= MAX_READ_LIMIT:
-        raise ValueError(f'timeout must be 0..{MAX_READ_TIMEOUT}; limit must be 1..{MAX_READ_LIMIT}')
-    await lifecycle(key)
-    rows = await redis.xread({key: cursor}, count=limit, block=timeout * 1000 if timeout else None)
-    cutoff = retention_cutoff()
-    messages = []
-    for _, entries in rows:
-        for message_id, fields in entries:
-            cursor = message_id
-            if int(message_id.split('-')[0]) < cutoff:
-                continue
-            message = {**fields, 'session_id': fields.get('session_id'), 'agent_id': fields.get('agent_id'),
-                       'conversation_id': fields.get('conversation_id'), 'to': fields.get('to'),
-                       'id': message_id, 'cursor': message_id, 'reply_to': fields.get('reply_to')}
-            if conversation_id is None or message['conversation_id'] == conversation_id:
-                messages.append(message)
+def message_page(rows, cursor, conversation_id, cutoff):
+    entries = [entry for _, stream in rows for entry in stream]
+    if entries:
+        cursor = entries[-1][0]
+    messages = [message_record(message_id, fields) for message_id, fields in entries
+                if int(message_id.split('-')[0]) >= cutoff
+                and (conversation_id is None or fields.get('conversation_id') == conversation_id)]
     return {'messages': messages, 'cursor': cursor}
+
+
+def message_record(message_id, fields):
+    return {**fields, 'session_id': fields.get('session_id'), 'agent_id': fields.get('agent_id'),
+            'conversation_id': fields.get('conversation_id'), 'to': fields.get('to'),
+            'id': message_id, 'cursor': message_id, 'reply_to': fields.get('reply_to')}

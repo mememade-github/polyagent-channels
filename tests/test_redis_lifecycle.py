@@ -5,10 +5,12 @@ import subprocess
 import sys
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 
 import pytest
 from redis import Redis
+from redis.asyncio import Redis as AsyncRedis
 from redis.exceptions import ResponseError
 
 from polyagent_channels import persistence
@@ -42,21 +44,17 @@ def database():
     connection.close()
 
 
-def test_session_topics_round_trip(database, monkeypatch):
-    from redis.asyncio import Redis as AsyncRedis
-
+def test_session_topics_round_trip(database):
     connection, _, _, owned = database
     session_id = 'rooms-test-' + uuid.uuid4().hex
     owned.add('channels:session:' + session_id)
     owned.add('channels:remembered:' + session_id)
 
     async def announce():
-        storage = AsyncRedis.from_url(os.environ['REDIS_TEST_URL'], decode_responses=True)
-        monkeypatch.setattr(persistence, 'redis', storage)
-        first = await persistence.lease_session(session_id, 'waiting', 90, topics=['general/main', 'review/design'])
-        renewed = await persistence.lease_session(session_id, 'active', 90)
-        listed = await persistence.list_sessions()
-        await storage.aclose()
+        async with AsyncRedis.from_url(os.environ['REDIS_TEST_URL'], decode_responses=True) as storage:
+            first = await persistence.lease_session(storage, session_id, 'waiting', 90, topics=['general/main', 'review/design'])
+            renewed = await persistence.lease_session(storage, session_id, 'active', 90)
+            listed = await persistence.list_sessions(storage)
         return first['topics'], renewed['topics'], listed['sessions'][0]['topics']
 
     result = asyncio.run(announce())
@@ -64,10 +62,8 @@ def test_session_topics_round_trip(database, monkeypatch):
         (['general/main', 'review/design'],) * 3, '["general/main", "review/design"]')
 
 
-def test_concurrent_announcements_list_live_and_away_sessions(database, monkeypatch):
+def test_concurrent_announcements_list_live_and_away_sessions(database):
     """Sessions announcing at once: short leases lapse into away rows, long ones stay live, and a newer namesake wins."""
-    from redis.asyncio import Redis as AsyncRedis
-
     connection, _, _, owned = database
     prefix = 'away-test-' + uuid.uuid4().hex
     lapsing = [f'{prefix}-lapsing-{number}' for number in range(40)]
@@ -75,16 +71,14 @@ def test_concurrent_announcements_list_live_and_away_sessions(database, monkeypa
     owned.update(key + session_id for key in ('channels:session:', 'channels:remembered:') for session_id in lapsing + live)
 
     async def announce_and_list():
-        storage = AsyncRedis.from_url(os.environ['REDIS_TEST_URL'], decode_responses=True)
-        monkeypatch.setattr(persistence, 'redis', storage)
-        await asyncio.gather(*(persistence.lease_session(session_id, 'active', 1, name=session_id, topics=['general/main'])
-                               for session_id in lapsing),
-                             *(persistence.lease_session(session_id, 'waiting', 90, name=session_id) for session_id in live))
-        await asyncio.sleep(1.5)
-        # The newest announcement under a lapsed name hides the lapsed session.
-        await asyncio.gather(*(persistence.lease_session(session_id, 'closed', 1, name=lapsing[0]) for session_id in live[:1]))
-        listed = await persistence.list_sessions()
-        await storage.aclose()
+        async with AsyncRedis.from_url(os.environ['REDIS_TEST_URL'], decode_responses=True) as storage:
+            await asyncio.gather(*(persistence.lease_session(storage, session_id, 'active', 1, name=session_id, topics=['general/main'])
+                                   for session_id in lapsing),
+                                 *(persistence.lease_session(storage, session_id, 'waiting', 90, name=session_id) for session_id in live))
+            await asyncio.sleep(1.5)
+            # The newest announcement under a lapsed name hides the lapsed session.
+            await asyncio.gather(*(persistence.lease_session(storage, session_id, 'closed', 1, name=lapsing[0]) for session_id in live[:1]))
+            listed = await persistence.list_sessions(storage)
         return listed['sessions']
 
     sessions = asyncio.run(announce_and_list())
@@ -175,6 +169,7 @@ def test_separate_process_publishers_share_atomic_budget(database):
     code = '''
 import os, sys
 from redis import Redis
+from redis.asyncio import Redis as AsyncRedis
 from redis.exceptions import ResponseError
 from polyagent_channels.persistence import LIFECYCLE, STORAGE_KEYS
 r = Redis.from_url(os.environ['REDIS_TEST_URL'], decode_responses=True)
@@ -194,33 +189,33 @@ r.close()
         assert assert_accounting(connection) == 100
 
 
-def test_evicted_cursors_filtered_catchup_and_authenticated_payload(database, monkeypatch):
+@asynccontextmanager
+async def message_history(byte_limit):
+    async with AsyncRedis.from_url(os.environ['REDIS_TEST_URL'], decode_responses=True) as client:
+        yield persistence.MessageHistory(persistence.Storage(client, 0, byte_limit))
+
+
+def test_evicted_cursors_filtered_catchup_and_authenticated_payload(database):
     connection, key, run, _ = database
     channel = key('read')
     connection.xadd(channel, {'text': 'legacy'}, id='1-0')
     run(1000, cutoff=2)
-    monkeypatch.setattr(persistence, 'RETENTION_DAYS', 0)
-    monkeypatch.setattr(persistence, 'MAX_STORAGE_BYTES', 1000)
 
     async def scenario():
-        client = persistence.Redis.from_url(os.environ['REDIS_TEST_URL'], decode_responses=True)
-        monkeypatch.setattr(persistence, 'redis', client)
-        try:
+        async with message_history(1000) as history:
             name = channel.removeprefix('channel:')
-            first = await persistence.publish(name, 'one', 'synthetic-session', conversation_id='other')
-            second = await persistence.publish(name, 'two', 'synthetic-session', conversation_id='main')
+            first = await history.publish(name, 'one', 'synthetic-session', conversation_id='other')
+            second = await history.publish(name, 'two', 'synthetic-session', conversation_id='main')
             assert second['session_id'] == 'synthetic-session' and second['sender'] == 'synthetic-session'
-            batch = await persistence.receive(name, '1-0', limit=1, conversation_id='main')
+            batch = await history.receive(name, '1-0', limit=1, conversation_id='main')
             assert batch == {'messages': [], 'cursor': first['id']}
-            batch = await persistence.receive(name, batch['cursor'], conversation_id='main')
+            batch = await history.receive(name, batch['cursor'], conversation_id='main')
             assert [row['id'] for row in batch['messages']] == [second['id']]
             # Subscription uses the same exclusive-cursor receive operation.
-            pending = asyncio.create_task(persistence.receive(name, second['id'], timeout=2))
+            pending = asyncio.create_task(history.receive(name, second['id'], timeout=2))
             await asyncio.sleep(0.05)
-            third = await persistence.publish(name, 'three', 'synthetic-session', reply_to=second['id'])
+            third = await history.publish(name, 'three', 'synthetic-session', reply_to=second['id'])
             assert [row['id'] for row in (await pending)['messages']] == [third['id']]
-        finally:
-            await client.aclose()
     asyncio.run(scenario())
     assert_accounting(connection)
 
@@ -249,7 +244,7 @@ def test_unsupported_version_fails_before_mutation(database, version, fields):
     assert {name: connection.dump(name) for name in owned} == before
 
 
-def test_metadata_bootstrap_and_rebuild_preserve_history_and_cursors(database, monkeypatch):
+def test_metadata_bootstrap_and_rebuild_preserve_history_and_cursors(database):
     connection, key, run, owned = database
     channel = key('preserved-history')
     credential = 'agent:credential:' + uuid.uuid4().hex
@@ -260,39 +255,33 @@ def test_metadata_bootstrap_and_rebuild_preserve_history_and_cursors(database, m
             ('3-0', {'text': 'current', 'session_id': 'native:session', 'conversation_id': 'main'})]
     for message_id, fields in rows:
         connection.xadd(channel, fields, id=message_id)
-    monkeypatch.setattr(persistence, 'RETENTION_DAYS', 0)
-    monkeypatch.setattr(persistence, 'MAX_STORAGE_BYTES', 1000)
 
     async def scenario():
-        client = persistence.Redis.from_url(os.environ['REDIS_TEST_URL'], decode_responses=True)
-        monkeypatch.setattr(persistence, 'redis', client)
-        try:
+        async with message_history(1000) as history:
             name = channel.removeprefix('channel:')
             for _ in range(2):
-                batch = await persistence.receive(name)
+                batch = await history.receive(name)
                 assert [row['id'] for row in batch['messages']] == ['1-0', '2-0', '3-0']
                 assert [(row['agent_id'], row['session_id'], row['conversation_id'])
                         for row in batch['messages']] == [
                             (None, None, None), ('legacy-identity', None, 'main'),
                             (None, 'native:session', 'main')]
-                filtered = await persistence.receive(name, '1-0', conversation_id='main')
+                filtered = await history.receive(name, '1-0', conversation_id='main')
                 assert ([row['id'] for row in filtered['messages']], filtered['cursor']) == (['2-0', '3-0'], '3-0')
                 with pytest.raises(ValueError, match='same channel and conversation'):
-                    await persistence.publish(name, 'reply', 'native:session', reply_to='1-0')
+                    await history.publish(name, 'reply', 'native:session', reply_to='1-0')
                 assert connection.xrange(channel) == rows
                 assert connection.hgetall(credential) == {'agent_id': 'legacy-identity'}
                 assert connection.get('channels:version') == '2'
                 assert_accounting(connection)
             connection.delete('channels:version', 'channels:heads', 'channels:bytes')
-            resumed = await persistence.receive(name, '2-0')
+            resumed = await history.receive(name, '2-0')
             assert ([row['id'] for row in resumed['messages']], resumed['cursor']) == (['3-0'], '3-0')
             assert connection.xrange(channel) == rows
             assert connection.hgetall(credential) == {'agent_id': 'legacy-identity'}
             assert connection.get('channels:version') == '2'
             assert connection.xinfo_stream('channels:clock')['last-generated-id'] == '3-0'
             assert_accounting(connection)
-        finally:
-            await client.aclose()
     asyncio.run(scenario())
 
 
@@ -371,12 +360,12 @@ def test_clock_exhaustion_and_wrong_type_precede_migration_deletion(database):
 
 
 @pytest.mark.parametrize('fields', [None, {'text': 'retained', 'conversation_id': 'main'}], ids=['empty', 'retained'])
-def test_unchanged_reads_execute_no_set_or_del(database, monkeypatch, fields):
+def test_unchanged_reads_execute_no_set_or_del(database, fields):
     connection, key, run, _ = database
     channel = key('unchanged')
     run(1000, key=channel, fields=fields)
     before = write_command_counts(connection)
-    pages = asyncio.run(read_unchanged_pages(monkeypatch, channel))
+    pages = asyncio.run(read_unchanged_pages(channel))
     after = write_command_counts(connection)
     assert (after, [len(page['messages']) for page in pages]) == (before, [int(fields is not None)] * 100)
 
@@ -386,12 +375,9 @@ def write_command_counts(connection):
     return tuple(statistics.get('cmdstat_' + command, {}).get('calls', 0) for command in ('set', 'del'))
 
 
-async def read_unchanged_pages(monkeypatch, channel):
-    async with persistence.Redis.from_url(os.environ['REDIS_TEST_URL'], decode_responses=True) as storage:
-        monkeypatch.setattr(persistence, 'redis', storage)
-        monkeypatch.setattr(persistence, 'RETENTION_DAYS', 0)
-        monkeypatch.setattr(persistence, 'MAX_STORAGE_BYTES', 1000)
-        return [await persistence.receive(channel.removeprefix('channel:')) for _ in range(100)]
+async def read_unchanged_pages(channel):
+    async with message_history(1000) as history:
+        return [await history.receive(channel.removeprefix('channel:')) for _ in range(100)]
 
 
 def test_stored_zero_is_removed_but_absent_usage_stays_absent(database):
@@ -415,11 +401,11 @@ def test_rebuild_restores_usage_even_when_previous_value_was_correct(database):
     assert (before, connection.get('channels:bytes'), connection.get('channels:version')) == ('8', '8', '2')
 
 
-def test_concurrent_readers_and_publishers_preserve_delivery_and_accounting(database, monkeypatch):
+def test_concurrent_readers_and_publishers_preserve_delivery_and_accounting(database):
     connection, key, run, _ = database
     channels = [key(str(index)) for index in range(4)]
     run(10000)
-    pages, published = asyncio.run(read_while_publishing(monkeypatch, channels))
+    pages, published = asyncio.run(read_while_publishing(channels))
     expected = sum(len(name.encode()) + len(value.encode())
                    for channel in channels for _, fields in connection.xrange(channel) for name, value in fields.items())
     assert ([page['messages'][0]['id'] for page in pages], connection.get('channels:bytes'),
@@ -427,37 +413,30 @@ def test_concurrent_readers_and_publishers_preserve_delivery_and_accounting(data
         [row['id'] for row in published for _ in range(3)], str(expected), len(channels))
 
 
-async def read_while_publishing(monkeypatch, channels):
-    async with persistence.Redis.from_url(os.environ['REDIS_TEST_URL'], decode_responses=True) as storage:
-        monkeypatch.setattr(persistence, 'redis', storage)
-        monkeypatch.setattr(persistence, 'RETENTION_DAYS', 0)
-        monkeypatch.setattr(persistence, 'MAX_STORAGE_BYTES', 10000)
-        readers = [asyncio.create_task(persistence.receive(channel.removeprefix('channel:'), timeout=2))
+async def read_while_publishing(channels):
+    async with message_history(10000) as history:
+        readers = [asyncio.create_task(history.receive(channel.removeprefix('channel:'), timeout=2))
                    for channel in channels for _ in range(3)]
         await asyncio.sleep(0.05)
-        published = await asyncio.gather(*[persistence.publish(channel.removeprefix('channel:'), 'concurrent', 'publisher')
+        published = await asyncio.gather(*[history.publish(channel.removeprefix('channel:'), 'concurrent', 'publisher')
                                            for channel in channels])
         return await asyncio.gather(*readers), published
 
 
-def test_renew_after_lease_expiry_restores_retained_fields_in_live_and_away_lists(database, monkeypatch):
-    from redis.asyncio import Redis as AsyncRedis
-
+def test_renew_after_lease_expiry_restores_retained_fields_in_live_and_away_lists(database):
     connection, _, _, owned = database
     session_id = 'renew-test-' + uuid.uuid4().hex
     owned.update(('channels:session:' + session_id, 'channels:remembered:' + session_id))
 
     async def exercise():
-        storage = AsyncRedis.from_url(os.environ['REDIS_TEST_URL'], decode_responses=True)
-        monkeypatch.setattr(persistence, 'redis', storage)
-        await persistence.lease_session(session_id, 'waiting', 1, client='codex', name='peer-name',
-                                        topics=['general/main', 'work/main'])
-        await asyncio.sleep(1.2)
-        renewed = await persistence.lease_session(session_id, 'waiting', 1)
-        live = await persistence.list_sessions()
-        await asyncio.sleep(1.2)
-        away = await persistence.list_sessions()
-        await storage.aclose()
+        async with AsyncRedis.from_url(os.environ['REDIS_TEST_URL'], decode_responses=True) as storage:
+            await persistence.lease_session(storage, session_id, 'waiting', 1, client='codex', name='peer-name',
+                                            topics=['general/main', 'work/main'])
+            await asyncio.sleep(1.2)
+            renewed = await persistence.lease_session(storage, session_id, 'waiting', 1)
+            live = await persistence.list_sessions(storage)
+            await asyncio.sleep(1.2)
+            away = await persistence.list_sessions(storage)
         return renewed, live['sessions'], away['sessions']
 
     renewed, live, away = asyncio.run(exercise())
@@ -469,45 +448,37 @@ def test_renew_after_lease_expiry_restores_retained_fields_in_live_and_away_list
         ('codex', 'peer-name', ['general/main', 'work/main'], 'away'))
 
 
-def test_renew_with_empty_topics_clears_topics_in_live_and_away_lists(database, monkeypatch):
-    from redis.asyncio import Redis as AsyncRedis
-
+def test_renew_with_empty_topics_clears_topics_in_live_and_away_lists(database):
     _, _, _, owned = database
     session_id = 'clear-topics-' + uuid.uuid4().hex
     owned.update(('channels:session:' + session_id, 'channels:remembered:' + session_id))
 
     async def exercise():
-        storage = AsyncRedis.from_url(os.environ['REDIS_TEST_URL'], decode_responses=True)
-        monkeypatch.setattr(persistence, 'redis', storage)
-        await persistence.lease_session(session_id, 'waiting', 1, client='codex', name='peer-name',
-                                        topics=['general/main'])
-        renewed = await persistence.lease_session(session_id, 'waiting', 1, topics=[])
-        live = await persistence.list_sessions()
-        await asyncio.sleep(1.2)
-        away = await persistence.list_sessions()
-        await storage.aclose()
+        async with AsyncRedis.from_url(os.environ['REDIS_TEST_URL'], decode_responses=True) as storage:
+            await persistence.lease_session(storage, session_id, 'waiting', 1, client='codex', name='peer-name',
+                                            topics=['general/main'])
+            renewed = await persistence.lease_session(storage, session_id, 'waiting', 1, topics=[])
+            live = await persistence.list_sessions(storage)
+            await asyncio.sleep(1.2)
+            away = await persistence.list_sessions(storage)
         return renewed['topics'], live['sessions'][0]['topics'], away['sessions'][0]['topics']
 
     assert asyncio.run(exercise()) == ([], [], [])
 
 
-def test_concurrent_leases_serialize_optional_fields_without_diverging(database, monkeypatch):
-    from redis.asyncio import Redis as AsyncRedis
-
+def test_concurrent_leases_serialize_optional_fields_without_diverging(database):
     connection, _, _, owned = database
     session_id = 'concurrent-lease-' + uuid.uuid4().hex
     owned.update(('channels:session:' + session_id, 'channels:remembered:' + session_id))
 
     async def exercise():
-        storage = AsyncRedis.from_url(os.environ['REDIS_TEST_URL'], decode_responses=True)
-        monkeypatch.setattr(persistence, 'redis', storage)
-        await asyncio.gather(
-            persistence.lease_session(session_id, 'waiting', 90, client='codex'),
-            persistence.lease_session(session_id, 'waiting', 90, name='peer-name'),
-            persistence.lease_session(session_id, 'waiting', 90, topics=['work/main']),
-        )
-        listed = await persistence.list_sessions()
-        await storage.aclose()
+        async with AsyncRedis.from_url(os.environ['REDIS_TEST_URL'], decode_responses=True) as storage:
+            await asyncio.gather(
+                persistence.lease_session(storage, session_id, 'waiting', 90, client='codex'),
+                persistence.lease_session(storage, session_id, 'waiting', 90, name='peer-name'),
+                persistence.lease_session(storage, session_id, 'waiting', 90, topics=['work/main']),
+            )
+            listed = await persistence.list_sessions(storage)
         return listed['sessions'][0]
 
     listed = asyncio.run(exercise())

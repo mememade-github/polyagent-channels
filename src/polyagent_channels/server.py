@@ -30,23 +30,21 @@ from polyagent_channels.persistence import (
     REMEMBERED_SESSION_DAYS,
     MAX_SESSION_TTL,
     MAX_CLIENT_LABEL_BYTES,
+    MessageHistory,
     StorageStateError,
     lifecycle,
     channel_key,
     channel_cursor,
-    close_storage,
     configure_storage,
     lease_session,
     list_sessions,
-    ping_storage,
-    publish,
-    receive,
     storage_address,
     sweep_history,
     validate_cursor,
 )
 
 MAX_BODY = MAX_TEXT + 65536
+SUBSCRIPTION_SECONDS = 30
 CLIENT_DATA_REFUSED = 'Subscribers send no data'
 ADDRESS_REFUSED = 'The address this request reports, its origin with X-Forwarded-Prefix as the path, is refused. Form: ' + SERVICE_URL_FORM
 logger = logging.getLogger(__name__)
@@ -167,11 +165,14 @@ def storage_masked_tool(operation):
     return tool
 
 
-mcp = FastMCP('Polyagent Channels', stateless_http=True, json_response=True,
-              transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
-mcp.tool()(storage_masked_tool(publish))
-mcp.tool()(storage_masked_tool(receive))
-mcp_app = mcp.streamable_http_app()
+def channel_tools(history):
+    mcp = FastMCP('Polyagent Channels', stateless_http=True, json_response=True,
+                  transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
+    mcp.tool()(storage_masked_tool(history.publish))
+    mcp.tool()(storage_masked_tool(history.receive))
+    return mcp
+
+
 NESTING_ERROR = {'jsonrpc': '2.0', 'id': 'server-error',
                  'error': {'code': -32700, 'message': 'Parse error: JSON nesting is too deep'}}
 
@@ -218,28 +219,31 @@ class JsonNestingGuard:
         return await self.application(scope, replayed(messages, receive), send)
 
 
-async def initialize_storage():
+async def initialize_storage(storage):
     try:
-        await lifecycle()
+        await lifecycle(storage)
     except StorageStateError:
         raise
     except RedisError as exc:
-        raise RuntimeError(f'Storage initialization failed: {type(exc).__name__} at {storage_address()}') from None
+        target = storage_address(storage.redis)
+        raise RuntimeError(f'Storage initialization failed: {type(exc).__name__} at {target}') from None
 
 
 @contextlib.asynccontextmanager
-async def lifespan(app):
+async def lifespan(storage, manager, app):
     try:
         # Before the task groups, so startup failures propagate without an exception group.
-        await initialize_storage()
-        async with mcp.session_manager.run(), anyio.create_task_group() as tasks:
-            tasks.start_soon(sweep_history)
+        await initialize_storage(storage)
+        async with manager.run(), anyio.create_task_group() as tasks:
+            tasks.start_soon(sweep_history, storage)
             try:
                 yield
             finally:
                 tasks.cancel_scope.cancel()
     finally:
-        await close_storage()
+        with anyio.CancelScope(shield=True):
+            redis = storage.redis
+            await redis.aclose()
 
 
 async def help_page(request):
@@ -262,23 +266,21 @@ async def reference_page(request):
     return PlainTextResponse(HELP)
 
 
-async def health(request):
+async def health(redis, request):
     try:
-        await ping_storage()
+        await redis.ping()
         return JSONResponse({'status': 'ready'})
     except RedisError:
         return JSONResponse({'error': 'Redis unavailable'}, status_code=503)
 
 
-async def messages(request):
+async def messages(history, request):
+    return await json_result(channel_request(history, request))
+
+
+async def json_result(result):
     try:
-        if request.method == 'POST':
-            return JSONResponse(await publish(request.path_params['channel'], **await read_message(request)))
-        query_parameters = request.query_params
-        return JSONResponse(await receive(request.path_params['channel'], query_parameters.get('cursor', READ_CURSOR),
-                                          int(query_parameters.get('timeout', READ_TIMEOUT)),
-                                          int(query_parameters.get('limit', MAX_READ_LIMIT)),
-                                          query_parameters.get('conversation_id')))
+        return JSONResponse(await result)
     except RequestTooLarge:
         return JSONResponse({'error': ERRORS[413]}, status_code=413)
     except (ValueError, TypeError, UnicodeError) as exc:
@@ -287,34 +289,41 @@ async def messages(request):
         return JSONResponse({'error': report_storage_failure(exc)}, status_code=503)
 
 
-async def cursor(request):
+async def channel_request(history, request):
+    channel = request.path_params['channel']
+    if request.method == 'POST':
+        return await history.publish(channel, **await read_message(request))
+    query = request.query_params
+    return await history.receive(channel, query.get('cursor', READ_CURSOR),
+                                 int(query.get('timeout', READ_TIMEOUT)),
+                                 int(query.get('limit', MAX_READ_LIMIT)), query.get('conversation_id'))
+
+
+async def cursor(redis, request):
     try:
-        return JSONResponse(await channel_cursor(request.path_params['channel']))
+        return JSONResponse(await channel_cursor(redis, request.path_params['channel']))
     except ValueError as exc:
         return JSONResponse({'error': str(exc)}, status_code=400)
     except RedisError as exc:
         return JSONResponse({'error': report_storage_failure(exc)}, status_code=503)
 
 
-async def sessions(request):
-    try:
-        if request.method == 'POST':
-            return JSONResponse(await lease_session(**await read_session(request)))
-        return JSONResponse(await list_sessions())
-    except RequestTooLarge:
-        return JSONResponse({'error': ERRORS[413]}, status_code=413)
-    except (ValueError, TypeError, UnicodeError) as exc:
-        return JSONResponse({'error': str(exc)}, status_code=400)
-    except RedisError as exc:
-        return JSONResponse({'error': report_storage_failure(exc)}, status_code=503)
+async def session_request(redis, request):
+    if request.method == 'POST':
+        return await lease_session(redis, **await read_session(request))
+    return await list_sessions(redis)
 
 
-async def subscribe(websocket):
+async def sessions(redis, request):
+    return await json_result(session_request(redis, request))
+
+
+async def subscribe(history, websocket):
     await websocket.accept()
     async with anyio.create_task_group() as tasks:
         subscription = tasks.cancel_scope
         tasks.start_soon(end_on_client_frame, websocket, subscription)
-        await follow_channel(websocket)
+        await follow_channel(history, websocket)
         subscription.cancel()
     # Only a data frame leaves both sides open: a close from either side, or a failed send, has already ended it.
     if websocket.client_state == websocket.application_state == WebSocketState.CONNECTED:
@@ -327,25 +336,35 @@ async def end_on_client_frame(websocket, subscription):
     subscription.cancel()
 
 
-async def follow_channel(websocket):
+async def follow_channel(history, websocket):
     try:
-        channel = websocket.path_params['channel']
-        cursor = websocket.query_params.get('cursor', READ_CURSOR)
-        channel_key(channel)
-        validate_cursor(cursor)
-        while True:
-            batch = await receive(channel, cursor, 30, conversation_id=websocket.query_params.get('conversation_id'))
-            cursor = batch['cursor']
-            for message in batch['messages']:
-                await websocket.send_json(message)
-            if not batch['messages']:
-                await websocket.send_json({'type': 'heartbeat', 'cursor': cursor})
+        await stream_messages(history, websocket)
     except WebSocketDisconnect:
         pass
     except RedisError as exc:
         await end_subscription(websocket, report_storage_failure(exc), 1011)
     except ValueError as exc:
         await end_subscription(websocket, str(exc), 1008)
+
+
+async def stream_messages(history, websocket):
+    channel = websocket.path_params['channel']
+    query = websocket.query_params
+    cursor = query.get('cursor', READ_CURSOR)
+    channel_key(channel)
+    validate_cursor(cursor)
+    conversation = query.get('conversation_id')
+    while True:
+        batch = await history.receive(channel, cursor, SUBSCRIPTION_SECONDS, conversation_id=conversation)
+        cursor = batch['cursor']
+        await send_batch(websocket, batch)
+
+
+async def send_batch(websocket, batch):
+    for message in batch['messages']:
+        await websocket.send_json(message)
+    if not batch['messages']:
+        await websocket.send_json({'type': 'heartbeat', 'cursor': batch['cursor']})
 
 
 async def end_subscription(websocket, error, code):
@@ -355,17 +374,29 @@ async def end_subscription(websocket, error, code):
         await websocket.close(code=code)
 
 
-
-
-inner = Starlette(routes=[Route('/status', health),
-    Route('/harness', download), Route('/harness.sha256', download), Route('/help', help_page), Route('/health', health),
-    Route('/help/reference', reference_page),
-    Route('/channels/{channel}/messages', messages, methods=['GET', 'POST']),
-    Route('/channels/{channel}/cursor', cursor), Route('/sessions', sessions, methods=['GET', 'POST']),
-    WebSocketRoute('/channels/{channel}/subscribe', subscribe), Mount('/', app=JsonNestingGuard(mcp_app))], lifespan=lifespan)
+def service(storage):
+    history = MessageHistory(storage)
+    mcp = channel_tools(history)
+    application = mcp.streamable_http_app()
+    redis = storage.redis
+    readiness = functools.partial(health, redis)
+    routes = [
+        Route('/status', readiness, name='health'),
+        Route('/harness', download),
+        Route('/harness.sha256', download),
+        Route('/help', help_page),
+        Route('/health', readiness, name='health'),
+        Route('/help/reference', reference_page),
+        Route('/channels/{channel}/messages', functools.partial(messages, history), name='messages', methods=['GET', 'POST']),
+        Route('/channels/{channel}/cursor', functools.partial(cursor, redis), name='cursor'),
+        Route('/sessions', functools.partial(sessions, redis), name='sessions', methods=['GET', 'POST']),
+        WebSocketRoute('/channels/{channel}/subscribe', functools.partial(subscribe, history), name='subscribe'),
+        Mount('/', app=JsonNestingGuard(application)),
+    ]
+    lifetime = functools.partial(lifespan, storage, mcp.session_manager)
+    return Starlette(routes=routes, lifespan=lifetime)
 
 
 def create_app():
-    """Build the service when it starts: importing this module reads no settings and creates no key or client."""
-    configure_storage()
-    return CredentialAuth(inner, load_key(), MAX_BODY)
+    """Build one independent service. Import reads no settings and creates no key or client."""
+    return CredentialAuth(service(configure_storage()), load_key(), MAX_BODY)
