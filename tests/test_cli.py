@@ -4141,6 +4141,46 @@ def test_publication_cannot_evict_conflicting_pending_lists(connection_client):
     assert 'Do not resend' in sent['position_warning']
 
 
+@pytest.fixture
+def conflicting_topic_files(connection_client):
+    session = connection_client
+    path = expired_questions(session)
+    for number in range(identity.MAX_SESSION_TOPICS - 2):
+        session.invoke('connect', f'room-{number}')
+    state = exchange.read_state(path)
+    exchange.write_state(path.parent / 'exchange.json', state)
+    exchange.write_state(path, {**state, 'cursor': state['delivered'], 'pending': []})
+    return path
+
+
+def test_reply_preserves_both_claims_until_the_topic_owner_is_unique(connection_client, conflicting_topic_files):
+    session = connection_client
+    path = conflicting_topic_files
+    before = session_files(path.parent)
+
+    sent = session.invoke('publish', '--text', 'answer', '--reply-to', '2-0')
+    assert sent['id'] == sent['history']['cursor'] == '4-0'
+    assert sent['confirmation_error'] == 'ExchangeMismatch'
+    assert 'Do not resend' in sent['confirmation_warning']
+    assert session_files(path.parent) == before
+
+    path.unlink()
+    session.invoke('ack', '--message-id', sent['reply_to'])
+    repaired = exchange.read_state(path.parent / 'exchange.json')
+    assert repaired['pending'] == ['3-0']
+    assert repaired['cursor'] == '1-0'
+
+
+def test_publication_cannot_reclaim_a_topic_with_two_owners(connection_client, conflicting_topic_files):
+    path = conflicting_topic_files
+    before = session_files(path.parent)
+    sent = connection_client.invoke('publish', 'overflow', '--text', 'question')
+    assert session_files(path.parent) == before
+    assert sent['id'] == sent['history']['cursor'] == '4-0'
+    assert sent['position_error'] == 'ExchangeMismatch'
+    assert 'Do not resend' in sent['position_warning']
+
+
 def test_publication_at_capacity_returns_a_recovery_cursor_without_displacing_work(connection_client):
     session = connection_client
     fill_topics(session, count=identity.MAX_SESSION_TOPICS)

@@ -250,8 +250,12 @@ def read_report(report):
     return report.read()
 
 
+def topic_key(target):
+    return target['channel'], target['conversation_id']
+
+
 def topic_name(target):
-    label = identity.topic_label(target['channel'], target['conversation_id'])
+    label = identity.topic_label(*topic_key(target))
     return 'topic-' + hashlib.sha256(label.encode('ascii')).hexdigest() + '.json'
 
 
@@ -260,15 +264,20 @@ def list_states(directory, session_id):
 
 
 def read_states(directory, session_id):
-    """Read each listed topic once; a file removed meanwhile is already closed."""
+    """Each topic must have one owner across all file formats. A file removed meanwhile is already closed."""
     folder = session_directory(directory, session_id)
     if Path(directory).is_symlink() or folder.is_symlink():
         raise ExchangeMismatch()
-    paths = stored_topic_paths(folder)
-    states = [(path, state) for path in paths if (state := saved_state(path)) is not None]
-    if any(state['session_id'] != session_id for path, state in states):
-        raise ExchangeMismatch()
-    return states
+    owners = {}
+    for path in stored_topic_paths(folder):
+        state = saved_state(path)
+        if state is None:
+            continue
+        key = topic_key(state)
+        if state['session_id'] != session_id or key in owners:
+            raise ExchangeMismatch()
+        owners[key] = path, state
+    return list(owners.values())
 
 
 def stored_topic_paths(folder):
@@ -289,8 +298,8 @@ def owned_state(directory, session_id, target=None):
         if len(states) > 1:
             raise ValueError('session_topic_required')
         return next((path for path, state in states), None)
-    return next((path for path, state in states if all(state[field] == target[field]
-                 for field in ('channel', 'conversation_id'))), None)
+    key = topic_key(target)
+    return next((path for path, state in states if topic_key(state) == key), None)
 
 
 def upgrade_state(state):
@@ -621,7 +630,7 @@ def close_state(path, target):
 def require_closed(state, target):
     if state is None:
         return
-    if any(state[field] != target[field] for field in ('channel', 'conversation_id')):
+    if topic_key(state) != topic_key(target):
         raise ExchangeMismatch()
     if state['pending']:
         raise ValueError('session_pending_ack_required')
@@ -632,7 +641,7 @@ def close_unremembered_topic(path, labels):
     state = saved_state(path)
     if state is None or state['deadline'] <= time.time() or state['pending'] or labels is None:
         return
-    if identity.topic_label(state['channel'], state['conversation_id']) not in labels:
+    if identity.topic_label(*topic_key(state)) not in labels:
         path.unlink()
 
 
