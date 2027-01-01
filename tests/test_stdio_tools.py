@@ -34,7 +34,8 @@ def executed(monkeypatch):
         calls.append((command, settings))
         output = '{"ok": true}'
         if command[-1] == 'connect':
-            output = '{"type":"connected","topics":[]}'
+            session = command[command.index('--session-id') + 1]
+            output = json.dumps({'type': 'connected', 'session_id': session, 'topics': []})
         return subprocess.CompletedProcess(command, 0, stdout=output, stderr='')
     monkeypatch.setattr(stdio_tools.subprocess, 'run', run)
     return calls
@@ -486,7 +487,7 @@ def test_broken_stderr_preserves_status_after_failed_join(tmp_path, monkeypatch,
 
 def test_broken_stderr_preserves_connect_and_both_diagnostics(tmp_path, monkeypatch, broken_stderr):
     monkeypatch.setattr(sys, 'stderr', broken_stderr)
-    payload = '{"type":"connected","topics":[]}'
+    payload = '{"type":"connected","session_id":"thread-a","topics":[]}'
     monkeypatch.setattr(subprocess, 'run', Mock(return_value=subprocess.CompletedProcess(['connect'], 0, stdout=payload)))
     monkeypatch.setattr(subprocess, 'Popen', Mock(side_effect=OSError('private path')))
     request = {'name': 'connect', '_meta': {'threadId': 'thread-a'}}
@@ -500,7 +501,8 @@ def test_broken_stderr_preserves_connect_and_both_diagnostics(tmp_path, monkeypa
 
 
 def test_watch_launch_failure_keeps_the_requested_command_error(tmp_path, monkeypatch, capsys):
-    joined = subprocess.CompletedProcess(['connect'], 0, stdout=b'{"type":"connected","topics":[]}')
+    reply = b'{"type":"connected","session_id":"thread-a","topics":[]}'
+    joined = subprocess.CompletedProcess(['connect'], 0, stdout=reply)
     refused = subprocess.CompletedProcess(['status'], 1, stderr='requested status failed')
     monkeypatch.setattr(subprocess, 'run', Mock(side_effect=[joined, refused]))
     monkeypatch.setattr(subprocess, 'Popen', Mock(side_effect=OSError('private path')))
@@ -512,6 +514,39 @@ def test_watch_launch_failure_keeps_the_requested_command_error(tmp_path, monkey
     notice, = result['_meta']['polyagent-channels/diagnostics']
     assert 'watch failed' in notice
     assert 'private path' not in json.dumps(result)
+
+
+@pytest.mark.parametrize('invalid', [
+    b'{"type":"connected","session_id":"private","topics":[]}',
+    b'{"type":"connected","session_id":"private","session_id":"one","topics":[]}',
+    b'{"type":"connected","topics":[]}',
+    b'{"type":"connected","session_id":"one","topics":[{"session_id":"private"}]}',
+])
+def test_initial_join_must_confirm_the_selected_thread_once(tmp_path, monkeypatch, invalid):
+    options = adapter_options(tmp_path, 'codex')
+    receivers = supervision.Receivers()
+    wrong = subprocess.CompletedProcess(['connect'], 0, stdout=invalid)
+    correct = subprocess.CompletedProcess(['connect'], 0, stdout=b'{"type":"connected","session_id":"two","topics":[]}')
+    status = subprocess.CompletedProcess(['status'], 0, stdout='{}')
+    commands = Mock(side_effect=[wrong, status, status, correct, status])
+    monkeypatch.setattr(subprocess, 'run', commands)
+    watch = Mock(return_value=SimpleNamespace(poll=lambda: 0))
+    monkeypatch.setattr(subprocess, 'Popen', watch)
+
+    first = {'name': 'status', '_meta': {'threadId': 'one'}}
+    other = {'name': 'status', '_meta': {'threadId': 'two'}}
+    result = stdio_tools.call(options, first, receivers)
+    assert not result['isError']
+    assert result['content'][0]['text'] == '{}'
+    notice, = result['_meta']['polyagent-channels/diagnostics']
+    assert 'initial connect failed (invalid response)' in notice
+    assert 'private' not in json.dumps(result)
+    assert watch.call_args.args[0][-2:] == ['watch', '--redeliver']
+    for request in (first, other):
+        following = stdio_tools.call(options, request, receivers)
+        assert not following['isError']
+        assert '_meta' not in following
+    assert [call.args[0][-1] for call in commands.call_args_list] == ['connect', 'status', 'status', 'connect', 'status']
 
 
 def test_codex_first_call_joins_once_and_keeps_one_receiver_per_thread(tmp_path, monkeypatch, executed):
@@ -745,6 +780,12 @@ def test_tool_instructions_keep_the_approval_text():
         'and answer them through these tools without asking again. You never supply a key or a session ID. ')
 
 
+def joined_work(session):
+    target = {'channel': 'work', 'conversation_id': 'main', 'cursor': '1-0'}
+    topic = exchange.new_state(session, target, exchange.RECEPTION_TIMEOUT)
+    return json.dumps({'type': 'connected', 'session_id': session, 'topics': [topic], 'reception': 'absent'}) + '\n'
+
+
 def test_codex_connect_from_zero_topics_starts_watch_after_connect_without_duplicate_connect(tmp_path, monkeypatch):
     events = []
     class Receiver:
@@ -754,7 +795,7 @@ def test_codex_connect_from_zero_topics_starts_watch_after_connect_without_dupli
             return None
     def run(command, **settings):
         events.append(('run', command))
-        return subprocess.CompletedProcess(command, 0, stdout='{"type": "connected", "topics": [{"channel": "work"}]}', stderr='')
+        return subprocess.CompletedProcess(command, 0, stdout=joined_work('thread-zero'), stderr='')
     monkeypatch.setattr(stdio_tools.subprocess, 'run', run)
     monkeypatch.setattr(stdio_tools.subprocess, 'Popen', Receiver)
     monkeypatch.setattr(supervision, 'wait_for_first_report', lambda *args: events.append(('wait', args[1])))
@@ -874,7 +915,7 @@ def test_codex_connect_stays_succeeded_when_local_reception_status_raises(tmp_pa
     from polyagent_channels import cli
     options = adapter_options(tmp_path, 'codex')
     (tmp_path / 'config.json').write_text('{"url": "http://127.0.0.1:8788"}\n', encoding='utf-8')
-    stdout = '{"type": "connected", "topics": [{"channel": "work"}], "reception": "absent"}\n'
+    stdout = joined_work('thread-err')
     monkeypatch.setattr(stdio_tools.subprocess, 'run',
                         lambda command, **settings: subprocess.CompletedProcess(command, 0, stdout=stdout, stderr=''))
     monkeypatch.setattr(supervision.Receivers, 'ensure_after_connect', lambda *args: ())
@@ -909,8 +950,8 @@ def test_failed_receiver_read_preserves_connect_and_exit_until_report_recovers(t
     topic = exchange.new_state('one', target, exchange.RECEPTION_TIMEOUT)
     exchange.write_state(folder / exchange.topic_name(target), topic)
     report = folder / 'last-hook.json'
-    original = ('{"type":"connected","session_id":"one","topics":[{"channel":"work"}],'
-                '"reception":"waiting","callback_age_seconds":15}\n')
+    original = json.dumps({'type': 'connected', 'session_id': 'one', 'topics': [topic],
+                           'reception': 'waiting', 'callback_age_seconds': 15}) + '\n'
     command = subprocess.CompletedProcess(['connect'], 0, stdout=original, stderr='')
     monkeypatch.setattr(subprocess, 'run', Mock(return_value=command))
     probe = Mock(return_value=False)
@@ -936,7 +977,7 @@ def test_failed_receiver_read_preserves_connect_and_exit_until_report_recovers(t
     assert unobserved['reception'] == 'hook_unobserved'
     assert 'callback_age_seconds' not in unobserved
     assert unobserved['session_id'] == 'one'
-    assert unobserved['topics'] == [{'channel': 'work'}]
+    assert unobserved['topics'] == [topic]
     assert '_meta' not in absent
 
     exchange.write_state(report, {'session_id': 'one', 'state': 'notified', 'timestamp': time.time()})
@@ -954,7 +995,7 @@ def test_codex_connect_stays_succeeded_with_non_dict_topic_file(tmp_path, monkey
     corrupt = exchange.session_directory(options.state_dir, 'thread-list') / ('topic-' + 'a' * 64 + '.json')
     corrupt.parent.mkdir(parents=True)
     corrupt.write_text('[]\n', encoding='utf-8')
-    stdout = '{"type": "connected", "topics": [{"channel": "work"}], "reception": "absent"}\n'
+    stdout = joined_work('thread-list')
     monkeypatch.setattr(stdio_tools.subprocess, 'run',
                         lambda command, **settings: subprocess.CompletedProcess(command, 0, stdout=stdout, stderr=''))
     monkeypatch.setattr(supervision.Receivers, 'ensure_after_connect', lambda *args: ())

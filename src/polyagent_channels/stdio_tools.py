@@ -309,8 +309,8 @@ def connected_result(session_id, topics, reception):
 
 
 def refreshed_connect_output(options, session, completed, diagnostics):
-    payload = supervision.connected_payload(completed.stdout)
-    if payload is None or payload.get('session_id', session) != session:
+    payload = supervision.connected_payload(completed.stdout, session)
+    if payload is None:
         diagnostics.append('channels connect returned an invalid response. Check status before retrying.')
         return completed
     status = local_reception_status(options, session)

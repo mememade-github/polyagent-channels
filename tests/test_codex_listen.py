@@ -217,7 +217,8 @@ def adapter_process(tmp_path):
         'elif sys.argv[-1] == "codex-listen":\n'
         '    cli.main()\n'
         'elif sys.argv[-1] == "connect":\n'
-        '    print(json.dumps({"type": "connected", "topics": []}))\n'
+        '    session = sys.argv[sys.argv.index("--session-id") + 1]\n'
+        '    print(json.dumps({"type": "connected", "session_id": session, "topics": []}))\n'
         'elif sys.argv[-1] == "status":\n'
         '    print(json.dumps({"synthetic": True}))\n')
     with subprocess.Popen([sys.executable, str(archive), 'mcp'], stdin=subprocess.PIPE,

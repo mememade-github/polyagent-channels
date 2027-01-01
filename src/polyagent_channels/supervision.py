@@ -1,7 +1,6 @@
 """Start and supervise the Codex receiver for each client thread."""
 from collections import defaultdict
 from contextlib import ExitStack
-import json
 import stat
 import subprocess
 import time
@@ -24,7 +23,7 @@ class Receivers:
     def ensure(self, options, session, prefix):
         initial = None
         if session not in self._threads:
-            initial = join_topics(prefix)
+            initial = join_topics(prefix, session)
         return [initial, *self.ensure_after_connect(options, session, prefix)]
 
     def ensure_after_connect(self, options, session, prefix):
@@ -161,7 +160,7 @@ def exit_reason(code):
     return f'exit {code}'
 
 
-def join_topics(prefix):
+def join_topics(prefix, session):
     """Return only a sanitized startup notice, never the child's private output."""
     try:
         joined = subprocess.run([*prefix, 'connect'], stdin=subprocess.DEVNULL, capture_output=True,
@@ -170,20 +169,25 @@ def join_topics(prefix):
         return startup_failure('initial connect', type(error).__name__)
     if joined.returncode:
         return startup_failure('initial connect', exit_reason(joined.returncode))
-    if connected_payload(joined.stdout) is None:
+    if connected_payload(joined.stdout, session) is None:
         return startup_failure('initial connect', 'invalid response')
     return None
 
 
-def connected_payload(stdout):
-    """A successful connect returns a connected object even when its topics list is empty."""
+def connected_payload(stdout, session):
+    """The command and every joined topic must confirm the requested thread, even on an empty join."""
+    from polyagent_channels.native_settings import parse_document
+
     try:
-        payload = json.loads(stdout)
+        payload = parse_document(stdout)
     except (ValueError, TypeError, RecursionError):
         return None
-    if not isinstance(payload, dict) or payload.get('type') != 'connected':
+    if payload.get('type') != 'connected' or payload.get('session_id') != session:
         return None
-    if not isinstance(payload.get('topics'), list):
+    topics = payload.get('topics')
+    if not isinstance(topics, list):
+        return None
+    if any(not isinstance(topic, dict) or topic.get('session_id') != session for topic in topics):
         return None
     return payload
 
