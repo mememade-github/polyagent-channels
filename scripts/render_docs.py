@@ -205,7 +205,7 @@ def diagnostics():
              'cannot be used', html.escape(shared, quote=False)),
             ('receiver_stopped', 'The Antigravity conversation has joined topics and no running receiver',
              'Run the exact background command from `next_action` in this conversation'),
-            ('not_open', 'No topic is listening', not_open_action())]
+            ('not_open', 'No open topic in the requested scope', not_open_action())]
     rows.extend(callback_diagnostics())
     rows.append(('other_process',
                  'Another live Claude Code process announced this listening session later, or the recorded owner PID '

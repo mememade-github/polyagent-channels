@@ -4022,6 +4022,8 @@ def test_accepted_send_survives_persistent_state_failure(connection_client, monk
     assert sent['history'] == {'channel': 'work', 'conversation_id': 'main', 'cursor': sent['id']}
     assert sent['position_error'] == 'PermissionError'
     assert sent['reception_error'] == 'PermissionError'
+    assert 'Restore' in sent['next_action']
+    assert 'history' in sent['next_action']
     assert sent.get('confirmation_error') == ('PermissionError' if reply else None)
     assert 'private' not in json.dumps(sent)
 
@@ -4095,6 +4097,10 @@ def test_publication_at_capacity_returns_a_recovery_cursor_without_displacing_wo
     assert sent['position_error'] == 'session_topic_limit'
     assert sent['history'] == {'channel': 'overflow', 'conversation_id': 'main', 'cursor': sent['id']}
     assert 'Do not resend' in sent['position_warning']
+    assert 'receive' in sent['next_action']
+    assert 'history' in sent['next_action']
+    assert 'connect' not in sent['next_action']
+    assert not sent['reception_open']
     assert 'text' not in sent
     add_peer_rows(session, 'main', 'answer', 1)
     session.requests.clear()

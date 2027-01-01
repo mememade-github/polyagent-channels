@@ -1006,8 +1006,8 @@ def reception_with_binding(options, diagnostics):
     """Return (report, last callback, listening), all from one judgment. listening is the receiver state that connect
     and close announce, or None when a diagnostic decides the report or the recorded state no longer stands."""
     result = {'reception_open': False, 'callback_observation': 'hook_unobserved', 'reception': 'not_open',
-              'next_action': 'No topic is listening in this session. To listen here, run connect for the topic; '
-                             'a saved position is kept.',
+              'next_action': 'No active listener for this selection. If a slot is available, run connect for the topic. '
+                             'Rejoining keeps an existing position.',
               **diagnostics}
     binding = result.get('hook_binding')
     if binding and binding['status'] != 'installed':
@@ -2260,6 +2260,9 @@ def report_publication(options, row, recipients):
     confirmation = publication_confirmation(options, target)
     summary = {field: row.get(field) for field in ('id', 'session_id', 'channel', 'conversation_id', 'reply_to')}
     reception = publication_reception(options)
+    if position:
+        reception['next_action'] = ('Restore local access if needed. Use receive with the history fields to check '
+                                    'for retained replies before joining. Check status for receiver recovery.')
     print(terminal_json({**summary, **recipient_report(options, recipients), **reception, **position, **confirmation}))
 
 
@@ -2296,8 +2299,7 @@ def publication_position(options, target, message_id):
 
 def history_recovery(target, message_id, reason):
     return {'position_error': reason, 'history': {**target, 'cursor': message_id},
-            'position_warning': 'Message sent. Do not resend. No position saved. '
-                                'Use receive with the history fields to check for retained replies.'}
+            'position_warning': 'Message sent. Do not resend. No new position saved.'}
 
 
 def recipient_report(options, recipients):
