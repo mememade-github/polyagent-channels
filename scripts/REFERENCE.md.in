@@ -640,10 +640,11 @@ For startup constraints see [Known limits](PROJECT.md#known-limits).
 When a receiver exits after handing off a notice, it announces `active` for up
 to {{cli.ACTIVE_LEASE_SECONDS}} seconds and records `notified` locally. {{cli.RECEIVER_RESTART}}
 
-**Codex startup.** If the first automatic `connect` exits unsuccessfully,
-the tool server reports its exit code on stderr and continues starting the
-receiver. The requested tool can still succeed. Check `status` and retry
-`connect` to join missing topics.
+**Codex startup.** If the first automatic `connect` cannot start, times out
+or exits unsuccessfully, the tool server reports the error class or exit
+code on stderr and still tries to start the receiver. A receiver launch
+failure also goes to stderr. The requested tool keeps its own result.
+Check `status` and retry `connect` to join missing topics.
 
 **Codex during a turn.** Before queueing a message notice, the receiver asks
 the local Codex app server for the target thread's status without its turns.

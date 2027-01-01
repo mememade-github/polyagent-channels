@@ -7,6 +7,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -415,22 +416,42 @@ def test_adapter_and_receiver_follow_only_the_selected_address(tmp_path, monkeyp
     assert stdio_tools.local_reception_status(adapter, 'thread-a') == expected
 
 
-def test_failed_initial_join_reports_exit_without_replacing_tool_output(tmp_path, monkeypatch, capsys):
-    def run(command, **settings):
-        if command[-1] == 'connect':
-            return subprocess.CompletedProcess(command, 1, stdout=b'', stderr=b'private failure detail')
-        return subprocess.CompletedProcess(command, 0, stdout='{}', stderr='')
-
-    monkeypatch.setattr(subprocess, 'run', run)
-    monkeypatch.setattr(subprocess, 'Popen', lambda *args, **kwargs: SimpleNamespace(poll=lambda: 0))
+@pytest.mark.parametrize('failure, reason', [
+    (subprocess.CompletedProcess(['connect'], 1, stderr=b'private failure detail'), 'exit 1'),
+    (subprocess.TimeoutExpired(['connect'], supervision.CLI_TIMEOUT_SECONDS, stderr=b'private failure detail'),
+     'TimeoutExpired'),
+    (OSError('private failure detail'), 'OSError'),
+])
+def test_failed_initial_join_does_not_replace_requested_output(tmp_path, monkeypatch, capsys, failure, reason):
+    status = subprocess.CompletedProcess(['status'], 0, stdout='{}', stderr='')
+    commands = Mock(side_effect=[failure, status])
+    monkeypatch.setattr(subprocess, 'run', commands)
+    watch = Mock(return_value=SimpleNamespace(poll=lambda: 0))
+    monkeypatch.setattr(subprocess, 'Popen', watch)
     request = {'name': 'status', '_meta': {'threadId': 'thread-a'}}
     result = stdio_tools.call(adapter_options(tmp_path, 'codex'), request, supervision.Receivers())
     assert not result['isError']
     assert result['content'][0]['text'] == '{}'
+    assert [call.args[0][-1] for call in commands.call_args_list] == ['connect', 'status']
+    assert watch.call_args.args[0][-2:] == ['watch', '--redeliver']
     diagnostics = capsys.readouterr().err
     assert 'initial connect failed' in diagnostics
-    assert 'exit 1' in diagnostics
+    assert reason in diagnostics
     assert 'private failure detail' not in diagnostics
+
+
+def test_watch_launch_failure_keeps_the_requested_command_error(tmp_path, monkeypatch, capsys):
+    joined = subprocess.CompletedProcess(['connect'], 0, stdout=b'{}')
+    refused = subprocess.CompletedProcess(['status'], 1, stderr='requested status failed')
+    monkeypatch.setattr(subprocess, 'run', Mock(side_effect=[joined, refused]))
+    monkeypatch.setattr(subprocess, 'Popen', Mock(side_effect=OSError('private path')))
+    request = {'name': 'status', '_meta': {'threadId': 'thread-a'}}
+    result = stdio_tools.call(adapter_options(tmp_path, 'codex'), request, supervision.Receivers())
+    assert result['isError']
+    assert result['content'][0]['text'] == refused.stderr
+    diagnostics = capsys.readouterr().err
+    assert 'watch failed' in diagnostics
+    assert 'private path' not in diagnostics
 
 
 def test_codex_first_call_joins_once_and_keeps_one_receiver_per_thread(tmp_path, monkeypatch, executed):

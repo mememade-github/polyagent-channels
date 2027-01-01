@@ -24,6 +24,12 @@ class Receivers:
         self.ensure_after_connect(options, session, prefix)
 
     def ensure_after_connect(self, options, session, prefix):
+        try:
+            self.ensure_watch(options, session, prefix)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            report_startup_failure('watch', type(error).__name__)
+
+    def ensure_watch(self, options, session, prefix):
         entry = self.processes.get(session)
         if entry is None:
             self.start_watch(options, session, [*prefix, 'watch', '--redeliver'])
@@ -53,11 +59,11 @@ class Receivers:
         previous = report_stamp(report)
         discard = subprocess.DEVNULL
         process = subprocess.Popen(watch, stdin=discard, stdout=discard, stderr=discard)
+        # Retain ownership even if observing the first report is interrupted.
+        self.processes[session] = (process, previous)
         wait_for_first_report(options, session, previous, process)
-        recorded = REPORT_OBSERVED
-        if report is not None and not report_ready(report, previous, process):
-            recorded = previous
-        self.processes[session] = (process, recorded)
+        if report is None or report_ready(report, previous, process):
+            self.processes[session] = (process, REPORT_OBSERVED)
 
     def stop(self):
         for process, _ in self.processes.values():
@@ -66,11 +72,19 @@ class Receivers:
 
 def join_topics(prefix):
     """Keep startup diagnostics off the stdio protocol and out of the requested tool result."""
-    joined = subprocess.run([*prefix, 'connect'], stdin=subprocess.DEVNULL, capture_output=True,
-                            timeout=CLI_TIMEOUT_SECONDS)
+    try:
+        joined = subprocess.run([*prefix, 'connect'], stdin=subprocess.DEVNULL, capture_output=True,
+                                timeout=CLI_TIMEOUT_SECONDS)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        report_startup_failure('initial connect', type(error).__name__)
+        return
     if joined.returncode:
-        print(f'channels initial connect failed (exit {joined.returncode}). '
-              'Check status and run connect to retry joining topics.', file=sys.stderr)
+        report_startup_failure('initial connect', f'exit {joined.returncode}')
+
+
+def report_startup_failure(operation, reason):
+    print(f'channels {operation} failed ({reason}). '
+          'Check status and run connect to retry joining topics.', file=sys.stderr)
 
 
 def session_directory(options, session):
