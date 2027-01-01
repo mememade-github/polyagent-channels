@@ -30,7 +30,7 @@ from websockets.exceptions import InvalidHandshake, InvalidStatus
 
 from polyagent_channels import agy_config, codex_listen, exchange, identity, membership, notification
 from polyagent_channels.client_config import (CLIENT_PROCESS_VARIABLES, DEFAULT_SERVICE_URL, SESSION_RESTART, SESSION_VARIABLES,
-                                              ConfigError, ConfigMissing, apply_config,
+                                              ConfigError, ConfigMissing, apply_config, config_option,
                                               installation_root as config_root, read_config)
 from polyagent_channels.state_cleanup import is_finite_time
 from polyagent_channels.stdio_tools import (ACK_GUIDANCE, CLOSE_DESCRIPTION, CONFIRMATION_RULE, CONNECT_DESCRIPTION,
@@ -190,7 +190,7 @@ def command_parser():
     parser.add_argument('--client', choices=tuple(SESSION_VARIABLES), help='Use this client adapter and its native session ID environment variable')
     parser.add_argument('--session-id', help='Name the session; required in a plain terminal for connect, publish, open, close, wait, ack and receive without --cursor. With neither --session-id nor --client, a required session is selected from exactly one native session variable')
     parser.add_argument('--project', type=Path, default=Path.cwd(), help='Project whose native hook binding is inspected; a subdirectory uses its installed parent; default %(default)s')
-    parser.add_argument('--url', help='Service address; CHANNEL_URL or default ' + DEFAULT_SERVICE_URL)
+    parser.add_argument('--url', dest='url_override', metavar='URL', help='Service address; CHANNEL_URL or default ' + DEFAULT_SERVICE_URL)
     parser.add_argument('--key-file', default=os.getenv('CHANNEL_KEY_FILE'), help="Shared key; CHANNEL_KEY_FILE or the installation root's .env/channel.key")
     parser.add_argument('--state-dir', default=os.getenv('CHANNEL_STATE_DIR'), help="Session state; CHANNEL_STATE_DIR or the installation root's state directory")
     commands = parser.add_subparsers(dest='command', required=True)
@@ -2220,11 +2220,6 @@ def client_entry():
     if __name__ == '__main__' and __spec__ is not None:
         return ['-m', __spec__.name]
     return [sys.argv[0]]
-
-
-def config_option(options):
-    """The installation root comes from --config before --state-dir, so the child shares this status's root."""
-    return ['--config=' + path for path in (options.config,) if path]
 
 
 def session_rows(rows):

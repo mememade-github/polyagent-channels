@@ -101,8 +101,16 @@ def read_config(path):
     return service_url(data['url'])
 
 
+def config_option(options):
+    """Keep the same installation root in child processes, even for paths starting with a dash."""
+    if options.config:
+        return ['--config=' + options.config]
+    return []
+
+
 def apply_config(options):
     root = installation_root(options.config)
+    options.url = options.url_override
     # A long-lived receiver rereads address_file each cycle; an explicit --url leaves it None and keeps winning.
     options.address_file = None
     if options.config:

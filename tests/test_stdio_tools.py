@@ -383,6 +383,38 @@ def test_tool_after_removal_says_so_and_runs_nothing(tmp_path, monkeypatch, exec
     assert result['isError'] is True and 'removed' in result['content'][0]['text'] and executed == []
 
 
+@pytest.mark.parametrize('selection', [[], ['--url=https://selected.example']])
+def test_adapter_and_receiver_follow_only_the_selected_address(tmp_path, monkeypatch, executed, selection):
+    from polyagent_channels import cli
+    from polyagent_channels.client_config import apply_config
+
+    config = tmp_path / 'config.json'
+    config.write_text('{"url":"https://installed.example"}')
+    parser = cli.command_parser()
+    adapter = parser.parse_args(['--config', str(config), '--client', 'codex', *selection, 'mcp'])
+    apply_config(adapter)
+    config.write_text('{"url":"https://moved.example"}')
+    expected = 'https://selected.example' if selection else 'https://moved.example'
+
+    def start(command, **settings):
+        executed.append((command, settings))
+        return SimpleNamespace(poll=lambda: 0)
+
+    monkeypatch.setattr(subprocess, 'Popen', start)
+    request = {'name': 'status', '_meta': {'threadId': 'thread-a'}}
+    result = stdio_tools.call(adapter, request, supervision.Receivers())
+    assert not result['isError']
+    children = [parser.parse_args(command[2:]) for command, settings in executed]
+    assert [child.command for child in children] == ['connect', 'watch', 'status']
+    for child in children:
+        apply_config(child)
+        assert child.url == expected
+        assert child.address_file == (None if selection else str(config))
+
+    monkeypatch.setattr(cli, 'reception_status', lambda parsed: parsed.url)
+    assert stdio_tools.local_reception_status(adapter, 'thread-a') == expected
+
+
 def test_codex_first_call_joins_once_and_keeps_one_receiver_per_thread(tmp_path, monkeypatch, executed):
     started = []
     class Receiver:

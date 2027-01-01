@@ -739,7 +739,9 @@ CHANNELS=$ROOT/bin/channels
 
 Global options precede the command. An explicit `--url` takes precedence over
 the installed address, then `CHANNEL_URL`, then the default. A supplied config
-must still be valid. After `--`, a channel such as `--url` is a literal argument.
+must still be valid. The stdio adapter passes an explicit address to tool
+commands and receivers. With the option omitted they follow changes to the
+installed address. After `--`, a channel such as `--url` is a literal argument.
 For recovery with older clients, always pass `--url="$SERVICE"` before the command.
 
 ```text
