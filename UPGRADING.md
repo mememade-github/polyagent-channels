@@ -10,6 +10,17 @@ Choose the [update procedure](REFERENCE.md#updating-a-client) by the installed
 client version, even when skipping service releases. Check the relevant
 downgrade steps below before restoring an older client to a shared root.
 
+## 0.5.0
+
+[Rebuild the service container once on 0.5.0](REFERENCE.md#upgrade-and-rollback).
+When upgrading from 0.4.14 or earlier, also run the [rebuild check](#rebuild-check).
+
+[Update each client](REFERENCE.md#updating-a-client) in place from 0.4.9
+through 0.4.15, then restart it in a fresh session. For older clients,
+follow the replacement instructions in that section. The new client archive
+fixes receiver shutdown on SIGTERM, retries the Codex join after an offline
+first call and stops Claude setup when the registry lookup fails.
+
 ## 0.4.15
 
 ### Upgrading from 0.4.14 or earlier — container rebuild required
