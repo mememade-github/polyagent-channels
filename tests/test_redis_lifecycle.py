@@ -169,8 +169,6 @@ def test_separate_process_publishers_share_atomic_budget(database):
     code = '''
 import os, sys
 from redis import Redis
-from redis.asyncio import Redis as AsyncRedis
-from redis.exceptions import ResponseError
 from polyagent_channels.persistence import LIFECYCLE, STORAGE_KEYS
 r = Redis.from_url(os.environ['REDIS_TEST_URL'], decode_responses=True)
 for i in range(30):

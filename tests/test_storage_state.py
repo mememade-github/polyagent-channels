@@ -203,3 +203,21 @@ def test_startup_redis_failure_reports_unix_socket_as_configured(inner, storage)
     rendered = ''.join(traceback.format_exception(failure.value))
     assert str(failure.value) == 'Storage initialization failed: ConnectionError at unix:/tmp/synthetic.sock/2'
     assert not any(text in rendered for text in ('localhost', '6379', SOCKET_USER, SOCKET_SECRET, *RAW_FRAGMENTS))
+
+
+def test_startup_failure_survives_a_failed_disconnect(inner, storage):
+    storage.eval.side_effect = ResponseError('Missing message clock')
+    storage.aclose.side_effect = RedisConnectionError(PRIVATE_DETAIL)
+    with pytest.raises(persistence.StorageStateError, match='Missing message clock') as failure:
+        start_service(inner)
+    rendered = ''.join(traceback.format_exception(failure.value))
+    assert 'Storage shutdown failed: ConnectionError' in rendered
+    assert not contains_raw_text(rendered)
+
+
+def test_shutdown_failure_is_visible_without_redis_details(inner, storage):
+    storage.aclose.side_effect = RedisConnectionError(PRIVATE_DETAIL)
+    with pytest.raises(RuntimeError, match='Storage shutdown failed: ConnectionError') as failure:
+        start_service(inner)
+    rendered = ''.join(traceback.format_exception(failure.value))
+    assert not contains_raw_text(rendered)

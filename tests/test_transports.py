@@ -293,9 +293,10 @@ def test_service_start_reads_storage_settings(server_module, monkeypatch):
     monkeypatch.setenv('CHANNEL_MAX_STORAGE_BYTES', 'invalid')
     with pytest.raises(ValueError, match='CHANNEL_MAX_STORAGE_BYTES'):
         server_module.create_app()
+    assert not Path(os.environ['CHANNEL_KEY_FILE']).exists()
 
 
-def test_service_start_connects_to_the_configured_redis(server_module, monkeypatch):
+def test_service_binds_the_configured_redis_address(server_module, monkeypatch):
     monkeypatch.setenv('REDIS_URL', 'redis://synthetic-redis:6390/3')
     build = Mock(wraps=server_module.service)
     monkeypatch.setattr(server_module, 'service', build)
@@ -310,7 +311,7 @@ def test_factories_keep_mcp_writes_and_shutdown_local(server_module, monkeypatch
         client.eval.return_value = ['ok', '1-0']
     stores = [persistence.Storage(client, 0, persistence.DEFAULT_MAX_STORAGE_BYTES) for client in clients]
     headers = {'Authorization': 'Bearer ' + server_module.load_key()}
-    monkeypatch.setattr(server_module, 'configure_storage', Mock(side_effect=stores))
+    monkeypatch.setattr(server_module, 'storage_factory', Mock(return_value=Mock(side_effect=stores)))
     first = server_module.create_app()
     second = server_module.create_app()
     with TestClient(first, headers=headers) as left:

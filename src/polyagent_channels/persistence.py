@@ -12,7 +12,7 @@ from polyagent_channels.identity import (DEFAULT_CONVERSATION, MAX_IDENTIFIER_LE
                                          is_identifier, validate_member_label, validate_sender, validate_session_id,
                                          validate_topics, within_cursor_range)
 
-from redis.asyncio import Redis
+from redis.asyncio import ConnectionPool, Redis
 from redis.exceptions import RedisError, ResponseError
 
 
@@ -75,14 +75,38 @@ class Storage(NamedTuple):
     byte_limit: int
 
 
-def configure_storage():
+def storage_factory():
+    """Validate settings before key creation. Defer client ownership until the key is valid."""
     days = retention_days()
     limit = max_storage_bytes()
     url = os.environ.get('REDIS_URL', DEFAULT_REDIS_URL)
-    client = Redis.from_url(url, decode_responses=True, max_connections=REDIS_POOL_CONNECTIONS,
-                            socket_connect_timeout=REDIS_CONNECT_SECONDS,
-                            socket_timeout=MAX_READ_TIMEOUT + REDIS_RESPONSE_MARGIN_SECONDS)
-    return Storage(client, days, limit)
+    pool = redis_pool(url)
+
+    def open_storage():
+        return Storage(Redis.from_pool(pool), days, limit)
+
+    return open_storage
+
+
+def redis_pool(url):
+    return ConnectionPool.from_url(url, decode_responses=True, max_connections=REDIS_POOL_CONNECTIONS,
+                                   socket_connect_timeout=REDIS_CONNECT_SECONDS,
+                                   socket_timeout=MAX_READ_TIMEOUT + REDIS_RESPONSE_MARGIN_SECONDS)
+
+
+async def close_storage(storage, primary):
+    redis = storage.redis
+    try:
+        await redis.aclose()
+    except Exception as error:
+        report_shutdown_failure(primary, type(error).__name__)
+
+
+def report_shutdown_failure(primary, cause):
+    message = f'Storage shutdown failed: {cause}'
+    if primary is None:
+        raise RuntimeError(message) from None
+    primary.add_note(message)
 
 
 def storage_address(redis):

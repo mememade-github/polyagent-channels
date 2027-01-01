@@ -35,7 +35,8 @@ from polyagent_channels.persistence import (
     lifecycle,
     channel_key,
     channel_cursor,
-    configure_storage,
+    close_storage,
+    storage_factory,
     lease_session,
     list_sessions,
     storage_address,
@@ -231,6 +232,7 @@ async def initialize_storage(storage):
 
 @contextlib.asynccontextmanager
 async def lifespan(storage, manager, app):
+    primary = None
     try:
         # Before the task groups, so startup failures propagate without an exception group.
         await initialize_storage(storage)
@@ -240,10 +242,12 @@ async def lifespan(storage, manager, app):
                 yield
             finally:
                 tasks.cancel_scope.cancel()
+    except BaseException as error:
+        primary = error
+        raise
     finally:
         with anyio.CancelScope(shield=True):
-            redis = storage.redis
-            await redis.aclose()
+            await close_storage(storage, primary)
 
 
 async def help_page(request):
@@ -399,4 +403,6 @@ def service(storage):
 
 def create_app():
     """Build one independent service. Import reads no settings and creates no key or client."""
-    return CredentialAuth(service(configure_storage()), load_key(), MAX_BODY)
+    open_storage = storage_factory()
+    key = load_key()
+    return CredentialAuth(service(open_storage()), key, MAX_BODY)

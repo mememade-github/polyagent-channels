@@ -1,8 +1,10 @@
 import contextlib
 import stat
+from unittest.mock import patch
 
 import pytest
 
+from polyagent_channels import persistence
 from polyagent_channels.auth import load_key
 
 
@@ -31,6 +33,13 @@ def test_key_no_client_can_send_fails_startup(monkeypatch, tmp_path, content):
     monkeypatch.setenv('CHANNEL_KEY_FILE', str(private_key_file(tmp_path, content)))
     with pytest.raises(RuntimeError, match='at least 32 printable ASCII characters with no whitespace'):
         load_key()
+
+
+def test_invalid_key_stops_before_redis_client_creation(server_module, monkeypatch, tmp_path):
+    monkeypatch.setenv('CHANNEL_KEY_FILE', str(private_key_file(tmp_path, '')))
+    with patch.object(persistence, 'Redis', wraps=persistence.Redis) as factory, pytest.raises(RuntimeError, match='empty'):
+        server_module.create_app()
+    assert not factory.mock_calls
 
 
 def open_key_directory(monkeypatch, tmp_path):
