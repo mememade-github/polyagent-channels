@@ -57,7 +57,7 @@ def test_lease_accepts_client_and_name_labels(session_storage):
 
 @pytest.mark.parametrize('topics', [[], ['general/main'], [f'room-{number}/main' for number in range(16)]])
 def test_sessions_accept_store_and_return_topics(client, headers, session_storage, topics):
-    storage, transaction = session_storage
+    _, transaction = session_storage
     transaction.execute.return_value = [1, True, stored_session(topics=json.dumps(topics)), 90000, (1700, 123000)]
     response = client.post('/sessions', headers=headers, json={
         'session_id': 'synthetic-session', 'state': 'waiting', 'ttl_seconds': 90, 'topics': topics})
