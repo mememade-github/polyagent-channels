@@ -8,6 +8,7 @@ RECEIVER_START_SECONDS = 3
 REPORT_POLL_SECONDS = 0.1
 CLI_TIMEOUT_SECONDS = 70
 REPORT_OBSERVED = object()
+EXIT_REPORTED = object()
 
 
 class Receivers:
@@ -21,22 +22,40 @@ class Receivers:
         initial = None
         if session not in self.processes:
             initial = join_topics(prefix)
-        return initial, self.ensure_after_connect(options, session, prefix)
+        return [initial, *self.ensure_after_connect(options, session, prefix)]
 
     def ensure_after_connect(self, options, session, prefix):
+        notices = []
         try:
-            self.ensure_watch(options, session, prefix)
+            self.ensure_watch(options, session, prefix, notices)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
-            return startup_failure('watch', type(error).__name__)
-        return None
+            notices.append(startup_failure('watch', type(error).__name__))
+        return notices
 
-    def ensure_watch(self, options, session, prefix):
+    def ensure_watch(self, options, session, prefix, notices):
         entry = self.processes.get(session)
-        if entry is None:
-            self.start_watch(options, session, [*prefix, 'watch', '--redeliver'])
+        if entry is not None and not self.needs_restart(options, session, entry):
             return
-        if self.needs_restart(options, session, entry):
-            self.start_watch(options, session, [*prefix, 'watch'])
+        watch = [*prefix, 'watch']
+        if entry is None:
+            watch.append('--redeliver')
+        if entry is not None:
+            notices.append(self.exit_notice(session))
+        self.start_watch(options, session, watch)
+        notices.append(self.exit_notice(session))
+
+    def exit_notice(self, session):
+        """Record each failed child once, even if launching its replacement also fails."""
+        process, state = self.processes[session]
+        if state is EXIT_REPORTED:
+            return None
+        code = process.poll()
+        if code is None or code == 0:
+            return None
+        self.processes[session] = (process, EXIT_REPORTED)
+        if code < 0:
+            return startup_failure('watch', f'signal {-code}')
+        return startup_failure('watch', f'exit {code}')
 
     def needs_restart(self, options, session, entry):
         process, before_start = entry
@@ -50,7 +69,7 @@ class Receivers:
         if before_start is REPORT_OBSERVED:
             return False
         report = report_path(options, session)
-        if report is not None and not report_ready(report, before_start, process):
+        if report is not None and not report_changed(report, before_start):
             return True
         self.processes[session] = (process, REPORT_OBSERVED)
         return False
@@ -63,7 +82,7 @@ class Receivers:
         # Retain ownership even if observing the first report is interrupted.
         self.processes[session] = (process, previous)
         wait_for_first_report(options, session, previous, process)
-        if report is None or report_ready(report, previous, process):
+        if report is None or report_changed(report, previous):
             self.processes[session] = (process, REPORT_OBSERVED)
 
     def stop(self):
@@ -72,7 +91,7 @@ class Receivers:
 
 
 def join_topics(prefix):
-    """Keep startup diagnostics off the stdio protocol and out of the requested tool result."""
+    """Return only a sanitized startup notice, never the child's private output."""
     try:
         joined = subprocess.run([*prefix, 'connect'], stdin=subprocess.DEVNULL, capture_output=True,
                                 timeout=CLI_TIMEOUT_SECONDS)
@@ -123,18 +142,16 @@ def slot_is_free(lock):
     return lock is not None and exchange.probe_lock(lock) == 'free'
 
 
-def report_ready(report, previous, process):
+def report_changed(report, previous):
     current = report_stamp(report)
-    if current is not None and current != previous:
-        return True
-    return process is not None and process.poll() is not None
+    return current is not None and current != previous
 
 
-def wait_for_first_report(options, session, previous=None, process=None):
+def wait_for_first_report(options, session, previous, process):
     """Let this tool call's result say that the session is listening instead of racing the receiver's start."""
     report = report_path(options, session)
     if report is None:
         return
     deadline = time.monotonic() + RECEIVER_START_SECONDS
-    while not report_ready(report, previous, process) and time.monotonic() < deadline:
+    while process.poll() is None and not report_changed(report, previous) and time.monotonic() < deadline:
         time.sleep(REPORT_POLL_SECONDS)

@@ -519,6 +519,49 @@ def test_codex_first_call_joins_once_and_keeps_one_receiver_per_thread(tmp_path,
             and all(command[-2:] == ['watch', '--redeliver'] for command in started))
 
 
+@pytest.mark.parametrize('code', [0, 1])
+def test_watch_exit_before_first_report_preserves_each_requested_result(tmp_path, monkeypatch, code):
+    refused = subprocess.CompletedProcess(['connect'], 1, stderr=b'private join error')
+    requested = subprocess.CompletedProcess(['status'], code, stdout='{}')
+    monkeypatch.setattr(subprocess, 'run', Mock(side_effect=[refused, requested, requested, requested]))
+    started = Mock(side_effect=[SimpleNamespace(poll=lambda: 1), SimpleNamespace(poll=lambda: 7),
+                                SimpleNamespace(poll=lambda: 0)])
+    monkeypatch.setattr(subprocess, 'Popen', started)
+    options = adapter_options(tmp_path, 'codex')
+    receivers = supervision.Receivers()
+    request = {'name': 'status', '_meta': {'threadId': 'thread-a'}}
+    results = [stdio_tools.call(options, request, receivers) for _ in range(3)]
+    for result in results:
+        assert result['isError'] == bool(code)
+        assert result['content'][0]['text'] == '{}'
+    first, second, recovered = results
+    join, watch = first['_meta']['polyagent-channels/diagnostics']
+    assert 'initial connect failed (exit 1)' in join
+    assert 'watch failed (exit 1)' in watch
+    replacement, = second['_meta']['polyagent-channels/diagnostics']
+    assert 'watch failed (exit 7)' in replacement
+    assert '_meta' not in recovered
+    assert 'private' not in json.dumps(results)
+    assert [call.args[0][-1] for call in started.call_args_list] == ['--redeliver', 'watch', 'watch']
+
+
+def test_late_exit_is_reported_once_even_if_replacement_fails(tmp_path, monkeypatch, executed):
+    original = Mock()
+    original.poll.return_value = None
+    monkeypatch.setattr(supervision, 'wait_for_first_report', lambda *args: None)
+    monkeypatch.setattr(subprocess, 'Popen', Mock(side_effect=[original, OSError('private'), SimpleNamespace(poll=lambda: 0)]))
+    options = adapter_options(tmp_path, 'codex')
+    receivers = supervision.Receivers()
+    request = {'name': 'status', '_meta': {'threadId': 'thread-a'}}
+    assert '_meta' not in stdio_tools.call(options, request, receivers)
+    original.poll.return_value = -15
+    retry = stdio_tools.call(options, request, receivers)
+    exit_notice, launch_notice = retry['_meta']['polyagent-channels/diagnostics']
+    assert 'watch failed (signal 15)' in exit_notice
+    assert 'watch failed (OSError)' in launch_notice
+    assert '_meta' not in stdio_tools.call(options, request, receivers)
+
+
 def test_stopped_receiver_is_restarted_by_the_next_tool_call(tmp_path, monkeypatch, executed):
     started = []
     class Receiver:
@@ -697,7 +740,7 @@ def test_codex_connect_stays_succeeded_when_local_reception_status_raises(tmp_pa
     stdout = '{"type": "connected", "topics": [{"channel": "work"}], "reception": "absent"}\n'
     monkeypatch.setattr(stdio_tools.subprocess, 'run',
                         lambda command, **settings: subprocess.CompletedProcess(command, 0, stdout=stdout, stderr=''))
-    monkeypatch.setattr(supervision.Receivers, 'ensure_after_connect', lambda *args: None)
+    monkeypatch.setattr(supervision.Receivers, 'ensure_after_connect', lambda *args: ())
     monkeypatch.setattr(cli, 'reception_status', lambda _parsed: (_ for _ in ()).throw(error))
     result = stdio_tools.call(options, {'name': 'connect', 'arguments': {'channel': 'work'},
                                         '_meta': {'threadId': 'thread-err'}}, supervision.Receivers())
@@ -718,7 +761,7 @@ def test_codex_connect_stays_succeeded_with_non_dict_topic_file(tmp_path, monkey
     stdout = '{"type": "connected", "topics": [{"channel": "work"}], "reception": "absent"}\n'
     monkeypatch.setattr(stdio_tools.subprocess, 'run',
                         lambda command, **settings: subprocess.CompletedProcess(command, 0, stdout=stdout, stderr=''))
-    monkeypatch.setattr(supervision.Receivers, 'ensure_after_connect', lambda *args: None)
+    monkeypatch.setattr(supervision.Receivers, 'ensure_after_connect', lambda *args: ())
     monkeypatch.setattr(cli, 'binding_diagnostics', lambda _parsed: {})
     with pytest.raises(ValueError, match='Invalid exchange state'):
         exchange.read_state(corrupt)

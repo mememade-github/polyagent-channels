@@ -289,7 +289,7 @@ def run_tool(options, params, receivers, diagnostics):
         diagnostics.extend(receivers.ensure(options, session, prefix))
     completed = run_cli(options, [*prefix, *command], text)
     if options.client == 'codex' and name == 'connect' and completed.returncode == 0:
-        diagnostics.append(receivers.ensure_after_connect(options, session, prefix))
+        diagnostics.extend(receivers.ensure_after_connect(options, session, prefix))
         return refreshed_connect_output(options, session, completed, diagnostics)
     return completed
 
