@@ -744,8 +744,11 @@ these exits without starting another receiver. The tool text and error
 flag describe the requested command. A missing first report is normal. If
 the adapter cannot read or parse the report for this session at refresh,
 it keeps the original successful `connect` response and reports the failure
-in the same call's metadata. These notices use no stderr writes, so an
-unread diagnostic pipe cannot hold up the reply. A client can hide metadata.
+in the same call's metadata. Duplicate keys and non-finite numbers invalidate
+a refresh. A successful refresh replaces the whole reception snapshot,
+including any previous callback age, and keeps the session and joined topics.
+These notices use no stderr writes, so an unread diagnostic pipe cannot
+hold up the reply. A client can hide metadata.
 Check `status` for current reception and retry `connect` to join missing topics.
 
 **Codex during a turn.** Before queueing a message notice, the receiver asks

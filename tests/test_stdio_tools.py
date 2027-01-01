@@ -882,7 +882,13 @@ def test_codex_connect_stays_succeeded_when_local_reception_status_raises(tmp_pa
     assert 'reception refresh failed' in notice
 
 
-@pytest.mark.parametrize('invalid', [b'{private', b'[]', b'{"session_id":"other"}', b'\xff'])
+@pytest.mark.parametrize('invalid', [
+    b'{private', b'[]', b'{"session_id":"other"}', b'\xff',
+    b'{"session_id":"one","extra":Infinity}',
+    b'{"session_id":"one","timestamp":NaN}',
+    b'{"session_id":"one","timestamp":-Infinity}',
+    b'{"session_id":"other","session_id":"one"}',
+])
 def test_failed_receiver_read_preserves_connect_and_exit_until_report_recovers(tmp_path, monkeypatch, invalid):
     import time
     from polyagent_channels import cli
@@ -897,7 +903,8 @@ def test_failed_receiver_read_preserves_connect_and_exit_until_report_recovers(t
     topic = exchange.new_state('one', target, exchange.RECEPTION_TIMEOUT)
     exchange.write_state(folder / exchange.topic_name(target), topic)
     report = folder / 'last-hook.json'
-    original = '{"type":"connected","topics":[],"reception":"waiting"}\n'
+    original = ('{"type":"connected","session_id":"one","topics":[{"channel":"work"}],'
+                '"reception":"waiting","callback_age_seconds":15}\n')
     command = subprocess.CompletedProcess(['connect'], 0, stdout=original, stderr='')
     monkeypatch.setattr(subprocess, 'run', Mock(return_value=command))
     monkeypatch.setattr(supervision, 'slot_is_free', lambda path: False)
@@ -917,12 +924,18 @@ def test_failed_receiver_read_preserves_connect_and_exit_until_report_recovers(t
 
     report.unlink()
     absent = stdio_tools.call(options, request, receivers)
-    assert json.loads(absent['content'][0]['text'])['reception'] == 'hook_unobserved'
+    unobserved = json.loads(absent['content'][0]['text'])
+    assert unobserved['reception'] == 'hook_unobserved'
+    assert 'callback_age_seconds' not in unobserved
+    assert unobserved['session_id'] == 'one'
+    assert unobserved['topics'] == [{'channel': 'work'}]
     assert '_meta' not in absent
 
     exchange.write_state(report, {'session_id': 'one', 'state': 'notified', 'timestamp': time.time()})
     restored = stdio_tools.call(options, request, receivers)
-    assert json.loads(restored['content'][0]['text'])['reception'] == 'notified'
+    latest = json.loads(restored['content'][0]['text'])
+    assert latest['reception'] == 'notified'
+    assert 'callback_age_seconds' in latest
     assert '_meta' not in restored
 
 

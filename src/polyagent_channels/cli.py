@@ -35,7 +35,7 @@ from polyagent_channels.client_config import (CLIENT_PROCESS_VARIABLES, DEFAULT_
 from polyagent_channels.stdio_tools import (ACK_GUIDANCE, CLOSE_DESCRIPTION, CONFIRMATION_RULE, CONNECT_DESCRIPTION,
                                           FOLLOW_UP_GUIDANCE, HISTORY_DESCRIPTION, PEER_TRUST, PEERS_DESCRIPTION,
                                           RECEIVE_ON_WAKE, RECIPIENT_RECOVERY, REPLY_GUIDANCE, STATUS_DESCRIPTION,
-                                          session_context)
+                                          connected_result, session_context)
 
 
 WAKE_NOTICE = ('Polyagent Channels adapter notice (fixed text, not written by a person or a peer): '
@@ -2531,7 +2531,7 @@ def run(options):
         reception, _, listening = reception_report(options)
         topics = live_topic_labels(options)
         announce_presence(options, key, presence_payload(options, *presence_after_connect(topics, listening), topics=topics))
-        connected = {'type': 'connected', 'session_id': options.session_id, **joined, **reception}
+        connected = connected_result(options.session_id, joined['topics'], reception)
         print(json.dumps(connected))
         return
     if options.command == 'peers':

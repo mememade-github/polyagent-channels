@@ -303,17 +303,23 @@ def run_tool(options, params, receivers, diagnostics):
     return refreshed_connect_output(options, session, completed, diagnostics)
 
 
+def connected_result(session_id, topics, reception):
+    """The command owns the session and joined topics. All reception fields belong to one observation."""
+    return {'type': 'connected', 'session_id': session_id, 'topics': topics, **reception}
+
+
 def refreshed_connect_output(options, session, completed, diagnostics):
     payload = supervision.connected_payload(completed.stdout)
-    if payload is None:
+    if payload is None or payload.get('session_id', session) != session:
         diagnostics.append('channels connect returned an invalid response. Check status before retrying.')
         return completed
     status = local_reception_status(options, session)
     if status is None:
         diagnostics.append('channels reception refresh failed. Showing the original connect result. Check status.')
         return completed
+    refreshed = connected_result(session, payload['topics'], status)
     return subprocess.CompletedProcess(completed.args, completed.returncode,
-                                       stdout=json.dumps({**payload, **status}) + '\n', stderr=completed.stderr)
+                                       stdout=json.dumps(refreshed) + '\n', stderr=completed.stderr)
 
 
 def local_reception_status(options, session):

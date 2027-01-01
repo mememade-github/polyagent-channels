@@ -195,17 +195,36 @@ def read_session_callback(directory, session_id):
     """Standalone commands tolerate missing or malformed observations. Resource limits still abort the command."""
     folder = session_directory(directory, session_id)
     try:
-        return _session_report(folder, session_id)
+        return _recorded_callback(folder, session_id)
     except (OSError, UnicodeError, json.JSONDecodeError, ExchangeMismatch):
         return None
 
 
+def _recorded_callback(folder, session_id):
+    # The CLI reports legacy non-finite timestamps as stale.
+    content = _session_report_text(folder)
+    if content is None:
+        return None
+    return _owned_callback(json.loads(content), session_id)
+
+
 def checked_session_callback(directory, session_id):
-    """Only absence is a successful empty observation when refreshing an existing result."""
-    return _session_report(session_directory(directory, session_id), session_id)
+    """Only a valid JSON document can replace a successful reception result."""
+    from polyagent_channels.native_settings import parse_document
+
+    content = _session_report_text(session_directory(directory, session_id))
+    if content is None:
+        return None
+    return _owned_callback(parse_document(content), session_id)
 
 
-def _session_report(folder, session_id):
+def _owned_callback(callback, session_id):
+    if not isinstance(callback, dict) or callback.get('session_id') != session_id:
+        raise ExchangeMismatch()
+    return callback
+
+
+def _session_report_text(folder):
     root = folder.parent
     if root.is_symlink() or folder.is_symlink():
         raise ExchangeMismatch()
@@ -214,10 +233,7 @@ def _session_report(folder, session_id):
     except FileNotFoundError:
         return None
     with report:
-        callback = read_report(report)
-    if not isinstance(callback, dict) or callback.get('session_id') != session_id:
-        raise ExchangeMismatch()
-    return callback
+        return read_report(report)
 
 
 def open_report(path, flags):
@@ -231,7 +247,7 @@ def read_report(report):
         raise ExchangeMismatch()
     if details.st_size > STATE_MAX_BYTES:
         raise ValueError('Receiver report exceeds the local state limit')
-    return json.load(report)
+    return report.read()
 
 
 def topic_name(target):
