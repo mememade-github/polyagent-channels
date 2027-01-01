@@ -207,6 +207,7 @@ def test_wait_for_reply_is_bounded(control_socket, monkeypatch, capsys):
 def adapter_process(tmp_path):
     archive = tmp_path / 'harness.pyz'
     archive.write_text(
+        'import json\n'
         'import sys\n'
         'from types import SimpleNamespace\n'
         'from polyagent_channels import cli, stdio_tools, supervision\n'
@@ -215,8 +216,10 @@ def adapter_process(tmp_path):
         '    stdio_tools.serve(SimpleNamespace(client="codex", config="unused"))\n'
         'elif sys.argv[-1] == "codex-listen":\n'
         '    cli.main()\n'
+        'elif sys.argv[-1] == "connect":\n'
+        '    print(json.dumps({"type": "connected", "topics": []}))\n'
         'elif sys.argv[-1] == "status":\n'
-        '    print("{\\"synthetic\\": true}")\n')
+        '    print(json.dumps({"synthetic": True}))\n')
     with subprocess.Popen([sys.executable, str(archive), 'mcp'], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0) as process:
         yield process
