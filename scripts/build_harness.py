@@ -9,7 +9,7 @@ import zipfile
 
 PACKAGES = ('httpx', 'httpcore', 'h11', 'certifi', 'idna', 'anyio', 'typing-extensions',
             'websockets', 'async-timeout', 'exceptiongroup', 'tomli')
-SOURCES = ('__init__.py', 'cli.py', 'exchange.py', 'client_config.py', 'identity.py', 'membership.py', 'setup.py',
+SOURCES = ('__init__.py', 'cli.py', 'exchange.py', 'notification.py', 'client_config.py', 'identity.py', 'membership.py', 'setup.py',
            'native_settings.py', 'agy_config.py', 'claude_config.py', 'codex_config.py', 'codex_git.py',
            'state_cleanup.py', 'stdio_tools.py', 'codex_listen.py')
 ENTRY = '''import sys

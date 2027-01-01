@@ -28,7 +28,7 @@ import httpx
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidHandshake, InvalidStatus
 
-from polyagent_channels import agy_config, codex_listen, exchange, identity, membership
+from polyagent_channels import agy_config, codex_listen, exchange, identity, membership, notification
 from polyagent_channels.client_config import (CLIENT_PROCESS_VARIABLES, SESSION_RESTART, SESSION_VARIABLES,
                                               ConfigError, ConfigMissing, apply_config,
                                               installation_root as config_root, read_config)
@@ -1372,7 +1372,7 @@ def rewake_claude(options, notices):
 
 def queue_codex_notice(options, notices):
     """A busy turn may handle its own arrivals. A successful queue call cannot be withdrawn."""
-    deadline = time.monotonic() + exchange.NOTICE_WINDOW_SECONDS
+    deadline = time.monotonic() + notification.NOTICE_WINDOW_SECONDS
     session = options.session_id
     while notices and active_before(session, deadline):
         time.sleep(ACTIVE_DEFER_POLL_SECONDS)
@@ -1465,7 +1465,7 @@ def notify_session(options, text):
 
 def outstanding_reads(options):
     if not hasattr(options, 'awaiting_read'):
-        options.awaiting_read = exchange.AwaitingRead()
+        options.awaiting_read = notification.AwaitingRead()
     return options.awaiting_read
 
 
@@ -1576,7 +1576,7 @@ def watch_reader(options):
 async def poll_live_topics(options, key, live):
     reader = watch_reader(options)
     async with exchange_client(options, key) as client:
-        return await exchange.watch_topics(client, live, reader)
+        return await notification.watch_topics(client, live, reader)
 
 
 def watch_cycles(options, start, owner):
@@ -2305,7 +2305,7 @@ class TrackedTopicRead:
     async def evicted(self, client, shown):
         """Pending work that retention removed before it was confirmed."""
         return [message_id for message_id in self._before['pending'] if message_id not in shown
-                and await exchange.retained_message(client, self._before, message_id) is None]
+                and await notification.retained_message(client, self._before, message_id) is None]
 
     def marked(self, rows):
         return mark_redelivered(rows, self._before['pending'])
@@ -2419,7 +2419,7 @@ async def read_details(options, key, rows, mode):
     """Mark who each row is for and notice the pending work that MODE finds evicted."""
     reader = session_reader(options)
     async with exchange_client(options, key) as client:
-        marked = [addressed_row(row, await exchange.reply_target(
+        marked = [addressed_row(row, await notification.reply_target(
             client, {'channel': options.channel, 'conversation_id': row.get('conversation_id') or identity.DEFAULT_CONVERSATION}, row),
             reader) for row in rows]
         shown = {row['id'] for row in rows}
@@ -2430,7 +2430,7 @@ def addressed_row(row, answered, reader):
     """Tell the reader at the point of decision whether this row is for it and what closes the exchange."""
     mine = answered is not None and answered.get('session_id') == reader['session_id']
     from_peer = row.get('session_id') != reader['session_id']
-    marked = {**row, 'for_you': from_peer and exchange.message_for_session(row, answered, reader)}
+    marked = {**row, 'for_you': from_peer and notification.message_for_session(row, answered, reader)}
     if mine and not answered.get('reply_to'):
         marked['expected'] = CONFIRMATION_HINT
     return marked

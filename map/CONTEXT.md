@@ -30,7 +30,9 @@ outside the checkout too. Never put a running project's installed entries in a r
   For a session missing at startup, check [Codex startup](../src/polyagent_channels/codex_listen.py)
   or [Antigravity startup](../src/polyagent_channels/agy_config.py) first.
 - **Impact.** [Membership](../src/polyagent_channels/membership.py) restores
-  project topics. [Exchange state](../src/polyagent_channels/exchange.py)
+  project topics. [Notification decisions](../src/polyagent_channels/notification.py)
+  select recipients for both reads and wakes and group arrivals until a read.
+  [Exchange state](../src/polyagent_channels/exchange.py)
   tracks notices, reads and unconfirmed work per session. Check each position
   after bursts and interruption in [receiver tests](../tests/test_cooperation.py)
   and [independent clients](../REFERENCE.md#independent-client-verification).

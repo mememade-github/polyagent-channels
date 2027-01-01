@@ -21,7 +21,7 @@ import httpx
 import pytest
 
 from helpers import open_exchange, record_delivery
-from polyagent_channels import cli, exchange
+from polyagent_channels import cli, exchange, notification
 from polyagent_channels.client_config import apply_config
 from polyagent_channels.native_settings import canonical_path, wrapper_content
 
@@ -61,7 +61,7 @@ def client_for(rows):
 def notice(path, rows, session='native-a'):
     async def run():
         async with client_for(rows) as client:
-            return await exchange.next_notice(client, path, {'session_id': session, 'name': None}, 0)
+            return await notification.next_notice(client, path, {'session_id': session, 'name': None}, 0)
     return asyncio.run(run())
 
 
@@ -206,7 +206,7 @@ def test_recipient_selects_the_receiver(tmp_path, recipient, wakes):
 
     async def watch():
         async with client_for(rows) as client:
-            return await exchange.watch_topics(client, [path], {'session_id': 'native-a', 'name': 'member-a'}, duration=0)
+            return await notification.watch_topics(client, [path], {'session_id': 'native-a', 'name': 'member-a'}, duration=0)
 
     assert bool(asyncio.run(watch())) is wakes
 
@@ -221,7 +221,7 @@ def test_explicit_recipient_takes_priority_over_reply_target(tmp_path):
 
 @pytest.mark.parametrize('message_id,before', [('5-3', '5-2'), ('5-0', '4-18446744073709551615'), ('0-0', '0-0')])
 def test_preceding_cursor_reads_exactly_the_target(message_id, before):
-    assert exchange.preceding_cursor(message_id) == before
+    assert notification.preceding_cursor(message_id) == before
 
 
 def test_message_read_during_the_poll_needs_no_notice(tmp_path):
@@ -231,7 +231,7 @@ def test_message_read_during_the_poll_needs_no_notice(tmp_path):
             record_delivery(path, '3-0', ['3-0'])
             return httpx.Response(200, json={'messages': [{'id': '3-0', 'session_id': 'native-b'}], 'cursor': '3-0'})
         async with httpx.AsyncClient(base_url='http://synthetic/', transport=httpx.MockTransport(handler)) as client:
-            return await exchange.next_notice(client, path, {'session_id': 'native-a', 'name': None}, 0)
+            return await notification.next_notice(client, path, {'session_id': 'native-a', 'name': None}, 0)
     assert asyncio.run(run()) is None
 
 
@@ -357,7 +357,7 @@ def test_topic_closed_during_poll_gives_no_notice(tmp_path):
             exchange.close_state(path, TARGET)
             return httpx.Response(200, json={'messages': [{'id': '1-0', 'session_id': 'native-b'}], 'cursor': '1-0'})
         async with httpx.AsyncClient(base_url='http://synthetic/', transport=httpx.MockTransport(handler)) as client:
-            return await exchange.next_notice(client, path, {'session_id': 'native-a', 'name': None}, 0)
+            return await notification.next_notice(client, path, {'session_id': 'native-a', 'name': None}, 0)
     assert asyncio.run(run()) is None and not path.exists()
 
 
@@ -376,8 +376,8 @@ def test_quiet_topic_does_not_delay_another(tmp_path, monkeypatch):
             await asyncio.Event().wait()
         finally:
             cancelled.append(path)
-    monkeypatch.setattr(exchange, 'next_notice', poll)
-    result = asyncio.run(exchange.watch_topics(None, paths, {'session_id': 'native-a', 'name': None}, 1))
+    monkeypatch.setattr(notification, 'next_notice', poll)
+    result = asyncio.run(notification.watch_topics(None, paths, {'session_id': 'native-a', 'name': None}, 1))
     assert result[0]['text'] == 'ready' and cancelled == [paths[0]]
 
 
@@ -403,7 +403,7 @@ def test_topic_keeps_polling_after_a_page_without_a_notice(tmp_path, first_page)
 
     async def run():
         async with httpx.AsyncClient(base_url='http://synthetic/', transport=httpx.MockTransport(handler)) as client:
-            return await exchange.watch_topics(client, paths, {'session_id': 'native-a', 'name': None}, .1)
+            return await notification.watch_topics(client, paths, {'session_id': 'native-a', 'name': None}, .1)
 
     notices = asyncio.run(run())
     assert ([item['through'] for item in notices], cursors) == (['2-0'], ['0-0', first_page['cursor']])
@@ -418,7 +418,7 @@ def test_repeated_quiet_pages_do_not_extend_the_watch_cycle(tmp_path):
     async def run():
         async with httpx.AsyncClient(base_url='http://synthetic/', transport=httpx.MockTransport(handler)) as client:
             started = time.monotonic()
-            notices = await exchange.watch_topics(client, [path], {'session_id': 'native-a', 'name': None}, .1)
+            notices = await notification.watch_topics(client, [path], {'session_id': 'native-a', 'name': None}, .1)
             return notices, time.monotonic() - started
 
     notices, elapsed = asyncio.run(run())
@@ -437,14 +437,14 @@ def test_an_idle_cycle_ends_with_the_answer_to_its_last_read(tmp_path):
 
     async def run():
         async with httpx.AsyncClient(base_url='http://synthetic/', transport=httpx.MockTransport(handler)) as client:
-            return await exchange.watch_topics(client, [path], {'session_id': 'native-a', 'name': None}, .1)
+            return await notification.watch_topics(client, [path], {'session_id': 'native-a', 'name': None}, .1)
 
     assert (asyncio.run(run()), answered) == ([], ['1'])
 
 
 def test_a_service_that_does_not_answer_is_still_given_up(tmp_path, monkeypatch):
     path = opened(tmp_path)
-    monkeypatch.setattr(exchange, 'ANSWER_GRACE_SECONDS', .2)
+    monkeypatch.setattr(notification, 'ANSWER_GRACE_SECONDS', .2)
 
     async def handler(request):
         await asyncio.Event().wait()
@@ -452,7 +452,7 @@ def test_a_service_that_does_not_answer_is_still_given_up(tmp_path, monkeypatch)
     async def run():
         async with httpx.AsyncClient(base_url='http://synthetic/', transport=httpx.MockTransport(handler)) as client:
             started = time.monotonic()
-            notices = await exchange.watch_topics(client, [path], {'session_id': 'native-a', 'name': None}, .1)
+            notices = await notification.watch_topics(client, [path], {'session_id': 'native-a', 'name': None}, .1)
             return notices, time.monotonic() - started
 
     notices, elapsed = asyncio.run(run())
@@ -467,7 +467,7 @@ def test_two_topics_due_at_once_are_both_returned_and_neither_recorded(tmp_path)
         paths.append(exchange.owned_state(tmp_path, 'native-a', topic))
     async def run():
         async with client_for([{'id': '1-0', 'session_id': 'native-b', 'text': 'work'}]) as client:
-            return await exchange.watch_topics(client, paths, {'session_id': 'native-a', 'name': None}, 0)
+            return await notification.watch_topics(client, paths, {'session_id': 'native-a', 'name': None}, 0)
     notices = asyncio.run(run())
     assert {item['conversation_id'] for item in notices} == {'first', 'second'} and all(exchange.read_state(path)['notified'] == '0-0' for path in paths)
 
@@ -1309,7 +1309,7 @@ def test_agy_notifies_its_own_conversation_and_coalesces_until_read(tmp_path, mo
     executable.chmod(0o700)
     selected = hook_options(tmp_path, '--client', 'agy')
     selected.session_id = 'thread-under-test'
-    selected.awaiting_read = exchange.AwaitingRead()
+    selected.awaiting_read = notification.AwaitingRead()
     notices = due_notices(tmp_path, 'first')
     path = notices[0]['path']
     cli.NOTIFIERS['agy'](selected, notices)
@@ -1318,7 +1318,7 @@ def test_agy_notifies_its_own_conversation_and_coalesces_until_read(tmp_path, mo
 
     async def next_arrival():
         async with client_for(rows) as client:
-            return await exchange.next_notice(client, path, reader, 0)
+            return await notification.next_notice(client, path, reader, 0)
 
     before = asyncio.run(next_arrival())
     record_delivery(path, '7-0', ['7-0'])
@@ -1332,7 +1332,7 @@ def test_agy_failed_handoff_does_not_suppress_the_next_notice(tmp_path, monkeypa
     monkeypatch.setattr(cli, 'ERROR_RETRY_SECONDS', 0)
     selected = hook_options(tmp_path, '--client', 'agy')
     selected.session_id = 'thread-under-test'
-    selected.awaiting_read = exchange.AwaitingRead()
+    selected.awaiting_read = notification.AwaitingRead()
     notices = due_notices(tmp_path, 'first')
     cli.NOTIFIERS['agy'](selected, notices)
     path = notices[0]['path']
@@ -1937,14 +1937,14 @@ def test_interrupted_codex_turn_releases_new_arrivals_without_repeating_the_old_
     selected = hook_options(tmp_path, '--client', 'codex')
     selected.session_id = 'thread-under-test'
     first, = due_notices(tmp_path, 'first')
-    monkeypatch.setattr(exchange, 'NOTICE_WINDOW_SECONDS', 0)
+    monkeypatch.setattr(notification, 'NOTICE_WINDOW_SECONDS', 0)
     cli.NOTIFIERS['codex'](selected, [first])
     reader = {**cli.session_reader(selected), 'awaiting_read': selected.awaiting_read}
     rows = [{'id': '8-0', 'session_id': 'peer', 'conversation_id': 'first', 'text': 'new'}]
 
     async def after_deadline():
         async with client_for(rows) as client:
-            return await exchange.next_notice(client, first['path'], reader, 0)
+            return await notification.next_notice(client, first['path'], reader, 0)
 
     notice = asyncio.run(after_deadline())
     state = exchange.read_state(first['path'])
@@ -1953,7 +1953,7 @@ def test_interrupted_codex_turn_releases_new_arrivals_without_repeating_the_old_
 
 def test_unread_topic_does_not_hold_notices_for_another_topic(tmp_path):
     first, other = due_notices(tmp_path, 'first', 'other')
-    pending = exchange.AwaitingRead()
+    pending = notification.AwaitingRead()
     pending.record([first])
     path = other['path']
     assert not pending.waiting(path, exchange.read_state(path))
@@ -2042,7 +2042,7 @@ def confirm_during_retry(directory, monkeypatch):
 
 async def next_arrival(path, rows, reader):
     async with client_for(rows) as client:
-        return await exchange.next_notice(client, path, reader, 0)
+        return await notification.next_notice(client, path, reader, 0)
 
 
 def tracked_topics(options):
@@ -2226,14 +2226,14 @@ def test_codex_stuck_active_status_cannot_suppress_unread_work(tmp_path, monkeyp
 
     def expire_window(delay):
         nonlocal now
-        now += exchange.NOTICE_WINDOW_SECONDS
+        now += notification.NOTICE_WINDOW_SECONDS
 
     monkeypatch.setattr(clock, 'monotonic', lambda: now)
     monkeypatch.setattr(clock, 'sleep', expire_window)
     notify = cli.NOTIFIERS['codex']
     notify(selected, notices)
     expected = cli.notice_text(notices)
-    assert (attempts, now) == ([expected], exchange.NOTICE_WINDOW_SECONDS)
+    assert (attempts, now) == ([expected], notification.NOTICE_WINDOW_SECONDS)
 
 
 def test_uninstall_during_active_turn_preserves_pending_work_without_queueing(tmp_path, monkeypatch, busy_codex):

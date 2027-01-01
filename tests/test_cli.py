@@ -36,7 +36,7 @@ from websockets.exceptions import InvalidStatus
 from websockets.http11 import Response
 
 from helpers import open_exchange, record_delivery, remember_topic
-from polyagent_channels import agy_config, claude_config, cli, exchange, identity, membership, setup, stdio_tools
+from polyagent_channels import agy_config, claude_config, cli, exchange, identity, membership, notification, setup, stdio_tools
 from polyagent_channels.cli import KNOWN_CLIENTS
 from polyagent_channels.client_config import apply_config
 from polyagent_channels.native_settings import wrapper_content
@@ -744,7 +744,7 @@ def test_open_session_picks_up_new_membership_on_next_cycle(connection_client, m
     selected = member_options(session, 'other-session', 'watch')
     cli.join_default_topic(selected, 'synthetic-connection-key')
     session.invoke('connect', 'review')
-    monkeypatch.setattr(exchange, 'watch_topics', AsyncMock(return_value=[]))
+    monkeypatch.setattr(notification, 'watch_topics', AsyncMock(return_value=[]))
     cli.watch_once(selected, 'synthetic-connection-key')
     assert sorted(cli.presence_payload(selected)['topics']) == ['general/main', 'review/main']
 
@@ -756,7 +756,7 @@ def test_open_session_drops_membership_left_by_another_session_on_next_cycle(con
     selected = member_options(session, 'other-session', 'watch')
     cli.join_default_topic(selected, 'synthetic-connection-key')
     session.invoke('close', channel)
-    monkeypatch.setattr(exchange, 'watch_topics', AsyncMock(return_value=[]))
+    monkeypatch.setattr(notification, 'watch_topics', AsyncMock(return_value=[]))
     cli.watch_once(selected, 'synthetic-connection-key')
     assert cli.presence_payload(selected)['topics'] == remaining
 
@@ -774,7 +774,7 @@ def test_open_session_replaces_left_topics_at_the_limit_on_next_cycle(connection
     for number in range(15, 20):
         session.invoke('connect', f'room-{number}')
     remembered = cli.remembered_topics(selected)
-    monkeypatch.setattr(exchange, 'watch_topics', AsyncMock(return_value=[]))
+    monkeypatch.setattr(notification, 'watch_topics', AsyncMock(return_value=[]))
     cli.watch_once(selected, 'synthetic-connection-key')
     assert (len(initial_topics), len(remembered), sorted(cli.presence_payload(selected)['topics'])) == (
         16, 16, sorted(remembered))
@@ -800,7 +800,7 @@ def full_session_with_left_pending_topic(connection_client):
 def test_receiver_at_topic_limit_keeps_watching_and_joins_after_ack(full_session_with_left_pending_topic, monkeypatch):
     selected, path, original_paths = full_session_with_left_pending_topic
     watcher = AsyncMock(return_value=[])
-    monkeypatch.setattr(exchange, 'watch_topics', watcher)
+    monkeypatch.setattr(notification, 'watch_topics', watcher)
     first = cli.watch_once(selected, 'synthetic-connection-key')
     pending = exchange.read_state(path)['pending']
     exchange.ack_exchange(selected.state_dir, selected.session_id, {'channel': 'room-0', 'conversation_id': 'main'}, '2-0')
@@ -814,7 +814,7 @@ def test_receiver_at_topic_limit_keeps_watching_and_joins_after_ack(full_session
 def test_receiver_start_at_topic_limit_keeps_watching(full_session_with_left_pending_topic, monkeypatch):
     selected, path, original_paths = full_session_with_left_pending_topic
     watcher = AsyncMock(return_value=[])
-    monkeypatch.setattr(exchange, 'watch_topics', watcher)
+    monkeypatch.setattr(notification, 'watch_topics', watcher)
     wanted = iter([True, False])
     monkeypatch.setattr(cli, 'receiver_wanted', lambda options, owner: next(wanted))
     monkeypatch.setattr(cli, 'ERROR_RETRY_SECONDS', 0)
@@ -843,7 +843,7 @@ def test_left_topic_stays_until_unconfirmed_work_is_confirmed(connection_client,
     path = exchange.owned_state(session.directory, selected.session_id, target)
     record_delivery(path, '2-0', ['2-0'])
     session.invoke('close', 'review')
-    monkeypatch.setattr(exchange, 'watch_topics', AsyncMock(return_value=[]))
+    monkeypatch.setattr(notification, 'watch_topics', AsyncMock(return_value=[]))
     cli.watch_once(selected, 'synthetic-connection-key')
     pending = exchange.read_state(path)['pending']
     topics_before_ack = sorted(cli.presence_payload(selected)['topics'])
@@ -902,7 +902,7 @@ def test_left_topic_keeps_work_recorded_before_its_lock_is_acquired(connection_c
                 exchange.write_state(path, exchange.with_pending(state, ['2-0'], '2-0'))
         return original_lock(selected_path)
     monkeypatch.setattr(exchange, 'locked_state', record_work_before_lock)
-    monkeypatch.setattr(exchange, 'watch_topics', AsyncMock(return_value=[]))
+    monkeypatch.setattr(notification, 'watch_topics', AsyncMock(return_value=[]))
     cli.watch_once(selected, 'synthetic-connection-key')
     assert (exchange.read_state(path)['pending'], sorted(cli.presence_payload(selected)['topics'])) == (
         ['2-0'], ['general/main', 'review/main'])

@@ -74,6 +74,12 @@ def synthetic_claude(tmp_path_factory, monkeypatch):
     return directory / 'store'
 
 
+def test_bundled_delivery_imports_without_checkout_or_site_packages(artifact):
+    load = ('import sys; sys.path.insert(0, sys.argv[1]); '
+            'from polyagent_channels import notification')
+    subprocess.run([sys.executable, '-I', '-S', '-c', load, str(artifact)], check=True)
+
+
 def registered(store):
     return sorted(store.iterdir()) if store.exists() else []
 
