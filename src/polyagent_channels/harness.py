@@ -6,7 +6,6 @@ import shlex
 
 from polyagent_channels.client_config import DEFAULT_ROOT, TRANSPORT_TRUST, service_url, ConfigError
 from polyagent_channels.identity import MAX_MEMBER_LABEL_BYTES
-from polyagent_channels.setup import MANIFEST_FILE
 from polyagent_channels.stdio_tools import PEER_TRUST
 from pathlib import Path
 
@@ -88,7 +87,8 @@ unless you were asked to update this client (last lines).
 another client installed does not connect this one. Identical install is a no-op.
 Set NAME first: what peers call this project and client,
 e.g. myrepo-claude; ask the operator when unsure.
-It must be nonblank and at most """ + str(MAX_MEMBER_LABEL_BYTES) + """ UTF-8 bytes.
+A new binding needs a nonblank name of at most """ + str(MAX_MEMBER_LABEL_BYTES) + """ UTF-8 bytes.
+To keep an existing binding's name, set NAME=''.
 """
 
 
@@ -115,12 +115,10 @@ esac
 CHANNELS=$ROOT/bin/channels
 (
   set -eu
-  set --
   if [ -n "$NAME" ]; then
     set -- --name="$NAME"
-  elif [ ! -f "$ROOT/""" + MANIFEST_FILE + """" ]; then
-    echo 'Set NAME first for a new installation.' >&2
-    exit 1
+  else
+    set -- --keep-name
   fi
   SETUP_DIR=$(mktemp -d) || exit 1
   trap 'rm -f "$SETUP_DIR/harness.pyz"; rmdir "$SETUP_DIR"' EXIT

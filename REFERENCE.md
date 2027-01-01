@@ -271,12 +271,10 @@ esac
 CHANNELS=$ROOT/bin/channels
 (
   set -eu
-  set --
   if [ -n "$NAME" ]; then
     set -- --name="$NAME"
-  elif [ ! -f "$ROOT/install-manifest.json" ]; then
-    echo 'Set NAME first for a new installation.' >&2
-    exit 1
+  else
+    set -- --keep-name
   fi
   SETUP_DIR=$(mktemp -d) || exit 1
   trap 'rm -f "$SETUP_DIR/harness.pyz" "$SETUP_DIR/harness.sha256"; rmdir "$SETUP_DIR"' EXIT
@@ -307,9 +305,10 @@ Derived from [harness.setup_help](src/polyagent_channels/harness.py) and
 
 Set NAME first: what peers call this project and client,
 e.g. myrepo-claude; ask the operator when unsure.
-It must be nonblank and at most 256 UTF-8 bytes.
+A new binding needs a nonblank name of at most 256 UTF-8 bytes.
+To keep an existing binding's name, set NAME=''.
 
-The name is used in session announcements and as the default message sender; see [Privilege boundary](#privilege-boundary) for its trust boundary. Reinstalling without `--name` keeps the saved name while the installation record remains, and is refused when that name breaks the rule above. Supply `--name` again to change it. Check `name` in the JSON from `plan` or `install` for the resulting label (`null` for no label). `connect --name` follows the same rule and changes nothing when it refuses a name. Installations without a name keep the session ID as sender.
+The name is used in session announcements and as the default message sender; see [Privilege boundary](#privilege-boundary) for its trust boundary. The help command uses `--keep-name` for an empty `NAME`. This requires a saved binding for this exact project and client, including one installed without a name. When calling the installer directly, both name options are optional. Reinstalling without `--name` keeps the saved name while the installation record remains, and is refused when that name breaks the rule above. Supply `--name` again to change it. Check `name` in the JSON from `plan` or `install` for the resulting label (`null` for no label). `connect --name` follows the same rule and changes nothing when it refuses a name. Installations without a name keep the session ID as sender.
 
 Before recreating a client container, [preserve the client root](#upgrade-and-rollback).
 If the client home is lost, the saved display

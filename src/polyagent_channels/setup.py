@@ -56,6 +56,7 @@ NATIVE_BINDING_PATHS = {'claude': '.claude/settings.local.json', 'codex': '.code
 ROOT_FILE_MODES = {'config.json': 0o600, 'harness.pyz': 0o600, 'bin/channels': 0o700}
 LEGACY_CODEX_HOOKS = '.codex/hooks.json'
 MANIFEST_FILE = 'install-manifest.json'
+KEEP_NAME = object()
 
 
 class ManifestInvalid(ValueError):
@@ -128,7 +129,10 @@ def main(arguments=None):
     parser.add_argument('--client', choices=tuple(SESSION_VARIABLES))
     parser.add_argument('--project', type=Path, default=Path.cwd())
     parser.add_argument('--key-file', type=Path)
-    parser.add_argument('--name', type=installation_name, help='Display name for this project and client')
+    label = parser.add_mutually_exclusive_group()
+    label.add_argument('--name', type=installation_name, help='Display name for this project and client')
+    label.add_argument('--keep-name', dest='name', action='store_const', const=KEEP_NAME,
+                       help='Require a saved binding for this project and client and retain its name')
     parser.add_argument('--purge-key', action='store_true')
     parser.add_argument('--replace', action='store_true')
     options = parser.parse_args(arguments)
@@ -608,6 +612,10 @@ def planned_record(options, root, project, manifest):
 def planned_name(requested, existing, root):
     """The requested name, or the one the EXISTING record keeps. A recorded name that breaks the rule is not kept: every
     channel command of the root would go on failing after an installation that reports success."""
+    if requested is KEEP_NAME:
+        if not existing:
+            raise SetupError('Set NAME first for a new project or client. Supply --name instead of --keep-name.')
+        requested = None
     if requested is not None or 'name' not in existing:
         return requested
     recorded = existing['name']

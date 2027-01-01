@@ -3055,6 +3055,30 @@ def test_help_uses_the_selected_root_even_if_the_shell_did_not_export_it(served_
     assert (tmp_path / 'chosen root/install-manifest.json').is_file()
 
 
+@pytest.mark.parametrize('client_name, new_project', [('agy', '.'), ('codex', 'another')])
+def test_help_omission_requires_the_exact_project_and_client(served_install_block, tmp_path, client_name, new_project):
+    run_install_block(served_install_block, tmp_path, {'CLIENT': 'codex', 'NAME': 'saved'}).check_returncode()
+    root = tmp_path / 'selected'
+    manifest = root / 'install-manifest.json'
+    before = manifest.read_bytes()
+    project = project_directory(tmp_path / new_project)
+    result = run_install_block(served_install_block, project,
+                               {'CHANNEL_ROOT': str(root), 'CLIENT': client_name, 'NAME': ''})
+    assert result.returncode != 0
+    assert 'Set NAME first' in result.stderr
+    assert manifest.read_bytes() == before
+    assert not setup.native_binding(project, client_name).exists()
+
+
+def test_help_can_update_an_intentionally_unnamed_binding(artifact, served_install_block, tmp_path, client):
+    invoke(artifact, 'install', '--target', tmp_path / 'root', '--client', 'codex',
+           '--url', str(client.base_url), cwd=tmp_path).check_returncode()
+    result = run_install_block(served_install_block, tmp_path, {
+        'CLIENT': 'codex', 'NAME': '', 'CHANNEL_ROOT': str(tmp_path / 'root')})
+    result.check_returncode()
+    assert json.loads(result.stdout.splitlines()[-1])['name'] is None
+
+
 def test_help_requires_a_name_for_an_empty_root(served_install_block, tmp_path):
     result = run_install_block(served_install_block, tmp_path, {'CLIENT': 'codex', 'NAME': ''})
     assert result.returncode != 0
