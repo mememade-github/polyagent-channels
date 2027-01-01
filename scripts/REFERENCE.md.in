@@ -844,6 +844,10 @@ or an installed name, `status` reads no list and reports `not_checked`. Sessions
 the same client kind and sessions without a known client kind are not reported.
 Which `away` rows the list holds follows the last announcement under a name; see
 [Recipients](PROJECT.md#known-limits).
+If an HTTP wait outlasts the container stop grace period, Docker can end
+the service with SIGKILL (exit 137 with `OOMKilled=false` in the observed
+shutdown), so retry the read from the same cursor after restart.
+
 If the service cannot be reached, the command
 prints `service_unreachable url=<address>` to stderr instead of returning status
 JSON, so the address is visible even when the service is down. A trailing
