@@ -104,19 +104,21 @@ def directory_lock(path, operation):
 
 def command_lock(root):
     """Short commands can share the installation and wait for changes to finish."""
-    return root_lock(root, fcntl.LOCK_SH)
-
-
-def installation_lock(root):
-    """Changing an installation requires immediate exclusive access."""
-    return root_lock(root, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return directory_lock(canonical_path(root), fcntl.LOCK_SH)
 
 
 @contextmanager
-def root_lock(root, operation):
+def installation_lock(root):
+    """Changing an installation requires immediate exclusive access."""
+    with ExitStack() as locks:
+        enter_installation_lock(locks, canonical_path(root))
+        yield
+
+
+def enter_installation_lock(locks, path):
+    """Only acquisition can diagnose contention. An operation can itself raise BlockingIOError."""
     try:
-        with directory_lock(canonical_path(root), operation):
-            yield
+        locks.enter_context(directory_lock(path, fcntl.LOCK_EX | fcntl.LOCK_NB))
     except BlockingIOError:
         raise SetupError('Installation in use; finish running channel commands before changing the installation') from None
 

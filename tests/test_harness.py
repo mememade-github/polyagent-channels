@@ -1767,6 +1767,14 @@ def check_command_lock(root):
         pass
 
 
+@pytest.mark.parametrize('lock', [command_lock, installation_lock])
+def test_blocking_error_after_acquisition_belongs_to_the_operation(tmp_path, lock):
+    failure = BlockingIOError('command body')
+    with pytest.raises(BlockingIOError) as error, lock(tmp_path):
+        raise failure
+    assert error.value is failure
+
+
 def test_second_exclusive_lock_is_refused_while_the_first_is_held(tmp_path):
     root = tmp_path / 'root'
     root.mkdir()
