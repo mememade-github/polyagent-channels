@@ -3,7 +3,6 @@ from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -219,7 +218,7 @@ def valid_diagnostic_record(data, directory):
         return False
     if not valid_diagnostic_session(data['session_id'], directory.name):
         return False
-    if not is_finite_time(data['timestamp']):
+    if not exchange.is_finite_time(data['timestamp']):
         return False
     if not valid_diagnostic_state(data['state']):
         return False
@@ -271,20 +270,11 @@ def valid_outage(data):
 
 
 def valid_outage_fields(outage):
-    if not is_finite_time(outage['since']):
+    if not exchange.is_finite_time(outage['since']):
         return False
     if type(outage['told']) is not bool:
         return False
     return valid_outage_cause(outage['cause'])
-
-
-def is_finite_time(value):
-    if type(value) not in (int, float):
-        return False
-    try:
-        return math.isfinite(value)
-    except OverflowError:
-        return False
 
 
 def valid_outage_cause(cause):

@@ -139,6 +139,21 @@ def new_state(session_id, target, timeout):
     return state
 
 
+def is_finite_time(value):
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def pending_list(value):
+    if not isinstance(value, list):
+        raise ValueError('Invalid pending list')
+    return value
+
+
 def validate_state(state):
     if not isinstance(state, dict) or set(state) != STATE_FIELDS:
         raise ValueError('Invalid exchange state')
@@ -148,11 +163,9 @@ def validate_state(state):
     validate_cursor(state['cursor'])
     validate_cursor(state['notified'])
     validate_cursor(state['delivered'])
-    if not isinstance(state['pending'], list):
-        raise ValueError('Invalid pending list')
-    for message_id in state['pending']:
+    for message_id in pending_list(state['pending']):
         validate_cursor(message_id)
-    if not math.isfinite(state['deadline']) or state['deadline'] <= 0:
+    if not is_finite_time(state['deadline']) or state['deadline'] <= 0:
         raise ValueError('Invalid deadline')
     if type(state['errors']) is not int or state['errors'] < 0:
         raise ValueError('Invalid exchange error count')
@@ -231,9 +244,13 @@ def upgrade_state(state):
         raise ValueError('Invalid exchange state')
     pending = state.get('pending')
     batch = 'notified' in state
-    state['pending'] = [pending] if isinstance(pending, str) else [] if pending is None else pending
+    if isinstance(pending, str):
+        pending = [pending]
+    if pending is None:
+        pending = []
+    state['pending'] = pending_list(pending)
     state.setdefault('notified', state.get('cursor'))
-    state.setdefault('delivered', state['pending'][-1] if state['pending'] and not batch else state.get('cursor'))
+    state.setdefault('delivered', pending[-1] if pending and not batch else state.get('cursor'))
 
 
 def read_state(path):
@@ -242,7 +259,10 @@ def read_state(path):
     details = path.stat()
     if not stat.S_ISREG(details.st_mode) or details.st_size > STATE_MAX_BYTES:
         raise ValueError('Invalid exchange state file')
-    state = json.loads(path.read_text(encoding='utf-8'))
+    try:
+        state = json.loads(path.read_text(encoding='utf-8'))
+    except RecursionError:
+        raise ValueError('Invalid exchange state') from None
     upgrade_state(state)
     validate_state(state)
     if path.name != 'exchange.json' and path.name != topic_name(state):

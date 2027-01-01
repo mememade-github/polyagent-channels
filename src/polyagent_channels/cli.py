@@ -32,7 +32,6 @@ from polyagent_channels import agy_config, codex_listen, exchange, identity, mem
 from polyagent_channels.client_config import (CLIENT_PROCESS_VARIABLES, DEFAULT_SERVICE_URL, SESSION_RESTART, SESSION_VARIABLES,
                                               ConfigError, ConfigMissing, apply_config, config_option,
                                               installation_root as config_root, read_config)
-from polyagent_channels.state_cleanup import is_finite_time
 from polyagent_channels.stdio_tools import (ACK_GUIDANCE, CLOSE_DESCRIPTION, CONFIRMATION_RULE, CONNECT_DESCRIPTION,
                                           FOLLOW_UP_GUIDANCE, HISTORY_DESCRIPTION, PEER_TRUST, PEERS_DESCRIPTION,
                                           RECEIVE_ON_WAKE, RECIPIENT_RECOVERY, REPLY_GUIDANCE, STATUS_DESCRIPTION,
@@ -981,7 +980,7 @@ def last_callback(options):
 
 def observation_age(callback):
     timestamp = callback.get('timestamp')
-    if not is_finite_time(timestamp):
+    if not exchange.is_finite_time(timestamp):
         return None
     return time.time() - timestamp
 
@@ -2279,7 +2278,7 @@ def publication_confirmation(options, target):
 def publication_reception(options):
     try:
         return brief_reception(reception_status(options))
-    except (OSError, ValueError) as error:
+    except Exception as error:  # A failed local diagnostic must preserve the service's successful send.
         return {'reception_error': type(error).__name__,
                 'next_action': 'Message sent. Do not resend. Restore access to local state and check status.'}
 

@@ -3949,12 +3949,52 @@ def test_failed_connect_on_cursor_error_leaves_joined_topics_and_state_unchanged
     assert (joined_snapshot(session.root), after_states) == (before_joined, before_states)
 
 
-def test_failed_reply_confirmation_can_be_acked_without_resending(connection_client, monkeypatch):
-    session = connection_client
+def received_question(session):
     session.invoke('connect')
     session.messages.append({'id': '2-0', 'session_id': 'peer', 'conversation_id': 'main', 'text': 'work'})
     session.invoke('receive', '--timeout', '0')
-    path = exchange.owned_state(session.directory, 'native-self')
+    return exchange.owned_state(session.directory, 'native-self')
+
+
+@pytest.mark.parametrize('deadline', [None, True, 10**400], ids=['null', 'boolean', 'overflow'])
+def test_accepted_reply_with_malformed_deadline_keeps_the_id_and_pending_work(connection_client, deadline):
+    session = connection_client
+    path = received_question(session)
+    original = path.read_bytes()
+    damaged = json.dumps({**json.loads(original), 'deadline': deadline})
+    path.write_text(damaged)
+    sent = session.invoke('publish', '--text', 'private answer', '--reply-to', '2-0')
+    assert sent['history']['cursor'] == sent['id'] == '3-0'
+    assert sent['position_error'] == 'ValueError'
+    assert sent['confirmation_error'] == 'ValueError'
+    assert sent['reception_error'] == 'ValueError'
+    assert 'private' not in json.dumps(sent)
+    assert path.read_text() == damaged
+    path.write_bytes(original)
+    assert exchange.read_state(path)['pending'] == ['2-0']
+    session.invoke('ack', '--message-id', sent['reply_to'])
+    assert exchange.read_state(path)['pending'] == []
+    assert session.messages[-1]['id'] == sent['id']
+
+
+def test_malformed_legacy_pending_is_a_validation_failure(connection_client):
+    path = received_question(connection_client)
+    write_old_state(connection_client, pending={'unexpected': '2-0'})
+    with pytest.raises(ValueError, match='Invalid pending list'):
+        exchange.read_state(path)
+
+
+def test_deeply_nested_state_is_a_validation_failure(tmp_path):
+    depth = exchange.STATE_MAX_BYTES // 2
+    path = tmp_path / 'exchange.json'
+    path.write_text('[' * depth + ']' * depth)
+    with pytest.raises(ValueError):
+        exchange.read_state(path)
+
+
+def test_failed_reply_confirmation_can_be_acked_without_resending(connection_client, monkeypatch):
+    session = connection_client
+    path = received_question(session)
 
     def unwritable(path, state):
         raise PermissionError('private state path')
