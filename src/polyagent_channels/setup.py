@@ -101,10 +101,18 @@ def directory_lock(path, operation):
         os.close(descriptor)
 
 
+def command_lock(root):
+    """Short commands can share the installation and wait for changes to finish."""
+    return root_lock(root, fcntl.LOCK_SH)
+
+
+def installation_lock(root):
+    """Changing an installation requires immediate exclusive access."""
+    return root_lock(root, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 @contextmanager
-def lifecycle_lock(root, exclusive=False):
-    """Short CLI commands share the root; installation changes hold it alone and never wait."""
-    operation = fcntl.LOCK_EX | fcntl.LOCK_NB if exclusive else fcntl.LOCK_SH
+def root_lock(root, operation):
     try:
         with directory_lock(canonical_path(root), operation):
             yield
@@ -151,7 +159,7 @@ def change_address(options):
     config = root / 'config.json'
     # A root without a configuration is refused before anything is locked or written.
     read_config(config)
-    with lifecycle_lock(root, exclusive=True):
+    with installation_lock(root):
         previous = read_config(config)
         content = config_content(url)
         manifest = manifest_data(root)
@@ -374,7 +382,7 @@ def execute(options):
             return report_nothing_installed(root, project)
         if git_binding:
             git_binding.cleanup_metadata_temps()
-        stack.enter_context(lifecycle_lock(root, exclusive=True))
+        stack.enter_context(installation_lock(root))
         uninstall(options, root, project, clients, git_binding)
 
 
@@ -410,7 +418,7 @@ def install_locked(options, root, project, stack, git_binding, filter_notice, co
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     if created_root:
         stack.callback(remove_empty_root, root)
-    stack.enter_context(lifecycle_lock(root, exclusive=True))
+    stack.enter_context(installation_lock(root))
     install(options, root, project, git_binding, program, filter_notice)
 
 

@@ -3466,7 +3466,7 @@ def test_finish_removal_waits_for_uninstall_lifecycle_lock_and_cleans_root(tmp_p
         cli.finish_removed_installation(watch_opts)
         finished.set()
 
-    with setup.lifecycle_lock(root, exclusive=True):
+    with setup.installation_lock(root):
         (root / 'config.json').unlink()
         (root / 'install-manifest.json').unlink()
         (root / '.env/channel.key').unlink()
@@ -3490,7 +3490,7 @@ def test_finish_removal_preserves_concurrent_reinstall_after_lock_release(tmp_pa
         cli.finish_removed_installation(watch_opts)
         finished.set()
 
-    with setup.lifecycle_lock(root, exclusive=True):
+    with setup.installation_lock(root):
         (root / 'config.json').unlink()
         (root / 'install-manifest.json').unlink()
         thread = __import__('threading').Thread(target=run_finish)
@@ -3533,7 +3533,7 @@ def test_finish_removal_waiting_blocks_on_shared_lock_and_cleans_in_same_lock(tm
         setup.finish_removal_waiting(root)
         finished.set()
 
-    with setup.lifecycle_lock(root, exclusive=False):
+    with setup.command_lock(root):
         (root / 'config.json').unlink()
         (root / 'install-manifest.json').unlink()
         (root / '.env/channel.key').unlink()

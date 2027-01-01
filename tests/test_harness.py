@@ -32,7 +32,7 @@ from polyagent_channels.native_settings import canonical_path, wrapper_content
 from polyagent_channels.stdio_tools import session_context
 from polyagent_channels.setup import main as setup_main
 from polyagent_channels.setup import (CLAUDE_TOOL_RULE, CODEX_SETTING, NEXT_STEP, PLAIN_CALLBACK_SECONDS, SetupError, codex_block,
-                                      finish_removal_waiting, hook_binding_status, installed_project, lifecycle_lock)
+                                      finish_removal_waiting, hook_binding_status, installed_project, command_lock, installation_lock)
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE_CLAUDE = """#!/usr/bin/env python3
@@ -882,7 +882,7 @@ def test_address_changes_while_a_session_listens(artifact, tmp_path):
 
 def test_address_refuses_while_a_channel_command_runs(artifact, tmp_path):
     root = two_installations(artifact, tmp_path)
-    with lifecycle_lock(root):
+    with command_lock(root):
         refused = invoke(artifact, 'address', '--target', root, '--url', 'http://moved.invalid', cwd=tmp_path)
     assert (refused.returncode, 'Installation in use' in refused.stderr, json.loads((root / 'config.json').read_text())) == (
         1, True, {'url': 'http://localhost:18765'})
@@ -1738,7 +1738,7 @@ def test_install_leaves_no_lock_file_anywhere(artifact, tmp_path):
 
 
 def test_failing_command_shares_the_root_then_releases_its_lock(tmp_path):
-    with pytest.raises(RuntimeError, match='command failed'), lifecycle_lock(tmp_path):
+    with pytest.raises(RuntimeError, match='command failed'), command_lock(tmp_path):
         check_command_lock(tmp_path)
         raise RuntimeError('command failed')
 
@@ -1756,10 +1756,10 @@ def check_command_lock(root):
 def test_second_exclusive_lock_is_refused_while_the_first_is_held(tmp_path):
     root = tmp_path / 'root'
     root.mkdir()
-    probe = ('import sys\nfrom pathlib import Path\nfrom polyagent_channels.setup import lifecycle_lock\n'
-             'with lifecycle_lock(Path(sys.argv[1]), exclusive=True):\n    print("acquired")')
+    probe = ('import sys\nfrom pathlib import Path\nfrom polyagent_channels.setup import installation_lock\n'
+             'with installation_lock(Path(sys.argv[1])):\n    print("acquired")')
     environment = {**os.environ, 'PYTHONPATH': str(ROOT / 'src')}
-    with lifecycle_lock(root, exclusive=True):
+    with installation_lock(root):
         during = subprocess.run([sys.executable, '-c', probe, str(root)], env=environment, capture_output=True, text=True, timeout=15)
     after = subprocess.run([sys.executable, '-c', probe, str(root)], env=environment, capture_output=True, text=True, timeout=15)
     assert (during.returncode, 'Installation in use' in during.stderr, after.stdout.strip(), root.exists()) == (1, True, 'acquired', True)
@@ -1771,12 +1771,12 @@ def test_waiter_on_a_removed_root_fails_visibly_instead_of_working_on_a_ghost(tm
     errors = []
     def wait_for_shared():
         try:
-            with lifecycle_lock(root):
+            with command_lock(root):
                 pass
         except SetupError as error:
             errors.append(str(error))
     with concurrent.futures.ThreadPoolExecutor(1) as pool:
-        with lifecycle_lock(root, exclusive=True):
+        with installation_lock(root):
             waiter = pool.submit(wait_for_shared)
             time.sleep(.2)
             root.rmdir()
@@ -3057,7 +3057,7 @@ def test_running_command_reuses_installation_and_refuses_changes(artifact, tmp_p
     root = tmp_path / 'root'
     hook = tmp_path / '.claude/settings.local.json'
     before = hook.read_bytes()
-    with lifecycle_lock(root):
+    with command_lock(root):
         reused = invoke(artifact, 'install', *arguments, cwd=tmp_path)
         assert reused.returncode == 0 and json.loads(reused.stdout)['status'] == 'already_installed'
         other_archive = tmp_path / 'other.pyz'

@@ -2558,11 +2558,11 @@ def run_long_lived(options):
 def run_configured(options):
     if options.command in ('hook', 'mcp', 'watch'):
         return run_long_lived(options)
-    from polyagent_channels.setup import lifecycle_lock
+    from polyagent_channels.setup import command_lock
     root = command_root(options)
     lock = contextlib.nullcontext()
     if root.is_dir():
-        lock = lifecycle_lock(root)
+        lock = command_lock(root)
     with lock:
         apply_config(options, sys.argv[1:])
         return run(options)
