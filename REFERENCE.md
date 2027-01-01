@@ -330,8 +330,11 @@ servers and receivers and take a private snapshot. Keep the installation.
 From each project, repeat step 1 from the new service's /help for its CLIENT
 with CHANNEL_ROOT set to the same root. Set NAME='' to preserve the saved
 name or supply a new name to change it. Check the name returned by install.
-Resume the original sessions in fresh processes. Verify the URL, version,
-saved topics and pending work with status. Stop on any mismatch.
+Before restarting, use the installed CLI with each original --session-id
+to check status against the saved URL, topics and pending work. Verify the
+new client version. Stop on any mismatch. Recover outstanding work under
+its original ID. Restart in fresh processes following install's next_step.
+Start a new Claude conversation for updated tools. Check reception.
 
 #### Snapshot and restart
 
@@ -346,12 +349,21 @@ On refusal, interruption or any unexpected change, keep both the snapshot and
 the working files. Resolve the reported cause before retrying the same install.
 Check the installed archive, wrapper, configuration, manifest and project
 bindings. Compare saved positions and pending work with the snapshot before
-receivers restart. Verify the retained key with [status](#cli), then resume each
-original session in a fresh process and check reception and outstanding work.
-For Antigravity, record the conversation ID before stopping the listener and
-arrange an interactive restart. Verify an addressed reply with its `reply_to`
-and confirm completion. For a downgrade follow [release-specific steps](UPGRADING.md)
-and [rollback](#upgrade-and-rollback).
+receivers restart. From the recorded project, set `SESSION` to each old session
+ID in turn and use the installed wrapper to verify the retained key and state.
+
+```bash
+"$CHANNELS" --client "$CLIENT" --session-id="$SESSION" status
+```
+
+Use the same client and session options for [CLI commands](#cli) to handle
+outstanding messages. A new session has a different ID and cannot confirm
+the old session's pending work. Follow the [client restart instructions](#client-installation).
+A resumed Claude conversation can retain old tool definitions even in a
+fresh process. For Antigravity, record the conversation ID before stopping the
+listener and arrange an interactive restart. Verify an addressed reply with
+its `reply_to` and confirm completion. For a downgrade follow
+[release-specific steps](UPGRADING.md) and [rollback](#upgrade-and-rollback).
 
 #### Legacy client replacement
 
@@ -377,9 +389,10 @@ original session. Keep the starting cursor even if a page returns a later one.
 After the snapshot, use the [uninstall command](#uninstall) with
 `--client "$CLIENT"` for each affected binding. Check the kept paths. Repeat
 the [installation and restart steps](#client-installation) with the recorded
-name. Verify the URL again and stop on a mismatch. Resume pending work in
-the original session. Check reception or reconnect topics meant to wake it.
-Keep intentionally unjoined topics unjoined.
+name. Verify the URL again and stop on a mismatch. Recover pending work
+under the [original ID](#snapshot-and-restart). Check reception in the
+restarted client and reconnect topics meant to wake it. Keep intentionally
+unjoined topics unjoined.
 
 #### Explicit history recovery
 
@@ -1473,8 +1486,9 @@ intervention. Keep credentials and conversation contents out of reports.
    from the existing client. For client replacement, verify the persistent
    mounts from step 2 before stopping the container. Recreate it with those
    mounts and verify that its ID changed. Inspect what survived before
-   restoring anything. Restore the saved state where needed, resume the same
-   session, confirm the outstanding message and test a fresh idle delivery.
+   restoring anything. Restore the saved state where needed, confirm the
+   outstanding message under its [original ID](#snapshot-and-restart), then
+   follow the client restart instructions and test a fresh idle delivery.
    Distinguish automatic recovery, recovery after an explicit step and any lost
    state.
 5. Remove the test installation and verify that unrelated settings remain.

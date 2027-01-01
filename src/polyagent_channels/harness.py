@@ -171,8 +171,11 @@ servers and receivers and take a private snapshot. Keep the installation.
 From each project, repeat step 1 from the new service's /help for its CLIENT
 with CHANNEL_ROOT set to the same root. Set NAME='' to preserve the saved
 name or supply a new name to change it. Check the name returned by install.
-Resume the original sessions in fresh processes. Verify the URL, version,
-saved topics and pending work with status. Stop on any mismatch.
+Before restarting, use the installed CLI with each original --session-id
+to check status against the saved URL, topics and pending work. Verify the
+new client version. Stop on any mismatch. Recover outstanding work under
+its original ID. Restart in fresh processes following install's next_step.
+Start a new Claude conversation for updated tools. Check reception.
 
 For older versions, snapshot, recovery or downgrade, see
 https://github.com/mememade-github/polyagent-channels/blob/main/REFERENCE.md#updating-a-client
