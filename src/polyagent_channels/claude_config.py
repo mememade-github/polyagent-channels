@@ -17,7 +17,6 @@ HOOK_COMMANDS = ('hook', SESSION_CONTEXT_COMMAND)
 # Claude Code ends a SessionEnd hook about 1.5 s after it starts, whatever this allows.
 PLAIN_CALLBACK_SECONDS = 5
 MCP_NAME = 'channels'
-MISSING_SERVER = f'No MCP server named "{MCP_NAME}". Run `claude mcp add` to add one.\n'.encode()
 CLAUDE_TOOL_RULE = 'mcp__channels'
 LEGACY_CALLBACK_KIND = '--profile'
 # install --replace may replace callbacks of these kinds; without it they conflict.
@@ -253,7 +252,7 @@ def claude_tool_registration(project, wrapper):
         raise lookup_failure(f'timeout after {error.timeout}s', error.stderr) from None
     except OSError as error:
         raise lookup_failure(f'{type(error).__name__} (errno {error.errno})', None) from None
-    if done.returncode == 1 and done.stdout == b'' and done.stderr == MISSING_SERVER:
+    if done.returncode == 1 and done.stdout == b'' and missing_server_diagnostic(done.stderr):
         return 'absent'
     if done.returncode < 0:
         raise lookup_failure(f'signal {-done.returncode}', done.stderr)
@@ -270,6 +269,20 @@ def claude_tool_registration(project, wrapper):
     owned = (fields.get('Scope', '').startswith('Local') and fields.get('Command') == str(wrapper)
              and fields.get('Args') == '--client claude mcp')
     return 'owned' if owned else 'foreign'
+
+
+def missing_server_diagnostic(stderr):
+    """Claude varies the advice with the other servers visible in the project."""
+    try:
+        message = stderr.decode()
+    except UnicodeDecodeError:
+        return False
+    prefix = f'No MCP server named "{MCP_NAME}". '
+    if not message.startswith(prefix):
+        return False
+    trailing = message.removeprefix(prefix)
+    advice, newline, extra = trailing.partition('\n')
+    return newline == '\n' and not extra and '\r' not in advice and bool(advice.strip())
 
 
 def register_claude_tools(project, wrapper):

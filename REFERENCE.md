@@ -483,8 +483,12 @@ Derived from [auth.checked_key](src/polyagent_channels/auth.py),
 | Project | `.claude/settings.local.json`: background callbacks on `SessionStart` and `Stop`, a `SessionStart` callback that tells a starting session the channel is installed, a `SessionEnd` callback that announces the window closed, and the tool rule `mcp__channels` | `.codex/config.toml`: a marked `thread_unload_delay_secs = 0` line at the top, and a marked block registering the tools with `default_tools_approval_mode = "approve"`. A tracked file normally gets the clone-local Git filter below. | `.agents/mcp_config.json` registers the `channels` server with eager tools. The `polyagent-channels` group in `.agents/hooks.json` adds a `SessionStart` instruction. Both are workspace settings. |
 | Shared root | `harness.pyz`, `bin/channels`, URL-only `config.json`, `install-manifest.json`, protected `.env/channel.key`, session-hashed `state`, `joined-topics.json` and its lock | the same | the same |
 
-If Claude changes the missing-server diagnostic from `claude mcp get channels`,
-setup stops for inspection during installation, update or removal.
+Setup checks only registrations visible to `claude mcp get channels`. It cannot
+detect entries in a `.mcp.json` file that Claude cannot read. Setup treats
+`channels` as absent only on exit 1 with empty stdout and a single UTF-8
+stderr line ending in LF, with no CR. The line must begin with
+`No MCP server named "channels".` followed by a space and nonblank advice.
+Any other failed lookup stops installation, update or removal for inspection.
 
 Project bindings contain this computer's client root path. Keep Claude's local
 settings and any untracked Codex configuration out of commits.

@@ -42,7 +42,8 @@ store = pathlib.Path(os.environ['FAKE_CLAUDE_STORE']) / (str(pathlib.Path.cwd())
 arguments = sys.argv[1:]
 if arguments[:2] == ['mcp', 'get']:
     if not store.exists():
-        sys.exit('No MCP server named "channels". Run `claude mcp add` to add one.')
+        sys.stderr.buffer.write(os.environ['FAKE_CLAUDE_ABSENT'].encode())
+        sys.exit(1)
     entry = json.loads(store.read_text())
     print('channels:\\n  Scope: ' + entry['scope'] + '\\n  Command: ' + entry['command'] + '\\n  Args: ' + ' '.join(entry['args']))
 elif arguments[:2] == ['mcp', 'add']:
@@ -72,7 +73,40 @@ def synthetic_claude(tmp_path_factory, monkeypatch):
     executable.chmod(0o700)
     monkeypatch.setenv('PATH', str(directory) + os.pathsep + os.environ['PATH'])
     monkeypatch.setenv('FAKE_CLAUDE_STORE', str(directory / 'store'))
+    monkeypatch.setenv('FAKE_CLAUDE_ABSENT', CLAUDE_ABSENT.decode())
     return directory / 'store'
+
+
+@pytest.fixture(params=[
+    CLAUDE_ABSENT.decode(),
+    'No MCP server named "channels". Configured servers: synthetic server (2), 두번째, 이름\n',
+    'No MCP server named "channels". Did you mean "channels-2"? Run `claude mcp list` to see all.\n',
+    'No MCP server named "channels". .mcp.json servers are awaiting approval — run `claude` in this directory to review them.\n',
+], ids=['empty', 'configured', 'similar', 'pending'])
+def claude_absence(request):
+    """Replay Claude Code 2.1.358 diagnostics from isolated registries with synthetic names."""
+    return request.param
+
+
+def test_claude_reinstall_and_remove_owned_registration(artifact, tmp_path, synthetic_claude, claude_absence, monkeypatch):
+    monkeypatch.setenv('FAKE_CLAUDE_ABSENT', claude_absence)
+    invoke(artifact, 'install', *args(tmp_path), cwd=tmp_path).check_returncode()
+    entry, = registered(synthetic_claude)
+    repeated = invoke(artifact, 'install', *args(tmp_path), cwd=tmp_path)
+    repeated.check_returncode()
+    assert json.loads(repeated.stdout)['status'] == 'already_installed'
+    uninstall_project(artifact, tmp_path, tmp_path).check_returncode()
+    assert not entry.exists()
+
+
+def test_claude_uninstall_after_registration_disappears(artifact, tmp_path, synthetic_claude, claude_absence, monkeypatch):
+    invoke(artifact, 'install', *args(tmp_path), cwd=tmp_path).check_returncode()
+    entry, = registered(synthetic_claude)
+    entry.unlink()
+    monkeypatch.setenv('FAKE_CLAUDE_ABSENT', claude_absence)
+    uninstall_project(artifact, tmp_path, tmp_path).check_returncode()
+    assert not (tmp_path / '.claude/settings.local.json').exists()
+    assert not (tmp_path / 'root').exists()
 
 
 @pytest.mark.parametrize('action', ['plan', 'install', 'uninstall'])
@@ -99,6 +133,21 @@ def test_failed_claude_lookup_stops_before_retry_or_change(artifact, tmp_path, s
 @pytest.mark.parametrize(('code', 'output', 'error'), [
     (1, b'', b''),
     (1, b'', b'private diagnostic'),
+    (1, b'', b'\nClaude configuration file at /tmp/test/.claude.json is corrupted: JSON Parse error: Unexpected EOF\n'
+             b'The corrupted file has already been backed up.\n\n'
+             b'Configuration error in /tmp/test/.claude.json: JSON Parse error: Unexpected EOF\n'
+             b'No backup of this file was found.\n'
+             b'Fix the JSON in /tmp/test/.claude.json, or move the file aside to start with default settings.\n'),
+    (1, b'', CLAUDE_ABSENT.replace(b'"channels"', b'"channels-2"')),
+    (1, b'', b'No MCP server named "channels".\n'),
+    (1, b'', b'No MCP server named "channels". \t \n'),
+    (1, b'', b'No MCP server named "channels".Advice\n'),
+    (1, b'', b'No MCP server named "channels". \xff\n'),
+    (1, b'', b'private diagnostic ' + CLAUDE_ABSENT),
+    (1, b'', b'private diagnostic\n' + CLAUDE_ABSENT),
+    (1, b'', CLAUDE_ABSENT + b'private diagnostic\n'),
+    (1, b'', CLAUDE_ABSENT + b'\n'),
+    (1, b'', CLAUDE_ABSENT.rstrip(b'\n')),
     (1, b'', CLAUDE_ABSENT.replace(b'\n', b'\r\n')),
     (1, b'unexpected', CLAUDE_ABSENT),
     (2, b'', CLAUDE_ABSENT),
@@ -110,7 +159,7 @@ def test_unrecognized_registry_result_cannot_authorize_changes(tmp_path, monkeyp
         return subprocess.CompletedProcess(command, code, output, error)
 
     monkeypatch.setattr(subprocess, 'run', lookup)
-    with pytest.raises(SetupError, match='claude mcp get channels') as failure:
+    with pytest.raises(setup.claude_config.RegistryError, match='claude mcp get channels') as failure:
         setup.claude_tool_registration(tmp_path, tmp_path / 'bin/channels')
     assert f'exit {code}' in str(failure.value)
     assert f'stderr {len(error)} bytes' in str(failure.value)
@@ -123,7 +172,7 @@ def test_registry_unavailable_explains_how_to_retry(tmp_path, monkeypatch, error
         raise error
 
     monkeypatch.setattr(subprocess, 'run', unavailable)
-    with pytest.raises(SetupError, match='claude mcp get channels') as failure:
+    with pytest.raises(setup.claude_config.RegistryError, match='claude mcp get channels') as failure:
         setup.claude_tool_registration(tmp_path, tmp_path / 'bin/channels')
     assert 'private' not in str(failure.value)
 
