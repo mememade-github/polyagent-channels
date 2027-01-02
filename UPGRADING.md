@@ -10,6 +10,17 @@ Choose the [update procedure](REFERENCE.md#updating-a-client) by the installed
 client version, even when skipping service releases. Check the relevant
 downgrade steps below before restoring an older client to a shared root.
 
+## 0.5.1
+
+[Rebuild the service container once](REFERENCE.md#upgrade-and-rollback) on
+0.5.1. From 0.4.14 or earlier, also run the [rebuild check](#rebuild-check).
+[Update clients in place](REFERENCE.md#updating-a-client) from 0.4.9 through
+0.5.0 and start fresh sessions. For older clients, use the replacement
+procedure in that section.
+
+Use the new installer if other MCP servers or connectors prevented a fresh
+Claude installation or removal after the `channels` registration disappeared.
+
 ## 0.5.0
 
 [Rebuild the service container once on 0.5.0](REFERENCE.md#upgrade-and-rollback).
