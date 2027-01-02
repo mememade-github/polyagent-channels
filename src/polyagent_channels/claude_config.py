@@ -285,14 +285,11 @@ def missing_server_diagnostic(stderr):
     return newline == '\n' and not extra and '\r' not in advice and bool(advice.strip())
 
 
-def register_claude_tools(project, wrapper):
-    state = claude_tool_registration(project, wrapper)
-    if state == 'foreign':
-        raise SetupError('Another MCP server named channels is configured for this project; inspect it with claude mcp get channels')
-    if state == 'absent':
-        done = claude_command(project, 'mcp', 'add', '-s', 'local', MCP_NAME, '--', str(wrapper), '--client', 'claude', 'mcp')
-        if done.returncode:
-            raise SetupError('claude mcp add failed; run it again from the Claude Code environment')
+def add_claude_tools(project, wrapper):
+    """Claude has no atomic get-and-add. A new local entry can shadow a concurrent user or project entry."""
+    done = claude_command(project, 'mcp', 'add', '-s', 'local', MCP_NAME, '--', str(wrapper), '--client', 'claude', 'mcp')
+    if done.returncode:
+        raise SetupError('claude mcp add failed; run it again from the Claude Code environment')
 
 
 def unregister_claude_tools(project, wrapper):

@@ -14,8 +14,8 @@ from pathlib import Path
 
 from polyagent_channels import agy_config, claude_config
 from polyagent_channels.claude_config import (CLAUDE_TOOL_RULE, PLAIN_CALLBACK_SECONDS, REPLACEABLE_WITH_FLAG,
-                                              claude_settings, claude_settings_removed, claude_tool_registration,
-                                              managed_binding, managed_wrapper_root, register_claude_tools,
+                                              add_claude_tools, claude_settings, claude_settings_removed,
+                                              claude_tool_registration, managed_binding, managed_wrapper_root,
                                               remove_hook_event, unregister_claude_tools)
 from polyagent_channels.client_config import (SESSION_RESTART, SESSION_VARIABLES, ConfigError, default_root,
                                               json_bytes, read_config, service_url)
@@ -585,12 +585,16 @@ def install(options, root, project, git_binding=None, program=None, filter_notic
     result = {'action': options.action, 'root': str(root), 'binding': str(binding), 'command': record['command'],
               'name': record.get('name'), 'previous_bindings': previous, 'key': str(key),
               'resume_command': resume, 'next_step': guidance}
+    register = registration_plan(root, record)
     if options.action == 'plan':
         print(json.dumps(result))
         return
     install_files(root, manifest, {'config.json': config_content(url), 'bin/channels': wrapper_body}, key_bytes)
     record_ownership(root, manifest, record)
-    prepare_project(root, record, created)
+    if register:
+        register()
+    if record['client'] == 'codex':
+        prepare_codex_project(root, record, created)
     write_project_bindings(root, manifest, record, documents, created)
     if git_binding:
         write_filtered_binding(git_binding, program, wrapper, record)
@@ -662,8 +666,6 @@ def prepare_binding(options, root, record, existing):
     if options.replace:
         replaceable = REPLACEABLE_WITH_FLAG
     body, previous, created = claude_settings(binding, record['command'], replaceable)
-    if claude_tool_registration(project, wrapper) == 'foreign':
-        raise SetupError('Another MCP server named channels is configured for this project; inspect it with claude mcp get channels')
     return {binding: body}, previous, created
 
 
@@ -715,12 +717,22 @@ def install_files(root, manifest, files, key_bytes):
         manifest['files'][name] = digest(body)
 
 
-def prepare_project(root, record, created):
+def registration_plan(root, record):
+    """Decide before writing files. Defer registration until the manifest records ownership."""
+    if record['client'] != 'claude':
+        return None
     project = Path(record['project'])
-    if record['client'] == 'claude':
-        register_claude_tools(project, root / 'bin/channels')
-    if record['client'] != 'codex':
-        return
+    wrapper = root / 'bin/channels'
+    state = claude_tool_registration(project, wrapper)
+    if state == 'foreign':
+        raise SetupError('Another MCP server named channels is configured for this project; inspect it with claude mcp get channels')
+    if state == 'absent':
+        return partial(add_claude_tools, project, wrapper)
+    return None
+
+
+def prepare_codex_project(root, record, created):
+    project = Path(record['project'])
     remove_legacy_codex_hook(project, root)
     binding = Path(record['path'])
     if not binding.parent.exists():

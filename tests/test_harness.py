@@ -27,7 +27,8 @@ import httpx
 import pytest
 
 from helpers import open_exchange, record_delivery, remember_topic
-from polyagent_channels import agy_config, cli, exchange, membership, setup
+from polyagent_channels import agy_config, claude_config, cli, exchange, membership, setup
+from polyagent_channels.claude_config import RegistryError
 from polyagent_channels.native_settings import canonical_path, wrapper_content
 from polyagent_channels.stdio_tools import session_context
 from polyagent_channels.setup import main as setup_main
@@ -109,6 +110,141 @@ def test_claude_uninstall_after_registration_disappears(artifact, tmp_path, synt
     assert not (tmp_path / 'root').exists()
 
 
+def changed_archive(artifact, destination):
+    destination.write_bytes(artifact.read_bytes())
+    with zipfile.ZipFile(destination, 'a') as archive:
+        archive.writestr('synthetic-release', 'different')
+    return destination
+
+
+def claude_target(state, artifact, tmp_path, store, monkeypatch):
+    project = project_directory(tmp_path / 'project')
+    arguments = list(map(str, args(tmp_path, project=project)))
+    if state != 'fresh':
+        invoke(artifact, 'install', *arguments, cwd=project).check_returncode()
+        entry, = registered(store)
+        entry.unlink()
+    if state == 'upgrade':
+        artifact = changed_archive(artifact, tmp_path / 'updated.pyz')
+    monkeypatch.setattr(sys, 'argv', [str(artifact)])
+    return arguments
+
+
+def observe_claude_command(command, events, project, *arguments):
+    events.append(arguments[1])
+    return command(project, *arguments)
+
+
+def record_completed_write(write, events, path, *arguments, **settings):
+    result = write(path, *arguments, **settings)
+    events.append(path)
+    return result
+
+
+@pytest.mark.parametrize('state', ['fresh', 'upgrade', 'repair'])
+def test_claude_lookup_before_writes_and_add_after_ownership(state, artifact, tmp_path, synthetic_claude, monkeypatch):
+    arguments = claude_target(state, artifact, tmp_path, synthetic_claude, monkeypatch)
+    events = []
+    observe = partial(observe_claude_command, claude_config.claude_command, events)
+    record = partial(record_completed_write, setup.atomic_write, events)
+    manifest = tmp_path / 'root/install-manifest.json'
+    monkeypatch.setattr(claude_config, 'claude_command', observe)
+    monkeypatch.setattr(setup, 'atomic_write', record)
+    assert setup_main(['install', *arguments]) == 0
+    first_write = next(index for index, event in enumerate(events) if isinstance(event, Path))
+    expected = ['get']
+    if state == 'repair':
+        expected.append('get')
+    assert events[:first_write] == expected
+    assert 'get' not in events[first_write:]
+    manifest_written = events.index(manifest)
+    assert manifest_written < events.index('add')
+    assert registered(synthetic_claude)
+
+
+def refuse_claude_lookup(calls, lookup, reply, project, *arguments):
+    calls.append(arguments)
+    if len(calls) < lookup:
+        return subprocess.CompletedProcess(arguments, 1, b'', CLAUDE_ABSENT)
+    return subprocess.CompletedProcess(arguments, *reply)
+
+
+@pytest.mark.parametrize('state, lookup', [('fresh', 1), ('upgrade', 1), ('repair', 1), ('repair', 2)])
+@pytest.mark.parametrize('reply, diagnostic', [
+    ((1, b'', b'inconclusive'), 'Claude registry lookup failed'),
+    ((0, b'channels:\n  Scope: User config\n  Command: /bin/true\n', b''), 'Another MCP server'),
+])
+def test_claude_refusal_before_writes(state, lookup, reply, diagnostic, artifact, tmp_path,
+                                      synthetic_claude, monkeypatch, capsys):
+    arguments = claude_target(state, artifact, tmp_path, synthetic_claude, monkeypatch)
+    before = tree_snapshot(*tmp_path.iterdir(), synthetic_claude.parent)
+    calls = []
+
+    refuse = partial(refuse_claude_lookup, calls, lookup, reply)
+    monkeypatch.setattr(claude_config, 'claude_command', refuse)
+    assert setup_main(['install', *arguments]) == 1
+    assert diagnostic in capsys.readouterr().err
+    expected = lookup
+    if state == 'repair' and reply[0] == 0:
+        expected = 2  # A visible foreign entry fails reuse, then the final lookup refuses installation.
+    assert calls == [('mcp', 'get', 'channels')] * expected
+    assert tree_snapshot(*tmp_path.iterdir(), synthetic_claude.parent) == before
+
+
+def test_claude_repair_refuses_conflicting_owner(artifact, tmp_path, synthetic_claude, monkeypatch, capsys):
+    arguments = claude_target('repair', artifact, tmp_path, synthetic_claude, monkeypatch)
+    other = project_directory(tmp_path / 'other')
+    invoke(artifact, 'install', *args(other), cwd=other).check_returncode()
+    settings = tmp_path / 'project/.claude/settings.local.json'
+    data = json.loads(settings.read_bytes())
+    competing = json.loads((other / '.claude/settings.local.json').read_bytes())
+    data['hooks']['Stop'].extend(competing['hooks']['Stop'])
+    settings.write_text(json.dumps(data))
+    before = tree_snapshot(tmp_path, synthetic_claude)
+    for action in ('plan', 'install'):
+        assert setup_main([action, *arguments]) == 1
+        assert 'Native scope conflict at Stop' in capsys.readouterr().err
+        assert tree_snapshot(tmp_path, synthetic_claude) == before
+
+
+def test_claude_repair_restores_tool_permission(artifact, tmp_path, synthetic_claude, monkeypatch):
+    arguments = claude_target('repair', artifact, tmp_path, synthetic_claude, monkeypatch)
+    settings = tmp_path / 'project/.claude/settings.local.json'
+    data = json.loads(settings.read_bytes())
+    data['permissions']['allow'] = ['Read']
+    settings.write_text(json.dumps(data))
+    before = tree_snapshot(tmp_path, synthetic_claude)
+    assert setup_main(['plan', *arguments]) == 0
+    assert tree_snapshot(tmp_path, synthetic_claude) == before
+    assert setup_main(['install', *arguments]) == 0
+    assert json.loads(settings.read_bytes())['permissions']['allow'] == ['Read', CLAUDE_TOOL_RULE]
+    assert registered(synthetic_claude)
+
+
+def fail_claude_add(command, project, *arguments):
+    if arguments[1] == 'add':
+        return subprocess.CompletedProcess(arguments, 1, b'', b'')
+    return command(project, *arguments)
+
+
+@pytest.mark.parametrize('recovery', ['reinstall', 'uninstall'])
+def test_failed_claude_add_remains_removable(recovery, artifact, tmp_path, synthetic_claude, monkeypatch):
+    fail_add = partial(fail_claude_add, claude_config.claude_command)
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, 'argv', [str(artifact)])
+        patch.setattr(claude_config, 'claude_command', fail_add)
+        assert setup_main(['install', *map(str, args(tmp_path))]) == 1
+    assert (tmp_path / 'root/install-manifest.json').is_file()
+    assert not registered(synthetic_claude)
+    if recovery == 'reinstall':
+        invoke(artifact, 'install', *args(tmp_path), cwd=tmp_path).check_returncode()
+        assert registered(synthetic_claude)
+    uninstall_project(artifact, tmp_path, tmp_path).check_returncode()
+    assert not registered(synthetic_claude)
+    assert not (tmp_path / 'root').exists()
+    assert not (tmp_path / '.claude/settings.local.json').exists()
+
+
 @pytest.mark.parametrize('action', ['plan', 'install', 'uninstall'])
 def test_failed_claude_lookup_stops_before_retry_or_change(artifact, tmp_path, synthetic_claude, monkeypatch, capsys, action):
     arguments = list(map(str, args(tmp_path)))
@@ -121,7 +257,7 @@ def test_failed_claude_lookup_stops_before_retry_or_change(artifact, tmp_path, s
         calls.append(command)
         return subprocess.CompletedProcess(command, -15, b'', b'')
 
-    monkeypatch.setattr(setup.claude_config, 'claude_command', interrupted)
+    monkeypatch.setattr(claude_config, 'claude_command', interrupted)
     assert setup_main([action, *arguments]) == 1
     assert calls == [('mcp', 'get', 'channels')]
     diagnostic = capsys.readouterr().err
@@ -159,7 +295,7 @@ def test_unrecognized_registry_result_cannot_authorize_changes(tmp_path, monkeyp
         return subprocess.CompletedProcess(command, code, output, error)
 
     monkeypatch.setattr(subprocess, 'run', lookup)
-    with pytest.raises(setup.claude_config.RegistryError, match='claude mcp get channels') as failure:
+    with pytest.raises(RegistryError, match='claude mcp get channels') as failure:
         setup.claude_tool_registration(tmp_path, tmp_path / 'bin/channels')
     assert f'exit {code}' in str(failure.value)
     assert f'stderr {len(error)} bytes' in str(failure.value)
@@ -172,7 +308,7 @@ def test_registry_unavailable_explains_how_to_retry(tmp_path, monkeypatch, error
         raise error
 
     monkeypatch.setattr(subprocess, 'run', unavailable)
-    with pytest.raises(setup.claude_config.RegistryError, match='claude mcp get channels') as failure:
+    with pytest.raises(RegistryError, match='claude mcp get channels') as failure:
         setup.claude_tool_registration(tmp_path, tmp_path / 'bin/channels')
     assert 'private' not in str(failure.value)
 
@@ -3240,10 +3376,7 @@ def test_running_command_reuses_installation_and_refuses_changes(artifact, tmp_p
     with command_lock(root):
         reused = invoke(artifact, 'install', *arguments, cwd=tmp_path)
         assert reused.returncode == 0 and json.loads(reused.stdout)['status'] == 'already_installed'
-        other_archive = tmp_path / 'other.pyz'
-        other_archive.write_bytes(artifact.read_bytes())
-        with zipfile.ZipFile(other_archive, 'a') as archive:
-            archive.writestr('synthetic-release', 'different')
+        other_archive = changed_archive(artifact, tmp_path / 'other.pyz')
         other_key = key.with_name('other-key')
         other_key.write_text('synthetic-other-key')
         other_key.chmod(0o600)
